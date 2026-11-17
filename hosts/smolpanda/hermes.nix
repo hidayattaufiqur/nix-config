@@ -124,7 +124,12 @@ let
       # d365fo-mcp store path — so a new binary forces the restart by itself and
       # no session has to remember a number. Keep the counter only for changes
       # that are not a new d365fo binary (config.yaml/SOUL.md/plugin edits).
-      HERMES_CONFIG_EPOCH = "9-${d365foEpoch}";
+      # 2026-11-18: 9 -> 10 for the pixel-agents office (hooks: block + the
+      # hooks_auto_accept flag). Shell hooks are registered from config.yaml at
+      # gateway boot, so the running gateway (up since the last switch) has none
+      # — the office sat empty until this bump. Same restart-forcing reason as
+      # every plugin/epoch bump above.
+      HERMES_CONFIG_EPOCH = "10-${d365foEpoch}";
 
     }
     // lib.optionalAttrs (name == "dossier") {
@@ -746,7 +751,11 @@ in
         # silently left a stale MCP child. d365foEpoch is the store hash of the
         # d365fo-mcp binary, so any new binary changes this string and systemd
         # restarts the gateway with no human bookkeeping.
-        environment.HERMES_CONFIG_EPOCH = "17-${d365foEpoch}";
+        # 2026-11-18: bumped 17 -> 18 for the pixel-agents office. Atlas runs
+        # kanban cards, which is exactly the traffic worth watching: the hook
+        # bridge is wired into atlas/config.yaml by activation, and shell hooks
+        # register only at gateway boot.
+        environment.HERMES_CONFIG_EPOCH = "18-${d365foEpoch}";
         serviceConfig.ReadWritePaths = [ "/home/smolpanda" ];
         # Restart the gateway when the generated config.yaml or the merged .env
         # changes (auxiliary.vision, mcp_servers, secrets from sops, ...).
