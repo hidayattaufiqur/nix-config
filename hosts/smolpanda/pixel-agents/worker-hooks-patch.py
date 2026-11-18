@@ -38,7 +38,7 @@ lines.append("hooks_auto_accept: true")
 lines.append(END)
 block = "\n".join(lines)
 
-for prof in ("atlas", "dossier"):
+for prof in ("atlas", "dossier", "nix", "eris", "janus", "pandr"):
     path = f"/var/lib/hermes/.hermes/profiles/{prof}/config.yaml"
     try:
         with open(path) as f:
