@@ -150,10 +150,15 @@ let
 
     }
     // lib.optionalAttrs (name == "dossier") {
-      # Same restart-forcing trick, dossier's own counter (runs at v0: unset).
       # 2026-10-22: set to v3 to load the jev-gate plugin + approvals changes.
       # 2026-10-31: v3 -> v4 for discord.allow_from (the alt account).
-      HERMES_CONFIG_EPOCH = "4";
+      # 2026-11-18: carries pixelAgentsEpoch and d365foEpoch like the other two.
+      # It was a bare "4" until today, which is why dossier's gateway kept
+      # running from 2026-11-17 through the pixel-agents rollout: config.yaml
+      # gained the hooks block, the unit env never changed, systemd correctly
+      # did not restart, and the hooks were never registered. The smoke test
+      # masked it — that invoked the bridge directly, not through this gateway.
+      HERMES_CONFIG_EPOCH = "5-${d365foEpoch}-${pixelAgentsEpoch}";
     };
     serviceConfig = {
       Type = "simple";
