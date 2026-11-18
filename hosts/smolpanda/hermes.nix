@@ -15,6 +15,18 @@ let
   d365foEpoch = builtins.substring 0 8
     (builtins.baseNameOf (builtins.unsafeDiscardStringContext
       "${d365fo-mcp.packages.${pkgs.stdenv.hostPlatform.system}.default}"));
+
+  # pixelAgentsEpoch: same trick, for the hook bridge.
+  #
+  # 2026-11-18: a switch replaced the bridge's store path (new script content)
+  # while the epoch string stayed "10-hash" — nothing forced the restart, the
+  # running gateway kept calling the PREVIOUS bridge, and the office silently
+  # received events from a version that predated the self-prime fix. Exactly the
+  # 2026-11-16 d365fo incident, one file over. Deriving from the script's own
+  # content means a behavior change in the bridge IS a restart, with nothing to
+  # remember.
+  pixelAgentsEpoch = builtins.substring 0 8
+    (builtins.hashString "sha256" (builtins.readFile ./pixel-agents/hermes-hook-bridge.sh));
   # ── Worker gateways (per-profile systemd services) ──────────────────────
   # The 6 worker profiles each run their own gateway so they can connect to
   # Discord as their own bot (mastermind = default profile, managed by
@@ -124,12 +136,17 @@ let
       # d365fo-mcp store path — so a new binary forces the restart by itself and
       # no session has to remember a number. Keep the counter only for changes
       # that are not a new d365fo binary (config.yaml/SOUL.md/plugin edits).
-      # 2026-11-18: 9 -> 10 for the pixel-agents office (hooks: block + the
-      # hooks_auto_accept flag). Shell hooks are registered from config.yaml at
-      # gateway boot, so the running gateway (up since the last switch) has none
-      # — the office sat empty until this bump. Same restart-forcing reason as
-      # every plugin/epoch bump above.
-      HERMES_CONFIG_EPOCH = "10-${d365foEpoch}";
+      # 2026-11-18: pixel-agents office (hooks: block + hooks_auto_accept).
+      # Shell hooks are registered from config.yaml at gateway boot, so a running
+      # gateway has to be restarted before they exist at all. This block is the
+      # WORKER gateway epoch (atlas); the default profile's is further down.
+      #
+      # pixelAgentsEpoch rides along because that day's switch replaced the
+      # bridge's store path while the counter sat still: the restart never fired
+      # and the gateway kept executing the OLD bridge, which predated the
+      # self-prime fix. Any edit to hermes-hook-bridge.sh now changes this string
+      # by itself.
+      HERMES_CONFIG_EPOCH = "10-${d365foEpoch}-${pixelAgentsEpoch}";
 
     }
     // lib.optionalAttrs (name == "dossier") {
@@ -754,8 +771,9 @@ in
         # 2026-11-18: bumped 17 -> 18 for the pixel-agents office. Atlas runs
         # kanban cards, which is exactly the traffic worth watching: the hook
         # bridge is wired into atlas/config.yaml by activation, and shell hooks
-        # register only at gateway boot.
-        environment.HERMES_CONFIG_EPOCH = "18-${d365foEpoch}";
+        # register only at gateway boot. Carries pixelAgentsEpoch so a bridge
+        # edit forces the restart (see the default profile's comment).
+        environment.HERMES_CONFIG_EPOCH = "18-${d365foEpoch}-${pixelAgentsEpoch}";
         serviceConfig.ReadWritePaths = [ "/home/smolpanda" ];
         # Restart the gateway when the generated config.yaml or the merged .env
         # changes (auxiliary.vision, mcp_servers, secrets from sops, ...).
