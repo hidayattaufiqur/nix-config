@@ -26,6 +26,12 @@ TOK=$(cat "$TOKEN_FILE" 2>/dev/null) || exit 0
 
 payload=$(cat)
 
+# Debug side-channel: `touch /tmp/pa_debug` to dump every inbound payload.
+# Gated on a file so it costs one stat() in the normal path and nothing else.
+if [ -e /tmp/pa_debug ]; then
+  printf '%s\n' "$payload" >> /tmp/pa_debug.log 2>/dev/null || true
+fi
+
 # node is a hard dependency of the office itself, so it is always present here;
 # jq is not guaranteed in a hook's minimal PATH.
 #
@@ -83,10 +89,44 @@ body=$(node -e '
   process.stdout.write(JSON.stringify(o));
 ' "$sid" "$ce" "$tool" "$cwd" 2>/dev/null) || exit 0
 
-curl -sS -m 2 -o /dev/null \
-  -X POST "http://127.0.0.1:${PORT}/api/hooks/claude" \
-  -H "Authorization: Bearer ${TOK}" \
-  -H 'content-type: application/json' \
-  -d "$body" 2>/dev/null || true
+send() {
+  curl -sS -m 2 -o /dev/null \
+    -X POST "http://127.0.0.1:${PORT}/api/hooks/claude" \
+    -H "Authorization: Bearer ${TOK}" \
+    -H 'content-type: application/json' \
+    -d "$1" 2>/dev/null || true
+}
 
+# The office adopts an external session via a SessionStart it then confirms with
+# the next real event. Hermes only fires on_session_start once per session, so a
+# RESUMED gateway session (a rebuild, a restart, this exact case) sends nothing
+# but PreToolUse — which the office drops as an unknown session and the agent
+# never appears. Self-prime: the first event we see for a session emits the
+# SessionStart the office is waiting for, then the real event.
+#
+# Keyed on a marker file rather than memory because each hook is its own
+# process. session_end clears it so a recycled id re-primes.
+state_dir="${XDG_RUNTIME_DIR:-/tmp}/hermes-pixel-agents"
+mkdir -p "$state_dir" 2>/dev/null || true
+marker="$state_dir/session-$(printf '%s' "$sid" | tr -c 'A-Za-z0-9_-' '_')"
+
+if [ "$ce" = SessionEnd ]; then
+  rm -f "$marker" 2>/dev/null || true
+  send "$body"
+  exit 0
+fi
+
+if [ ! -e "$marker" ]; then
+  : > "$marker" 2>/dev/null || true
+  send "$(node -e '
+    const [sid, cwd] = process.argv.slice(1);
+    process.stdout.write(JSON.stringify({
+      session_id: sid, hook_event_name: "SessionStart", cwd,
+    }));
+  ' "$sid" "$cwd" 2>/dev/null)" || true
+  # Only prime once per session; a SessionStart hook itself is already the prime.
+  [ "$ce" = SessionStart ] && exit 0
+fi
+
+send "$body"
 exit 0
