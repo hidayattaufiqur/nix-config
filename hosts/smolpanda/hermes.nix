@@ -16,17 +16,16 @@ let
     (builtins.baseNameOf (builtins.unsafeDiscardStringContext
       "${d365fo-mcp.packages.${pkgs.stdenv.hostPlatform.system}.default}"));
 
-  # pixelAgentsEpoch: same trick, for the hook bridge.
-  #
-  # 2026-11-18: a switch replaced the bridge's store path (new script content)
-  # while the epoch string stayed "10-hash" — nothing forced the restart, the
-  # running gateway kept calling the PREVIOUS bridge, and the office silently
-  # received events from a version that predated the self-prime fix. Exactly the
-  # 2026-11-16 d365fo incident, one file over. Deriving from the script's own
-  # content means a behavior change in the bridge IS a restart, with nothing to
-  # remember.
-  pixelAgentsEpoch = builtins.substring 0 8
-    (builtins.hashString "sha256" (builtins.readFile ./pixel-agents/hermes-hook-bridge.sh));
+  # pixelAgentsEpoch: RETIRED 2026-11-19 along with the pixel-agents office.
+  # Kept as a constant rather than deleted so the three epoch strings in this
+  # file stay structurally identical and this comment can explain why it must
+  # not come back: a counter that tracks an artifact has to be derived from that
+  # artifact. When it was a hand-bumped number, the 2026-11-18 rollout replaced
+  # the bridge's store path without changing the epoch, no restart fired, and
+  # gateways kept exec'ing a bridge that predated the fix. If the office is ever
+  # revived, derive this from the bridge file again (see d365foEpoch above) —
+  # do not reintroduce a literal.
+  pixelAgentsEpoch = "retired";
   # ── Worker gateways (per-profile systemd services) ──────────────────────
   # The 6 worker profiles each run their own gateway so they can connect to
   # Discord as their own bot (mastermind = default profile, managed by
@@ -140,12 +139,10 @@ let
       # Shell hooks are registered from config.yaml at gateway boot, so a running
       # gateway has to be restarted before they exist at all. This block is the
       # WORKER gateway epoch (atlas); the default profile's is further down.
-      #
-      # pixelAgentsEpoch rides along because that day's switch replaced the
-      # bridge's store path while the counter sat still: the restart never fired
-      # and the gateway kept executing the OLD bridge, which predated the
-      # self-prime fix. Any edit to hermes-hook-bridge.sh now changes this string
-      # by itself.
+      # 2026-11-19: the office was removed at d9s's request, so the epoch no
+      # longer carries a bridge hash — pixelAgentsEpoch is now the constant
+      # "retired" and the value below simply changed once, which is what makes
+      # this switch restart the gateways and drop the dead hooks: block.
       HERMES_CONFIG_EPOCH = "10-${d365foEpoch}-${pixelAgentsEpoch}";
 
     }

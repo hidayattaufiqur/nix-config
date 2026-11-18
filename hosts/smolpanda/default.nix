@@ -11,7 +11,6 @@
     ./public.nix
     ./hermes.nix
     ./hermes-chromium.nix
-    ./pixel-agents.nix
     ./nix-ld.nix
     ./d365fo-mcp.nix
     ./jev-mcp.nix
