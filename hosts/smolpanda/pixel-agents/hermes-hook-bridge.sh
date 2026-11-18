@@ -61,6 +61,34 @@ tool=${fields[1]:-}
 sid=${fields[2]:-hermes}
 cwd=${fields[3]:-$HOME}
 
+# ── One persona = one character ──────────────────────────────────────────
+# The office keys its agent roster by session_id, and Hermes mints a fresh id
+# per SESSION — so every conversation spawned a new cat named after the cwd
+# ("hermes-work" x N) and the office filled with duplicates.
+#
+# Hermes' unit of identity is the PROFILE, so that is what the office should
+# key on. Deriving it from HERMES_HOME (inherited from the gateway that spawned
+# this hook) collapses all of a profile's sessions — chats, cron ticks, kanban
+# cards, subagents — onto one character. That is the intent: Hermes, Atlas and
+# Dossier are people, not processes.
+#
+# HERMES_HOME=/var/lib/hermes/.hermes          -> "hermes"   (default profile)
+# HERMES_HOME=/var/lib/hermes/.hermes/profiles/atlas -> "atlas"
+profile=hermes
+case "${HERMES_HOME:-}" in
+  */profiles/*) profile=$(basename "${HERMES_HOME%/}") ;;
+esac
+sid="profile:$profile"
+
+# The office renders the nameplate from basename(projectDir), and takes
+# projectDir from the event's `cwd`. Hermes' real cwd is the project being
+# worked on ("hermes-work", "nix-config"), which is exactly the duplication
+# this replaces. Anchor each profile to one real directory under the office's
+# own state dir: the label becomes the persona ("hermes", "atlas", "dossier").
+# mkdir -p keeps it honest — the path is real, not a fabricated label.
+cwd="$HOME/.pixel-agents/agents/$profile"
+mkdir -p "$cwd" 2>/dev/null || true
+
 case "$event" in
   on_session_start)                    ce=SessionStart ;;
   on_session_end | on_session_finalize) ce=SessionEnd ;;
@@ -111,8 +139,9 @@ mkdir -p "$state_dir" 2>/dev/null || true
 marker="$state_dir/session-$(printf '%s' "$sid" | tr -c 'A-Za-z0-9_-' '_')"
 
 if [ "$ce" = SessionEnd ]; then
-  rm -f "$marker" 2>/dev/null || true
-  send "$body"
+  # No-op on purpose. The character represents a PERSONA, not a session: ending
+  # one chat must not evict Hermes from the office. The office's own idle timer
+  # walks the cat to the sofa, which is the behaviour we want.
   exit 0
 fi
 
