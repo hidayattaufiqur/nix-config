@@ -1,0 +1,12 @@
+name: dispatch-gate
+version: 0.2.0
+description: "Resource gate in front of subagent fan-out, in two rules. (1) HEAVY: a delegate_task whose goal/context names a >2 GB command (nixos-rebuild, nix build/eval, npm install/run build, cargo/go build, docker build, systemd-run) is refused EVEN WHEN ALONE, because a subagent is a thread in the gateway's own cgroup and would take the gateway down with it; the message routes the work to the parent session via terminal(background=True) under systemd-run. (2) FAN-OUT: a multi-task batch is refused when /proc/meminfo MemAvailable is under 1228 MB or PSI memory is tight, with a directive to retry with one task. A single light child always passes. Fails OPEN: an unreadable /proc or any internal error allows the call, because a wrongly-allowed spawn costs one retry while a wrongly-blocking gate halts all delegation with nobody watching. Every verdict appends to decisions.jsonl. Companion to the static kanban.max_in_progress cap, which governs worker dispatch — there is no veto hook on that path."
+author: smolpanda
+kind: standalone
+platforms:
+  - linux
+provides_tools: []
+provides_hooks:
+  - pre_tool_call
+hooks:
+  - pre_tool_call

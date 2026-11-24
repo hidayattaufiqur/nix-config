@@ -26,6 +26,18 @@ let
   # revived, derive this from the bridge file again (see d365foEpoch above) —
   # do not reintroduce a literal.
   pixelAgentsEpoch = "retired";
+
+  # dispatchGateEpoch: hash of the dispatch-gate plugin source, so editing the
+  # plugin forces the gateway restart that makes the new code live.
+  #
+  # Plugins load ONCE per gateway process, and the dispatcher reads
+  # kanban.max_in_progress once when the watcher starts — neither is re-read on
+  # a config.yaml rewrite, and restartTriggers cannot hash a file regenerated
+  # during activation. Same failure class as d365foEpoch above: derive the token
+  # from the artifact that must change instead of remembering a number.
+  dispatchGateEpoch = builtins.substring 0 8 (builtins.hashString "sha256"
+    (builtins.readFile ./dispatch-gate/__init__.py
+     + builtins.readFile ./dispatch-gate/plugin.yaml));
   # ── Worker gateways (per-profile systemd services) ──────────────────────
   # The 6 worker profiles each run their own gateway so they can connect to
   # Discord as their own bot (mastermind = default profile, managed by
@@ -143,7 +155,13 @@ let
       # longer carries a bridge hash — pixelAgentsEpoch is now the constant
       # "retired" and the value below simply changed once, which is what makes
       # this switch restart the gateways and drop the dead hooks: block.
-      HERMES_CONFIG_EPOCH = "10-${d365foEpoch}-${pixelAgentsEpoch}";
+      # 2026-11-24: carries dispatchGateEpoch. ATLAS HOLDS THE KANBAN DISPATCHER
+      # LOCK (verified live: /proc/1930611 holds .dispatcher.lock), so this
+      # profile's config.yaml — not the default one — is what supplies
+      # kanban.max_in_progress. The activation script writes the block during
+      # activation, after restartTriggers hashes are taken, so the epoch is the
+      # only thing that makes the running dispatcher re-read it.
+      HERMES_CONFIG_EPOCH = "10-${d365foEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}";
 
     }
     // lib.optionalAttrs (name == "dossier") {
@@ -155,7 +173,10 @@ let
       # gained the hooks block, the unit env never changed, systemd correctly
       # did not restart, and the hooks were never registered. The smoke test
       # masked it — that invoked the bridge directly, not through this gateway.
-      HERMES_CONFIG_EPOCH = "5-${d365foEpoch}-${pixelAgentsEpoch}";
+      # 2026-11-24: carries dispatchGateEpoch too, for symmetry — if the lock
+      # ever lands here (atlas restarting, dossier winning the race) this profile
+      # supplies kanban.max_in_progress, and the caps must already be in place.
+      HERMES_CONFIG_EPOCH = "5-${d365foEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}";
     };
     serviceConfig = {
       Type = "simple";
@@ -374,7 +395,14 @@ in
       # never inspected. Ships in dry-run: it logs verdicts to
       # plugins/proactive-gate/decisions.jsonl and changes nothing until
       # PROACTIVE_GATE_MODE=enforce. See hosts/smolpanda/proactive-gate/.
-      plugins.enabled = [ "jev-gate" "proactive-gate" ];
+      # dispatch-gate plugin: refuses a MULTI-task delegate_task batch when
+      # MemAvailable is below the floor, so fan-out cannot walk the gateway into
+      # an OOM (subagents are threads in the gateway's own cgroup — there is no
+      # per-child cgroup to absorb the spike). A single child always passes; the
+      # block message tells the model to retry with one task or do the work
+      # in-session. Ships enforcing, fails OPEN, logs every verdict to
+      # plugins/dispatch-gate/decisions.jsonl.
+      plugins.enabled = [ "jev-gate" "proactive-gate" "dispatch-gate" ];
 
       security = {
         allow_data_training_tiers_noninteractive = true;
@@ -440,10 +468,28 @@ in
       };
       # Kanban: dispatch inside the gateway (default), orchestrator is the
       # default profile (empty orchestrator_profile falls back to it).
+      #
+      # Concurrency caps (2026-11-24). Both were UNSET, which is why the board
+      # grew 3-4 simultaneous workers on a 7.9G box and the OOM killer took them
+      # (and the gateway) mid-run. These are the native, zero-code answer to
+      # "serialize instead of spawning them all": dispatch_once treats
+      # max_in_progress as a LIVE in-flight cap (running_count + this tick's
+      # spawns), not a per-tick budget, so it cannot creep upward on a busy board.
+      #   max_in_progress            = 2  -> at most two workers host-wide.
+      #   max_in_progress_per_profile = 1 -> and never two of the same profile,
+      #     which is how one fan-out previously saturated a single profile's
+      #     browser pool / model quota while other profiles sat idle.
+      # There is NO veto hook on the worker-dispatch path (kanban_task_claimed
+      # fires inside the lock and observers' return values are ignored), so this
+      # is config, not plugin. The dispatch-gate plugin below covers the other
+      # surface — delegate_task batches — where a static number cannot see the
+      # host's live headroom.
       kanban = {
         dispatch_in_gateway = true;
         orchestrator_profile = "";
         auto_decompose = true;
+        max_in_progress = 2;
+        max_in_progress_per_profile = 1;
       };
       # Give slow remote MCP servers (microsoft_learn ~10s handshake) time to
       # land in the first-turn tool snapshot; the join returns instantly when
@@ -610,6 +656,22 @@ in
       ${pkgs.python3}/bin/python3 ${./jev-gate/worker-patch.py}
     '';
 
+  # ── kanban concurrency caps in the dispatcher-holding worker profiles ────
+  # kanban.max_in_progress is read by whichever gateway holds the singleton
+  # dispatcher lock, from ITS OWN config.yaml. Verified 2026-11-24 that this was
+  # atlas, whose config.yaml had no kanban block at all — so the caps in the
+  # default profile's settings (services.hermes-agent.settings.kanban) do not
+  # reach the process that dispatches. Both gateway profiles get the same caps;
+  # the one that wins the lock is then correct, and so is the failover.
+  #
+  # Sequencing matters: they touch different keys, but both write config.yaml,
+  # so chain them instead of letting two python processes race for one file.
+  # stringAfter the jev patch makes the order deterministic.
+  system.activationScripts.hermes-kanban-caps =
+    lib.stringAfter [ "users" "hermes-jev-gate-worker-config" ] ''
+      ${pkgs.python3}/bin/python3 ${./dispatch-gate/worker-kanban-caps.py}
+    '';
+
   # ── proactive-gate plugin install ────────────────────────────────────────
   # Relevancy/materiality gate for cron deliveries. Same lifecycle as jev-gate:
   # the plugin dir lives in the profile state dir that the CLI owns, so the
@@ -629,6 +691,25 @@ in
     mkdir -p "$dest"
     install -o smolpanda -g users -m 0660 -D ${./proactive-gate/plugin.yaml} "$dest/plugin.yaml"
     install -o smolpanda -g users -m 0660 -D ${./proactive-gate/__init__.py} "$dest/__init__.py"
+  '';
+
+  # ── dispatch-gate plugin install ─────────────────────────────────────────
+  # Same lifecycle as proactive-gate: the plugin dir lives in the profile state
+  # dir the CLI owns, so the flake copies the source in on every switch (a
+  # profile reset would otherwise leave plugins.enabled pointing at nothing).
+  #
+  # Default profile ONLY. This gates delegate_task, and Hermes is the only
+  # profile the operator dispatches subagents through (atlas/dossier run cards,
+  # they do not fan out). Worker-card delegation, if it ever happens, stays
+  # ungated by this plugin but is still bounded by kanban.max_in_progress above.
+  #
+  # decisions.jsonl is runtime state and deliberately NOT installed — it is the
+  # tuning record for the MemAvailable floor.
+  system.activationScripts.hermes-dispatch-gate = lib.stringAfter [ "users" ] ''
+    dest="/var/lib/hermes/.hermes/plugins/dispatch-gate"
+    mkdir -p "$dest"
+    install -o smolpanda -g users -m 0660 -D ${./dispatch-gate/plugin.yaml} "$dest/plugin.yaml"
+    install -o smolpanda -g users -m 0660 -D ${./dispatch-gate/__init__.py} "$dest/__init__.py"
   '';
 
   # ── quota snapshot scripts ───────────────────────────────────────────────
@@ -775,8 +856,34 @@ in
         # bridge is wired into atlas/config.yaml by activation, and shell hooks
         # register only at gateway boot. Carries pixelAgentsEpoch so a bridge
         # edit forces the restart (see the default profile's comment).
-        environment.HERMES_CONFIG_EPOCH = "18-${d365foEpoch}-${pixelAgentsEpoch}";
+        environment.HERMES_CONFIG_EPOCH = "18-${d365foEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}";
         serviceConfig.ReadWritePaths = [ "/home/smolpanda" ];
+        # Cgroup memory caps (2026-11-24). Previously BOTH were infinity, which
+        # is why the kernel OOM killer picked victims host-wide instead of
+        # failing inside the cgroup: on 2026-11-19 it killed hermes-agent's own
+        # MainThread at 3.7G twice, plus chromium at oom_score_adj=300, and took
+        # the dispatcher and every in-flight worker with it.
+        #
+        # Kanban workers are CHILDREN of this unit (same cgroup, since
+        # _default_spawn uses plain Popen), so this ceiling covers the gateway
+        # AND its workers — the unit that actually needs a limit.
+        #
+        # MemoryHigh is set CLOSE to MemoryMax on purpose. The old 800M high /
+        # 1200M max shape on the worker gateways produced pure throttling, not
+        # kills: 280,988 throttle events, patch writes hanging, `echo hi` taking
+        # 57s. A wide gap between high and max buys reclaim stalls, not safety.
+        #
+        # 4G with max_in_progress=2 (2 workers ~1G each + ~600M gateway) leaves
+        # headroom for one spike. Nothing here makes a >2G single task safe —
+        # that must not be carded to a worker at all (builds, nix eval, npm
+        # install); it belongs in the parent session, which the dispatch-gate
+        # plugin's block message says explicitly.
+        #
+        # OOMPolicy=stop + Restart=always means hitting the cap restarts the
+        # gateway in 5s; in-flight cards are reclaimed and re-queued by the
+        # dispatcher, which is a scoped failure instead of a random host-wide kill.
+        serviceConfig.MemoryHigh = "3G";
+        serviceConfig.MemoryMax = "4G";
         # Restart the gateway when the generated config.yaml or the merged .env
         # changes (auxiliary.vision, mcp_servers, secrets from sops, ...).
         # Without this, a nixos-rebuild switch regenerates them but the running

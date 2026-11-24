@@ -15,6 +15,29 @@ Workflow: `recall()` before work to fetch relevant context, `retain()` after wor
 Mission for hermes-agent bank: "You are the memory for a D365FO and NixOS consulting team. Prioritize extensibility, performance, and declarative Nix solutions." Use direct tool calls `hindsight_retain`, `hindsight_recall`, `hindsight_reflect` when available, otherwise HTTP to the Hindsight API.
 
 
+## Heavy tasks never leave this session (smolpanda, 7.9 GB)
+
+A subagent is a thread inside the gateway's own cgroup. There is no per-child
+cgroup to absorb a spike, so a child that needs more than ~2 GB of RAM takes the
+gateway and every sibling with it — that is the shape of every OOM here.
+
+Anything that can exceed ~2 GB must run in THIS session or with `terminal(
+background=True)`, never through `delegate_task` and never as a kanban card:
+
+- `nixos-rebuild`, `nix build`, `nix eval` of this flake (needs ~6 GB):
+  `systemd-run --user --scope --collect -p MemoryMax=6G -- …`
+- `npm install` / `npm run build` (fno-navigator alone throttled 280,988 times
+  in a 1200M worker cgroup and never finished), Go builds, indexer/catalog runs
+- anything that opens a large SQLite index or holds a whole corpus in memory
+
+The test is not "is it slow", it is "could its peak RSS exceed 2 GB". If yes,
+delegate the *reading and reporting*, never the build.
+
+`dispatch-gate` enforces the fan-out side: a multi-task `delegate_task` batch is
+refused when `MemAvailable` is under 1228 MB, and the refusal says to retry with
+one task. The worker-dispatch side is bounded by `kanban.max_in_progress`, not by
+this plugin — no veto hook exists on that path.
+
 ## Applying a Nix change on this host (smolpanda)
 
 `~/nix-config` is the source of truth; activation regenerates `/var/lib/hermes/.hermes/config.yaml` and each profile's `.env` from it. **Never run `nixos-rebuild switch` yourself** — it restarts the gateway that hosts your dispatcher and kills your own turn or worker. Use the root trigger instead.
