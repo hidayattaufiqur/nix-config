@@ -999,6 +999,55 @@ in
   sops.secrets."hindsight-access-key" = {
     sopsFile = ../../secrets/secrets-extra.yaml;
   };
+  # Google OAuth for the proactive calendar lane, stored as opaque single-line
+  # JSON strings so nothing has to parse YAML to use them.
+  #
+  # The SEED, not the runtime token: client_id/client_secret/refresh_token/
+  # scopes only. The access token is minted at runtime and expires within the
+  # hour, so storing it would put a live credential in the nix store and be
+  # stale before the next boot.
+  #
+  # Mode 0600 + owner smolpanda because google_api.py rewrites this file
+  # whenever it refreshes the access token: the activation script below
+  # symlinks $HERMES_HOME/google_token.json at the decrypted secret, so the
+  # refresh writes into tmpfs and is discarded at reboot, when
+  # sops-install-secrets re-decrypts the stored seed. sops stays authoritative
+  # — after a real re-auth push the new seed back with
+  # `sops set secrets/secrets-extra.yaml '["google-oauth-seed"]' --value-file …`.
+  sops.secrets."google-oauth-seed" = {
+    sopsFile = ../../secrets/secrets-extra.yaml;
+    owner = "smolpanda";
+    group = "users";
+    mode = "0600";
+  };
+  sops.secrets."google-oauth-client-secret" = {
+    sopsFile = ../../secrets/secrets-extra.yaml;
+    owner = "smolpanda";
+    group = "users";
+    mode = "0600";
+  };
+  # Point the two Google credential paths at the decrypted secrets. Symlinks
+  # rather than copies because the token file is written to on every refresh;
+  # a copy would drift from sops and a symlink cannot.
+  system.activationScripts.hermes-google-oauth = lib.stringAfter [ "users" ] ''
+    if [ -e ${config.sops.secrets."google-oauth-seed".path} ]; then
+      for pair in \
+        "${config.sops.secrets."google-oauth-seed".path}:google_token.json" \
+        "${config.sops.secrets."google-oauth-client-secret".path}:google_client_secret.json"
+      do
+        src="''${pair%%:*}"
+        name="''${pair##*:}"
+        dst="/var/lib/hermes/.hermes/$name"
+        if [ -f "$dst" ] && [ ! -L "$dst" ]; then
+          rm -f "$dst"   # plaintext copy from before this change
+        fi
+        ln -sfn "$src" "$dst"
+        chown -h smolpanda:users "$dst"
+      done
+    else
+      echo "hermes-google-oauth: $src not decrypted yet — skipping" >&2
+    fi
+  '';
   sops.templates."hermes-hindsight.env" = {
     content = ''
       HINDSIGHT_MODE=cloud
