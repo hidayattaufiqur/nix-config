@@ -67,31 +67,38 @@ Never write to Postgres `ods`; it is a read-only replica rebuilt at 06:00 and
 
 ## Mode 2 — batch triage (`[PROACTIVE_WATCHER_BATCH]`)
 
-The batch message is already deduplicated and threshold-filtered. No polling,
-no discovery — only judgement, then delivery.
+The batch message is already deduplicated, threshold-filtered and resolved. No
+polling, no discovery, no verification — only judgement, then text.
 
-1. **Resolve before delivering.** For each finding, check Hindsight
-   (`hindsight_recall`, called directly — never through `tool_call`) for a later
-   commitment that supersedes it ("already told him", "task shipped Tuesday",
-   "deadline moved"). Drop superseded findings silently.
-2. **Verify a live task only when the finding is a deadline and the clock is
-   inside the ODS swap gap (06:00–19:45 WIB).** Query the Tasks data source
-   `fd88b4e2-bb79-4944-91e3-0fd88473bbff` filtered to that task, or
-   `mcp__notion__API_retrieve_a_page` if you already hold the page id. One
-   query per task, no paging through the whole database. Completed / Discarded
-   ⇒ drop the finding.
-3. **Free-block framing.** For deadline findings, check today's calendar for a
-   free block (`gws calendar events list`, or the google-workspace
-   `google_api.py` fallback) and say when he can actually do it. If the
-   calendar is unavailable, say so in one clause; do not guess.
-4. **Nothing survives ⇒ reply exactly** `NO_REPLY` and stop. No explanation,
-   no "nothing to report".
-5. **Delivery is handled by the webhook route** (the finding text is posted to
-   #notifications with the mention prefix already applied, or #digest without
-   one). Your job is the final text; do not call send_message.
-6. **Budget: at most 4 tool calls per batch.** The checker already did the
-   counting. Never re-derive its numbers by listing database rows — if you want
-   a breakdown, use `check_deadlines.py`'s own SQL in one query.
+**This runs in a webhook session with no shell, no calendar and no Hindsight
+tools.** The tool list is small and fixed; if you find yourself calling
+`tool_search` to hunt for one, stop, because it is not there. Step 1 is the
+whole job.
+
+1. **Rewrite and return.** Each `[notifications]` / `[digest]` line is a finding
+   the checker already proved against the database. Apply the copy contract and
+   return the text. That is the entire task.
+2. **Drop a finding only when it is self-evidently stale on its face** — the
+   status in the line itself says Completed or Discarded. Do not go looking for
+   a fresher status, because you cannot reach one.
+3. **Nothing survives ⇒ reply exactly** `NO_REPLY` and stop. No explanation.
+4. **Delivery is the route's job.** The finding text is posted to #notifications
+   with the mention prefix, or #digest without one. Never call send_message.
+5. **Budget: zero tool calls.** A batch that spends an API call is a bug. The
+   deterministic layer did the work precisely so this step could be pure text.
+
+### What NOT to do in a batch
+
+Every one of these was tried in production and wasted the whole tick:
+
+- `tool_search` for `hindsight`, `calendar`, `terminal`, `date` — not available
+  in this session, and the batch needs none of them.
+- Re-querying Notion to confirm a task is still open. The line already carries
+  its status, quoted from the database.
+- Checking the calendar for a free block. The checker does not supply a slot, so
+  inventing the question produces an answer it cannot verify.
+- Re-deriving a burn figure from task rows. `check_deadlines.py` already applied
+  the rollup rule.
 
 ## Hard rules
 

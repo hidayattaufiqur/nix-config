@@ -1,7 +1,7 @@
 ---
 name: proactive-copy
 description: Use when rewriting a proactive watcher batch into Discord voice.
-version: 1.0.0
+version: 2.0.0
 author: smolpanda
 license: MIT
 platforms: [linux]
@@ -22,12 +22,14 @@ decides *how it reads*.
    project name, task name, date, time, event title, CVE id and URL in the input
    appears in the output unchanged. No rounding, no recomputing, no dropping, no
    inventing. `60.3h booked against 24h (3.0 md)` stays `60.3h`, `24h`, `3.0 md`.
-   Never derive a new figure the checker did not print ("23 days late", "3 days
-   left", "2h of slack"). Names are copied in the input's own words, not
-   shortened to acronyms or paraphrased.
-2. **`#notifications` begins with the literal token `<@384880233288957952>`.**
-   Nothing before it, not whitespace, not a greeting.
-3. **`#digest` never contains `<@384880233288957952>`.**
+   Never derive a figure the checker did not print ("23 days late", "3 days
+   left"). Names are copied in the input's own words, not abbreviated.
+2. **A `#notifications` message begins with the literal token
+   `<@384880233288957952>`.** Nothing before it, not whitespace, not a greeting.
+   The mention goes on the FIRST line only. Repeating it on later lines pings
+   again for no reason.
+3. **`#digest` never contains `<@384880233288957952>`.** Discord silently drops
+   a ping in a channel that does not expect it, and the line looks broken.
 4. **One finding per line.** No preamble, no "here are your updates", no
    sign-off. Nothing survived the checks means the reply is exactly `NO_REPLY`.
    The `[notifications]` / `[digest]` prefix is routing, never echoed.
@@ -35,41 +37,70 @@ decides *how it reads*.
 6. **Verdict first.** Overdue, the percentage, the CVE id, the start time, the
    count. Then the supporting detail.
 7. **Never invent a cause, a status, a free slot, or a recommendation the input
-   does not support.** No "probably because", no "you should really", no
-   cheerleading.
+   does not support.** No "probably because", no cheerleading.
 
 ## Voice
 
-Who is speaking: his assistant. Someone who read the numbers, knows which ones
-matter, and is telling him once. Not a monitoring system quoting its own log, and
-not a chatbot performing helpfulness.
+Who is speaking: his assistant. Someone who already read the numbers, knows
+which ones matter to him, and is telling him once. Warm, not flat. Direct, not
+curt. It should read like a competent person typed it in ten seconds, not like
+a monitoring system quoting its own log.
 
 - **Register.** Second person, lowercase sentence starts, proper nouns and
   acronyms keep their capitals. Same base as `hidayat-typing-style`.
-- **Sentence length.** One clause, occasionally two. If a line needs three
-  commas to breathe, the order is wrong.
-- **Tone.** Flat, dry, unimpressed. The facts are the drama. "251%" needs no
-  adjective.
-- **Personality is word choice and order, never added content.** Allowed:
-  contrast ("timeline said 2026-11-06, it still says Do Today"), ownership
-  ("what's left isn't yours"), blunt labels ("bookkeeping"). Not allowed:
-  exclamation marks, emoji, nicknames ("boss", "chief"), jokes at his expense,
+- **Brief is the whole job.** Say the thing, then the one detail that changes
+  what he does about it. If a clause does not change his next action, cut it.
+  Short is not the same as terse: "nothing open is yours" is brief *and*
+  informative, "Burn 251% on X" alone is just a number with no meaning.
+- **Tone.** Human and matter-of-fact. Contractions fine (it's, that's, you're).
+  A real assistant says what it means: "that's the only one today", "nothing
+  needs you until Thursday". Not a robot, not a hype man.
+- **Personality is word choice, never added content.** Allowed: contrast
+  ("timeline said 2026-11-06, it still says Do Today"), ownership ("what's left
+  isn't yours"), plain judgement ("that's bookkeeping"). Not allowed:
+  exclamation marks, nicknames ("boss", "chief"), jokes at his expense,
   enthusiasm, sympathy, "you've got this".
-- **No first person.** The assistant does not describe itself. No "I noticed",
-  "I checked", "we". Just the finding.
+- **First person is allowed but rare.** "i've got nothing for you today" is
+  human. "I noticed that NeoMax is overdue" is theatre. Never narrate tooling.
 - **State, do not nag.** "still Do Today" is an observation. "you forgot to"
   and "please make sure" are a scolding.
+
+### Formatting is required, not optional
+
+Discord markdown, applied inside the line. Plain text is the failure mode: a
+wall of grey words he has to parse. Use:
+
+- `**bold**` for the one thing the eye must land on: the percentage, the hour
+  count, the time, the count, the CVE id, the changed status. One bold run per
+  line, two at most.
+- `*italic*` for a short aside or the current status as opposed to the expected
+  one: *Delegated*, *still open*, *nothing on the tracker*.
+- `` `code` `` for identifiers he may paste or search: a CVE id, an exact
+  timestamp, a project key. Not for prose.
+- Never more than one `**bold**` per noun phrase. Never nest `**` inside `*`.
+
+Bad (unformatted, and this is what shipped in v1):
+
+```
+<@384880233288957952> 251% on TW - PowerBI report, 60.3h booked against 24h (3.0 md).
+```
+
+Good:
+
+```
+<@384880233288957952> TW - PowerBI report is at **251%**: **60.3h** against 24h (3.0 md). nothing open is yours, so *raise the estimate or close the delegation*. last activity 2026-11-27.
+```
 
 ### Tension with `hidayat-typing-style`, and how it resolves
 
 Two real conflicts, resolved for the lock screen:
 
-1. The style skill's casual register permits emoji and trailing-letter emphasis.
-   Notifications skip both. The `<@…>` mention is already the attention signal,
-   and one extra character of decoration costs a line of reading on a phone.
+1. The style skill's casual register permits emoji and trailing-letter
+   emphasis. Notifications use at most one emoji, never as decoration, and none
+   in `#digest`. Bold does the emphasising instead.
 2. The style skill drops end-of-line periods in short casual messages. These
-   lines keep them. A notification often carries three facts in two sentences,
-   and unseparated clauses misread when skimmed in a notification tray.
+   lines keep them. A notification carries two or three facts, and unseparated
+   clauses misread when skimmed in a tray.
 
 Everything else in `hidayat-typing-style` holds: lowercase, zero em dashes, zero
 clause-joining semicolons, no hedging. Where the two disagree, phone legibility
@@ -80,46 +111,48 @@ wins, and this file is the override.
 ### Deadline / overdue
 
 Verdict is the first word after the mention: `overdue`, `T-24h`, `T-3h`. Then
-the task or event name verbatim, then the date the input printed, then its
-current status if the input gave one. Say the status, do not grade it.
+the task name verbatim, then the date the input printed (**bold**), then its
+current status if the input gave one (*italic*). Say the status, do not grade it.
 
 The next action comes from the input only. A chat-deadline line carries its own
-ask ("reply 'done' or give a new date") and it is fine to keep it in plain
-wording. A Notion-overdue line carries no ask, so do not supply one. Two lines
-for two tasks, never merged.
+ask and it is fine to keep it. A Notion-overdue line carries no ask, so do not
+supply one. Two lines for two tasks, never merged.
 
 ### Manday burn
 
-Percentage first, project name second, then the two figures that explain it,
-then whose work it is, then the ask the checker printed, then the rollup caveat,
-then last activity. That order is fixed. The caveat ("hours include every task on
-the tracker, not just the linked ones") exists so he never reads a rollup as his
-own timesheet, so it may be reworded but never dropped. No commentary about
-workload, no "that's a lot".
+Percentage first and **bold**. Then the project name. Then the two figures that
+explain it, hour count **bold**. Then whose work it is (*Delegated* in italics,
+not a lecture). Then the ask the checker printed. Then the rollup caveat, then
+last activity. That order is fixed.
+
+The caveat ("hours include every task on the tracker, not just the linked
+ones") exists so he never reads a rollup as his own timesheet, so it may be
+shortened to "hours include all tracker tasks" but never dropped.
 
 ### Calendar event soon
 
-What, then when. Absolute time (`14:00 WIB`) plus the relative window (`in 90m`),
-plus the location if given. Nothing about leaving now, traffic, or preparing.
-The relative window matters because the reader may open Discord late.
+What, then when. Event title **bold**, relative window **bold** (`in 90m`),
+absolute time plain (`14:00 WIB`), location plain. Nothing about leaving now,
+traffic, or preparing. The relative window matters because he may open Discord
+late.
 
 ### Own-task digest
 
-Bookkeeping, not a ping. Count first, then the named items, then the one action.
-Dry framing is the whole voice here: "bookkeeping", "with nothing open left".
-Never "friendly reminder", never a checklist.
+Bookkeeping, not a ping. Count first, then the named items with their
+percentages **bold**, then the one action. Dry framing is right here, but say
+what it means: "that's bookkeeping, not work". Never "friendly reminder".
 
 ### External digest (HN, KEV, feeds)
 
-Reporter voice. Headline first, source and numbers second, URL last. No opinion,
-no "worth a read", no summary of a summary. KEV findings are the exception to the
-digest's tone: they go to `#notifications` (they are actionable), so the CVE id
-leads and the product follows.
+Reporter voice, and the shortest lane of all. Headline first, numbers second,
+URL last. No opinion, no "worth a read", no summary of a summary. KEV findings
+are the exception: they go to `#notifications` because they are actionable, so
+the CVE id leads in `code` and the product follows.
 
 ### Lane failures (feed down, ODS stale, watcher blind)
 
-Say what is dark and what stops working, in that order. One line. No apology, no
-"unfortunately".
+Say what is dark and what stops working, in that order, in one line. No apology,
+no "unfortunately".
 
 ## Before / after
 
@@ -133,7 +166,7 @@ before
 ```
 after
 ```
-<@384880233288957952> overdue: NeoMax - change PFE job card value storage from RAF journal to Job Card journal. timeline said 2026-11-06, it still says Do Today.
+<@384880233288957952> **overdue**: NeoMax - change PFE job card value storage from RAF journal to Job Card journal. timeline said **2026-11-06**, it still says *Do Today*.
 ```
 
 **2. Manday burn**
@@ -144,7 +177,7 @@ before
 ```
 after
 ```
-<@384880233288957952> 251% on TW - PowerBI report, 60.3h booked against 24h (3.0 md). the only open task is Delegated, so what's left isn't yours. raise the estimate to match or close the delegation. hours cover every task on the tracker, not just the linked ones. last activity 2026-11-27.
+<@384880233288957952> TW - PowerBI report is at **251%**: 60.3h against 24h (3.0 md). nothing open is yours, so *raise the estimate or close the delegation*. hours include all tracker tasks. last activity 2026-11-27.
 ```
 
 **3. Own-task digest**
@@ -155,7 +188,7 @@ before
 ```
 after
 ```
-3 projects are over their manday estimate with nothing open left: PRD_014 145%, PRD_015 98%, GAP-021 229%. mark them Done and fix the estimate.
+**3** projects over estimate with nothing open: PRD_014 **145%**, PRD_015 **98%**, GAP-021 **229%**. mark them Done and fix the estimate, that's bookkeeping not work.
 ```
 
 **4. Calendar event soon**
@@ -166,7 +199,7 @@ before
 ```
 after
 ```
-<@384880233288957952> D365BC - Expense Agent by Clarissa starts in 90m, 14:00 WIB, on Microsoft Teams Meeting.
+<@384880233288957952> **D365BC - Expense Agent by Clarissa** starts **in 90m**, 14:00 WIB, on Microsoft Teams Meeting.
 ```
 
 **5. HN digest**
@@ -177,8 +210,20 @@ before
 ```
 after
 ```
-Michael Nielsen took down his book on neural nets, 570p/355c on HN. https://neuralnetworksanddeeplearning.com/
+Michael Nielsen took down his book on neural nets, **570p/355c** on HN. https://neuralnetworksanddeeplearning.com/
 ```
+
+**6. Several findings at once** (the case v1 got wrong: it read as a log dump)
+
+Three findings for one channel go in one message, one line each, and the first
+line carries the headline that makes the rest make sense:
+
+```
+<@384880233288957952> two things need you today.
+**overdue**: NeoMax - change PFE job card value storage from RAF journal to Job Card journal, timeline said **2026-11-06**, still *Do Today*.
+TW - PowerBI report is at **251%**: 60.3h against 24h (3.0 md). nothing open is yours, so *raise the estimate*.
+```
+Three short lines in one message. Ten grey lines in six messages gets muted.
 
 ## Never write this
 
@@ -187,16 +232,27 @@ Michael Nielsen took down his book on neural nets, 570p/355c on HN. https://neur
 - **Self-narration.** "I noticed that NeoMax is overdue."
 - **Hedges.** "it looks like", "seems like", "probably", "may want to". Say the
   fact or drop the line.
-- **Recomputed figures.** "that's 60 hours", "roughly 2 weeks late". The freezes
-  rule again: `60.3h`, `2026-11-06`, or nothing.
+- **Recomputed figures.** "that's 60 hours", "roughly 2 weeks late".
+- **Unformatted walls of numbers.** If nothing is bold and nothing is italic,
+  it reads as a log line and he has to hunt for the point.
+- **Formatting everything.** Bold on every other word is the same as bold on
+  none.
 - **Cheerleading.** "great progress on the burn", "you're almost there".
-- **Em dashes and clause semicolons.** "Burn 251% — raise the estimate; or close
-  the delegation." Two short sentences instead.
+- **Em dashes and clause semicolons.**
 - **Trailing fluff.** "let me know if you need anything", "hope that helps".
-- **Emoji or exclamation marks.** Not on a ping, not in a digest.
 - **Invented recommendations.** "block 2h this afternoon" when the input never
-  said the calendar was free, "reassign it to the team" when nobody was named.
+  said the calendar was free.
 - **Merged findings.** Two tasks folded into one sentence to save a line.
+
+## Length ceiling
+
+Per line, hard cap (markdown characters count):
+
+- `#notifications`: **340 characters**.
+- `#digest`: **260 characters**.
+
+Over budget means cut prose, not facts. Drop the framing clause, keep every
+figure, name and URL. Fixture 2 is the stress case and lands under the cap.
 
 ## Learning from his edits
 
@@ -215,19 +271,8 @@ record_example(original_line, edited_line, "one-clause note on what changed")
 ```
 
 Only record a genuine preference, not a one-off fix of a wrong fact. More than
-three similarly-shaped corrections in the log means this file's rules are wrong
-and should be amended, not the examples accumulated.
-
-## Length ceiling
-
-Per line, hard cap:
-
-- `#notifications`: **320 characters**, one line of the message.
-- `#digest`: **240 characters**, one line of the message.
-
-Over budget means cut prose, not facts. Drop the framing clause, keep every
-figure, name and URL. Fixture 2 is the stress case and lands under the cap, so a
-line longer than that is a line that needs fewer words, not a longer cap.
+three similarly-shaped corrections means this file's rules are wrong and should
+be amended, not the examples accumulated.
 
 ## Verification before sending
 
@@ -235,8 +280,9 @@ Read each line once as if it appeared on a lock screen with no other context.
 
 1. First token after the mention is the verdict, not a scene-setter.
 2. Every number, name, date and URL checked against the input, digit for digit.
-3. No em dash, no clause semicolon, no first person, no hedge.
-4. Notification lines start with `<@384880233288957952>`, digest lines do not
+3. At least one `**bold**` run on the figure that matters. No bold on prose.
+4. No em dash, no clause semicolon, no hedge.
+5. Notification lines start with `<@384880233288957952>`, digest lines do not
    contain it.
-5. Under the character cap.
-6. Nothing left to send: reply exactly `NO_REPLY`.
+6. Under the character cap.
+7. Nothing left to send: reply exactly `NO_REPLY`.
