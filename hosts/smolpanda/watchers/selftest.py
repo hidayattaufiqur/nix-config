@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Self-check for the proactive watcher core. Run: python3 selftest.py
+
+No framework: assert-based, offline, no network.
+"""
+
+import json
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+STATE = tempfile.mkdtemp(prefix="watchers-selftest-")
+os.environ["WATCHERS_STATE_DIR"] = STATE
+os.environ["WATCHERS_JOBS_DIR"] = os.path.join(STATE, "jobs")
+
+import watcher_core as w  # noqa: E402
+
+
+def test_make_key_strips_numbers():
+    a = w.make_key("Burn 251% on TW - PowerBI report")
+    b = w.make_key("Burn 253% on TW - PowerBI report")
+    c = w.make_key("Burn 253% on Altel")
+    assert a == b, "a creeping percentage must not change the key"
+    assert a != c, "a different subject must change the key"
+
+
+def test_duplicate_number_stripping_is_global():
+    # Two different numbers in one finding still collapse — that is intended:
+    # the identity is the finding, not its readings.
+    assert w.make_key("67% of 100 used") == w.make_key("68% of 200 used")
+
+
+def test_day_scoping():
+    d1 = w.make_key("overdue task", "2026-11-28")
+    d2 = w.make_key("overdue task", "2026-11-29")
+    assert d1 != d2, "day scoping must make the same finding re-alert next day"
+    assert d1.startswith("2026-11-28|")
+
+
+def test_state_roundtrip_and_dedupe():
+    state = w.load_state("t1")
+    assert state["_sent_keys"] == []
+    key = w.make_key("x", w.today_wib())
+    assert not w.already_sent(state, key)
+    w.mark_sent(state, key)
+    w.save_state("t1", state)
+
+    again = w.load_state("t1")
+    assert w.already_sent(again, key), "a saved key must suppress the next run"
+    w.mark_sent(again, key)
+    assert again["_sent_keys"].count(key) == 1, "marking twice must not duplicate"
+
+
+def test_ttl_prunes_old_keys():
+    state = w.load_state("t2")
+    state["_sent_keys"] = ["2020-01-01|deadbeef", f"{w.today_wib()}|keepme"]
+    w.save_state("t2", state)
+    keys = w.load_state("t2")["_sent_keys"]
+    assert "2020-01-01|deadbeef" not in keys, "keys older than 14d must be pruned"
+    assert any(k.endswith("keepme") for k in keys)
+
+
+def test_corrupt_state_does_not_raise():
+    path = os.path.join(STATE, "corrupt.json")
+    with open(path, "w") as fh:
+        fh.write("{not json")
+    assert w.load_state("corrupt") == {"_sent_keys": []}
+
+
+def test_jobs_loader_skips_malformed():
+    jobs_dir = os.environ["WATCHERS_JOBS_DIR"]
+    os.makedirs(jobs_dir, exist_ok=True)
+    with open(os.path.join(jobs_dir, "good.json"), "w") as fh:
+        json.dump({"type": "deadline", "title": "Demo", "due": "2026-12-04T15:00:00+07:00"}, fh)
+    with open(os.path.join(jobs_dir, "bad.json"), "w") as fh:
+        fh.write("[[[")
+    with open(os.path.join(jobs_dir, "feed.json"), "w") as fh:
+        json.dump({"type": "watch_feed", "url": "https://example.com/feed.atom"}, fh)
+
+    deadlines = w.load_jobs("deadline")
+    assert [j["slug"] for j in deadlines] == ["good"], deadlines
+    feeds = w.load_jobs("watch_feed")
+    assert [j["slug"] for j in feeds] == ["feed"]
+
+
+def test_split_lines_routing():
+    import importlib
+    batch = importlib.import_module("proactive_batch")
+    buckets = batch.split_lines(
+        "[notifications] OVERDUE: demo\n"
+        "[digest] HN 500p — something\n"
+        "unprefixed line\n"
+        "\n"
+        "[notifications]   \n"
+    )
+    assert buckets["notifications"] == ["OVERDUE: demo", "unprefixed line"], buckets
+    assert buckets["digest"] == ["HN 500p — something"], buckets
+    assert len(buckets["notifications"]) == 2, "blank bodies must be dropped"
+
+
+def test_signature_shape_matches_adapter():
+    """HMAC must be sha256(timestamp + '.' + body) as hex — the V2 contract."""
+    import hashlib
+    import hmac
+    import importlib
+    batch = importlib.import_module("proactive_batch")
+    secret = "s3cr3t"
+
+    sent = {}
+
+    class _Resp:
+        status = 200
+        def read(self):
+            return b'{"status":"ok"}'
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        sent["url"] = req.full_url
+        sent["headers"] = {k.lower(): v for k, v in req.header_items()}
+        sent["body"] = req.data
+        return _Resp()
+
+    batch.urllib.request.urlopen = fake_urlopen
+    batch.PORT = "8644"  # type: ignore[attr-defined]
+    ok, detail = batch.post("proactive-notify", "hi", secret)
+    assert ok, detail
+    assert sent["url"].endswith("/webhooks/proactive-notify"), sent["url"]
+    assert json.loads(sent["body"])["message"] == "hi"
+
+    ts = sent["headers"]["x-webhook-timestamp"]
+    expected = hmac.new(secret.encode(), ts.encode() + b"." + sent["body"],
+                        hashlib.sha256).hexdigest()
+    assert sent["headers"]["x-webhook-signature-v2"] == expected, sent["headers"]
+
+
+def test_spool_resent_after_failed_delivery():
+    """A finding the gateway rejected must survive to the next tick."""
+    import importlib
+    batch = importlib.import_module("proactive_batch")
+    tmp = tempfile.mkdtemp(prefix="watchers-spool-")
+    batch.WATCHERS_DIR = __import__("pathlib").Path(tmp)
+    secret = os.path.join(tmp, "webhook-secret")
+    open(secret, "w").write("s3cr3t")
+    batch.SECRET_FILE = __import__("pathlib").Path(secret)
+    batch.run_checker = lambda name: (
+        "[notifications] OVERDUE: demo\n" if name == "check_deadlines.py" else ""
+    )
+
+    calls = []
+
+    def failing_post(route, message, sec):
+        calls.append((route, message))
+        return False, "connection refused"
+
+    batch.post = failing_post
+    assert batch.main() == 1
+    spool = os.path.join(tmp, "pending.log")
+    assert os.path.exists(spool), "failed delivery must spool"
+    assert "OVERDUE: demo" in open(spool).read()
+
+    # Next tick: no new findings, but the spooled line is retried.
+    batch.run_checker = lambda name: ""
+    batch.post = lambda route, message, sec: (calls.append((route, message)) or (True, "ok"))
+    assert batch.main() == 0
+    assert calls[-1][1] == "OVERDUE: demo", calls
+    assert not os.path.exists(spool), "spool must clear once delivered"
+
+
+if __name__ == "__main__":
+    failures = 0
+    for name, fn in sorted(globals().items()):
+        if not name.startswith("test_") or not callable(fn):
+            continue
+        try:
+            fn()
+            print(f"ok   {name}")
+        except AssertionError as exc:
+            failures += 1
+            print(f"FAIL {name}: {exc}")
+        except Exception as exc:  # noqa: BLE001
+            failures += 1
+            print(f"ERR  {name}: {type(exc).__name__}: {exc}")
+    print(f"\n{'PASS' if not failures else f'{failures} FAILURE(S)'}")
+    sys.exit(1 if failures else 0)

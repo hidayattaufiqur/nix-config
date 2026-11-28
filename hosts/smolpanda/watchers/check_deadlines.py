@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""Deadlines, project MD burn rate, ODS freshness.
+
+Read-only against the ODS (Postgres `ods` schema, reachable only through the
+notion-helix container — it publishes no host port). Writes go to Notion, which
+is the skill's job, not this script's.
+
+Tiers (highest precedence first):
+  1. chat_override job in jobs.d  -> T-24h, T-3h, overdue (daily)
+  2. Notion Timeline Date         -> T-24h, overdue (daily)
+  3. project burn >= MD_BURN_WARN_RATIO with >=1 open task -> once a day
+
+Usage: check_deadlines.py [--check]   (--check is the only mode; default too)
+"""
+
+import os
+import subprocess
+import shutil
+import sys
+from datetime import datetime, timedelta, timezone
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from watcher_core import (  # noqa: E402
+    WIB, already_sent, drop_job, emit, load_jobs, load_state, make_key,
+    mark_sent, save_state, today_wib,
+)
+
+CONTAINER = os.environ.get("ODS_CONTAINER", "notion-helix-notion-ods-1")
+BURN_RATIO = float(os.environ.get("MD_BURN_WARN_RATIO", "0.80"))
+MAX_ODS_AGE_H = float(os.environ.get("MAX_ODS_AGE_HOURS", "15.0"))
+OPEN_STATUSES = ("Completed", "Discarded")
+DEAD_PROJECT_STATUSES = ("Done", "Delegated/Dropped")
+JOB_LIFETIME_AFTER_DUE = timedelta(hours=48)
+# How far back an overdue Timeline Date still counts as a live deadline.
+OVERDUE_ALERT_WINDOW_H = int(os.environ.get("OVERDUE_ALERT_WINDOW_HOURS", str(24 * 21)))
+STALE_DIGEST_MIN = 3
+
+SQL_FRESH = "select to_char(synced_at at time zone 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS') from ods.ods_meta order by id desc limit 1;"
+
+SQL_TIMELINE = """
+select t.task_key, t.name, t.status, to_char(t.timeline_date,'YYYY-MM-DD')
+  from ods.task t
+ where t.timeline_date is not null
+   and t.status not in ('Completed','Discarded')
+   and t.timeline_date between current_date - 21 and current_date + 2
+ order by t.timeline_date
+ limit 50;
+"""
+
+SQL_STALE_COUNT = """
+select count(*)
+  from ods.task t
+ where t.timeline_date is not null
+   and t.status not in ('Completed','Discarded')
+   and t.timeline_date < current_date - 21;
+"""
+
+SQL_BURN = """
+select p.project_key, p.name, round(p.mandays,1), coalesce(sum(t.minutes),0),
+       count(*) filter (where t.status not in ('Completed','Discarded'))
+  from ods.project p
+  join ods.task_project tp on tp.project_key = p.project_key
+  join ods.task t on t.task_key = tp.task_key
+ where p.mandays is not null and p.mandays > 0
+   and p.status is not null and p.status not in ('Done','Delegated/Dropped')
+ group by 1,2,3
+having coalesce(sum(t.minutes),0) >= {ratio} * p.mandays * 8 * 60
+   and count(*) filter (where t.status not in ('Completed','Discarded')) >= 1
+ order by 4 desc
+ limit 10;
+""".format(ratio=BURN_RATIO)
+
+
+def query(sql):
+    """Run one read-only query inside the ODS container. None => unreachable."""
+    docker = shutil.which("docker") or "/run/current-system/sw/bin/docker"
+    if not shutil.which(docker) and not os.path.exists(docker):
+        return None
+    try:
+        out = subprocess.run(
+            [docker, "exec", CONTAINER, "psql", "-U", "notion", "-d", "notion",
+             "-AtF", "|", "-c", sql],
+            capture_output=True, text=True, timeout=60,
+        )
+    except Exception:
+        return None
+    if out.returncode != 0:
+        return None
+    return [line for line in out.stdout.splitlines() if line.strip()]
+
+
+def rows(lines):
+    parsed = []
+    for line in lines or []:
+        parsed.append(line.split("|"))
+    return parsed
+
+
+def upstream_down(state, day, what):
+    key = make_key(f"upstream-down {what}", day)
+    if already_sent(state, key):
+        return
+    mark_sent(state, key)
+    emit("notifications",
+         f"proactive watcher: {what} unreadable — deadlines/burn alerts are dark "
+         f"until it recovers (checked {datetime.now(WIB):%H:%M} WIB).")
+
+
+def chat_deadlines(state, day, now):
+    """Tier 1. Also drops jobs that are past due by more than 48h."""
+    for job in load_jobs("deadline"):
+        due_raw = job.get("due") or job.get("due_at")
+        title = job.get("title") or job.get("slug")
+        slug = job.get("slug")
+        try:
+            due = datetime.fromisoformat(str(due_raw))
+        except Exception:
+            emit("notifications",
+                 f"deadline job '{slug}' has an unparseable due date ({due_raw!r}) — fix jobs.d/{slug}.json")
+            continue
+        if due.tzinfo is None:
+            due = due.replace(tzinfo=WIB)
+        hours = (due - now).total_seconds() / 3600.0
+
+        if hours <= 0:
+            if now - due > JOB_LIFETIME_AFTER_DUE:
+                drop_job(slug)
+                continue
+            key = make_key(f"overdue chat {title}", day)
+            if not already_sent(state, key):
+                mark_sent(state, key)
+                emit("notifications",
+                     f"OVERDUE (said in chat): {title} — was due {due:%a %d %b %H:%M} WIB "
+                     f"({abs(hours):.0f}h ago). Reply 'done' or give a new date.")
+            continue
+
+        if hours <= 3:
+            key = make_key(f"t3 chat {title}", day)
+            if not already_sent(state, key):
+                mark_sent(state, key)
+                emit("notifications",
+                     f"T-3h: {title} — due {due:%H:%M} WIB today. Still open?")
+        if hours <= 24:
+            key = make_key(f"t24 chat {title}", day)
+            if not already_sent(state, key):
+                mark_sent(state, key)
+                emit("notifications",
+                     f"T-24h: {title} — due {due:%a %d %b %H:%M} WIB. "
+                     f"Not in Notion's Timeline Date; this comes from what you said in chat.")
+
+
+def notion_deadlines(state, day, now, lines, stale_count):
+    """Tier 2. Tasks whose Timeline Date is populated and still open.
+
+    Only a RECENT overdue window alerts (the SQL already bounds it to 21 days).
+    The ODS carries years of Delegated tasks whose Timeline Date was never
+    cleared; pinging about a 2024 task is noise that trains the user to ignore
+    the channel. Older ones collapse into one digest line a day.
+    """
+    chat_titles = {(j.get("title") or "").strip().lower() for j in load_jobs("deadline")}
+    for task_key, name, status, date_s in rows(lines):
+        if name.strip().lower() in chat_titles:
+            continue  # Tier 1 already owns this one
+        try:
+            due = datetime.strptime(date_s, "%Y-%m-%d").replace(hour=17, tzinfo=WIB)
+        except Exception:
+            continue
+        hours = (due - now).total_seconds() / 3600.0
+        if hours <= 0:
+            key = make_key(f"overdue notion {task_key}", day)
+            if not already_sent(state, key):
+                mark_sent(state, key)
+                emit("notifications",
+                     f"OVERDUE in Notion: {name} (Timeline Date {date_s}, status {status}).")
+        elif hours <= 24:
+            key = make_key(f"t24 notion {task_key}", day)
+            if not already_sent(state, key):
+                mark_sent(state, key)
+                emit("notifications",
+                     f"T-24h: {name} — Notion Timeline Date {date_s} (status {status}).")
+
+    if stale_count >= STALE_DIGEST_MIN:
+        key = make_key("stale timeline dates", day)
+        if not already_sent(state, key):
+            mark_sent(state, key)
+            emit("digest",
+                 f"{stale_count} open Notion tasks carry a Timeline Date older than "
+                 f"{OVERDUE_ALERT_WINDOW_H // 24}d — abandoned dates, not deadlines. "
+                 f"Clear them in the Tasks DB so the notification lane stays trustworthy.")
+
+
+def burn(state, day, lines):
+    """Tier 3. Project-level manday burn; once per day per project."""
+    for project_key, name, mandays, used_min, open_tasks in rows(lines):
+        try:
+            budget = float(mandays) * 8 * 60
+            used = float(used_min)
+        except Exception:
+            continue
+        if budget <= 0:
+            continue
+        pct = used / budget * 100.0
+        key = make_key(f"burn {project_key}", day)
+        if already_sent(state, key):
+            continue
+        mark_sent(state, key)
+        emit("notifications",
+             f"Burn {pct:.0f}% on {name} — {used/60:.1f}h of {float(mandays)*8:.0f}h "
+             f"({mandays} md), {open_tasks} task(s) still open. "
+             f"Either re-scope the estimate or wrap the remainder up.")
+
+
+def main():
+    now = datetime.now(WIB)
+    day = today_wib()
+    state = load_state("deadlines")  # load BEFORE evaluating
+
+    chat_deadlines(state, day, now)
+
+    fresh = query(SQL_FRESH)
+    if fresh is None:
+        upstream_down(state, day, "the Notion ODS (Postgres)")
+    else:
+        try:
+            synced = datetime.fromisoformat(fresh[0].strip()).replace(tzinfo=timezone.utc)
+            age_h = (datetime.now(timezone.utc) - synced).total_seconds() / 3600.0
+            if age_h > MAX_ODS_AGE_H:
+                key = make_key("ods stale", day)
+                if not already_sent(state, key):
+                    mark_sent(state, key)
+                    emit("notifications",
+                         f"ODS is {age_h:.1f}h old (notion-ods-sync.timer should swap 06:00 "
+                         f"and 19:45 WIB). Deadline/burn alerts use stale data — "
+                         f"check: systemctl --user status notion-ods-sync.service")
+        except Exception:
+            upstream_down(state, day, "the ODS sync timestamp")
+
+        timeline = query(SQL_TIMELINE)
+        if timeline is None:
+            upstream_down(state, day, "ods.task")
+        else:
+            stale_rows = query(SQL_STALE_COUNT)
+            try:
+                stale_count = int(stale_rows[0].strip()) if stale_rows else 0
+            except Exception:
+                stale_count = 0
+            notion_deadlines(state, day, now, timeline, stale_count)
+
+        burn_lines = query(SQL_BURN)
+        if burn_lines is None:
+            upstream_down(state, day, "ods.project (burn rate)")
+        else:
+            burn(state, day, burn_lines)
+
+    save_state("deadlines", state)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -856,7 +856,11 @@ in
         # bridge is wired into atlas/config.yaml by activation, and shell hooks
         # register only at gateway boot. Carries pixelAgentsEpoch so a bridge
         # edit forces the restart (see the default profile's comment).
-        environment.HERMES_CONFIG_EPOCH = "18-${d365foEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}";
+        # 2026-11-28: bumped 18 -> 19 so the gateway picks up
+        # platforms.webhook (proactive watchers POST to 127.0.0.1:8644).
+        # Platform adapters connect at gateway START; a config-only change
+        # would leave the listener absent and every watcher POST refused.
+        environment.HERMES_CONFIG_EPOCH = "19-${d365foEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}";
         serviceConfig.ReadWritePaths = [ "/home/smolpanda" ];
         # Cgroup memory caps (2026-11-24). Previously BOTH were infinity, which
         # is why the kernel OOM killer picked victims host-wide instead of

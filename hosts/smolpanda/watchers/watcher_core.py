@@ -1,0 +1,140 @@
+"""Shared helpers for the proactive watchers.
+
+Contract every ``check_*.py`` follows, copied from
+``quota_watch.sh -> quota_snapshot.py --check``:
+
+  * silent stdout + exit 0 when nothing crossed a threshold
+  * one ``[notifications] ...`` or ``[digest] ...`` line per finding
+  * state loaded BEFORE evaluating and saved AFTER, so a daily marker can
+    never be wiped by the save that follows it
+  * unreadable upstream => one daily-capped finding, never a silent failure
+  * missing binary => exit 0 silently
+
+State lives under /var/lib/hermes/watchers (writable by the agent); /etc and
+/var/lib root are read-only outside a rebuild, so nothing here may live there.
+"""
+
+import hashlib
+import json
+import os
+import re
+import tempfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+WIB = ZoneInfo("Asia/Jakarta")
+STATE_DIR = Path(os.environ.get("WATCHERS_STATE_DIR", "/var/lib/hermes/watchers/state"))
+JOBS_DIR = Path(os.environ.get("WATCHERS_JOBS_DIR", "/var/lib/hermes/watchers/jobs.d"))
+SENT_TTL_DAYS = 14
+
+# Stack the user actually runs. A KEV entry that matches none of these is
+# noise: the catalog covers ~1300 CVEs across every product on earth.
+STACK_KEYWORDS = (
+    "nixos", "nix", "tailscale", "wireguard", "golang", "go ", "node.js",
+    "nodejs", "node", "typescript", "npm", "docker", "containerd", "runc",
+    "kubernetes", "postgresql", "postgres", "redis", "chromium", "chrome",
+    "linux kernel", "openssh", "openssl", "dynamics", "microsoft",
+)
+
+
+def load_state(name):
+    """Load ``<name>.json`` defence-in-depth: any error => fresh state."""
+    path = STATE_DIR / f"{name}.json"
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            return {}
+        doc.setdefault("_sent_keys", [])
+        return doc
+    except FileNotFoundError:
+        return {"_sent_keys": []}
+    except Exception:
+        # A corrupt state file must not wedge the watcher forever. Keeping the
+        # file means a second failure is still visible in journalctl.
+        return {"_sent_keys": []}
+
+
+def save_state(name, doc):
+    """Atomic write (tmp + replace) with 14-day TTL pruning of ``_sent_keys``."""
+    sent = doc.get("_sent_keys") or []
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=SENT_TTL_DAYS)).date()
+    kept = []
+    for key in sent:
+        day = key.split("|", 1)[0] if "|" in key else ""
+        if day:
+            try:
+                if datetime.strptime(day, "%Y-%m-%d").date() < cutoff:
+                    continue
+            except ValueError:
+                pass
+        kept.append(key)
+    doc["_sent_keys"] = kept[-5000:]
+
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    path = STATE_DIR / f"{name}.json"
+    fd, tmp = tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp", dir=STATE_DIR)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=2, sort_keys=True)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def make_key(text, day=None):
+    """Stable identity for a finding: numbers erased, optionally day-scoped.
+
+    Volatile numbers are the whole point — a burn ratio creeping 80.1 -> 80.4
+    is the same finding, and re-hashing the digits re-notifies every tick.
+    """
+    norm = re.sub(r"\d+(?:[.,]\d+)?", "#", text or "")
+    norm = re.sub(r"\s+", " ", norm).strip().lower()
+    digest = hashlib.sha256(norm.encode()).hexdigest()[:16]
+    return f"{day}|{digest}" if day else digest
+
+
+def already_sent(state, key):
+    return key in (state.get("_sent_keys") or [])
+
+
+def mark_sent(state, key):
+    sent = state.setdefault("_sent_keys", [])
+    if key not in sent:
+        sent.append(key)
+
+
+def today_wib():
+    return datetime.now(WIB).strftime("%Y-%m-%d")
+
+
+def emit(channel, text):
+    """One finding line. The batch runner routes on the ``[channel]`` prefix."""
+    print(f"[{channel}] {text.strip()}")
+
+
+def load_jobs(job_type=None):
+    """Read jobs.d/*.json, skipping anything malformed instead of dying."""
+    jobs = []
+    try:
+        paths = sorted(JOBS_DIR.glob("*.json"))
+    except Exception:
+        return jobs
+    for path in paths:
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        doc.setdefault("slug", path.stem)
+        if job_type and doc.get("type") != job_type:
+            continue
+        jobs.append(doc)
+    return jobs
+
+
+def drop_job(slug):
+    try:
+        (JOBS_DIR / f"{slug}.json").unlink()
+    except Exception:
+        pass

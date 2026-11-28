@@ -10,6 +10,7 @@
     ./workloads.nix
     ./public.nix
     ./hermes.nix
+    ./watchers.nix
     ./hermes-chromium.nix
     ./nix-ld.nix
     ./d365fo-mcp.nix
