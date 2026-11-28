@@ -125,6 +125,53 @@ def today_wib():
     return period_wib("day")
 
 
+# ── Voice feedback loop ──────────────────────────────────────────────────────
+# The checker cannot know what the user changed in the delivered message, but the
+# agent can. After a batch is delivered, the agent compares what it sent against
+# what actually landed in Discord and records the diff here; proactive-copy reads
+# the newest few at the start of the next batch. Append-only JSONL, capped, so a
+# chatty week cannot grow it without bound.
+EXAMPLES_FILE = STATE_DIR / "copy-examples.jsonl"
+EXAMPLES_MAX = 40
+
+
+def record_example(original, edited, note=""):
+    """Append one before/after pair the agent learned from a real edit."""
+    entry = {
+        "at": datetime.now(WIB).strftime("%Y-%m-%dT%H:%M:%S"),
+        "before": (original or "").strip()[:600],
+        "after": (edited or "").strip()[:600],
+        "note": (note or "").strip()[:200],
+    }
+    if not entry["before"] or not entry["after"] or entry["before"] == entry["after"]:
+        return False
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        lines = []
+        if EXAMPLES_FILE.exists():
+            lines = [ln for ln in EXAMPLES_FILE.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        lines.append(json.dumps(entry, ensure_ascii=False))
+        EXAMPLES_FILE.write_text("\n".join(lines[-EXAMPLES_MAX:]) + "\n", encoding="utf-8")
+        return True
+    except Exception:
+        return False
+
+
+def recent_examples(limit=3):
+    """Newest feedback pairs, oldest-first so the agent reads them in order."""
+    try:
+        lines = [ln for ln in EXAMPLES_FILE.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    except Exception:
+        return []
+    out = []
+    for ln in lines[-limit:]:
+        try:
+            out.append(json.loads(ln))
+        except Exception:
+            continue
+    return out
+
+
 def emit(channel, text):
     """One finding line. The batch runner routes on the ``[channel]`` prefix."""
     print(f"[{channel}] {text.strip()}")

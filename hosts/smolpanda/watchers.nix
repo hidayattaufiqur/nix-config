@@ -39,9 +39,13 @@ let
 
         {message}
 
-        Follow the proactive-wire skill, Mode 2. Every delivered line MUST begin
-        with <@384880233288957952>. If nothing survives the checks, reply exactly
+        Follow the proactive-wire skill, Mode 2, then rewrite every line under
+        the copy contract below. Every delivered line MUST begin with
+        <@384880233288957952>. If nothing survives the checks, reply exactly
         NO_REPLY.
+
+        --- COPY CONTRACT (authoritative, from the proactive-copy skill) ---
+        ${builtins.readFile ./watchers/proactive-copy/SKILL.md}
       '';
       skills = [ "proactive-wire" ];
       deliver = "discord";
@@ -57,10 +61,13 @@ let
 
         {message}
 
-        Follow the proactive-wire skill, Mode 2. Do NOT include
-        <@384880233288957952> anywhere in the reply. Group by topic, one line
-        per item, no preamble. If nothing is worth reading, reply exactly
-        NO_REPLY.
+        Follow the proactive-wire skill, Mode 2, then rewrite every line under
+        the copy contract below. Do NOT include <@384880233288957952> anywhere in
+        the reply. One line per item, no preamble. If nothing is worth reading,
+        reply exactly NO_REPLY.
+
+        --- COPY CONTRACT (authoritative, from the proactive-copy skill) ---
+        ${builtins.readFile ./watchers/proactive-copy/SKILL.md}
       '';
       skills = [ "proactive-wire" ];
       deliver = "discord";
@@ -189,6 +196,12 @@ in
     sk="/var/lib/hermes/.hermes/skills/productivity/proactive-wire"
     mkdir -p "$sk"
     install -o ${role.user} -g users -m 0660 -D ${./watchers/proactive-wire/SKILL.md} "$sk/SKILL.md"
+
+    # The voice half. Separate skill so a copy tweak never risks the triage
+    # rules (and vice versa) — the route loads both on every batch.
+    ck="/var/lib/hermes/.hermes/skills/productivity/proactive-copy"
+    mkdir -p "$ck"
+    install -o ${role.user} -g users -m 0660 -D ${./watchers/proactive-copy/SKILL.md} "$ck/SKILL.md"
 
     # 3-line reflex in the gateway's working directory — the only path AGENTS.md
     # is discovered from here (hermes-work is not a git repo, so the merged

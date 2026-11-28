@@ -78,6 +78,28 @@ def test_unknown_period_rejected():
     raise AssertionError("an unknown period unit must raise, not silently pass")
 
 
+def test_copy_example_roundtrip():
+    # Isolated state: this writes files, and a leaked example would otherwise
+    # show up in the spool test's payload assertion.
+    saved = w.STATE_DIR, w.EXAMPLES_FILE
+    tmp = tempfile.mkdtemp(prefix="watchers-examples-")
+    w.STATE_DIR = __import__("pathlib").Path(tmp)
+    w.EXAMPLES_FILE = w.STATE_DIR / "copy-examples.jsonl"
+    try:
+        _assert_copy_example_roundtrip()
+    finally:
+        w.STATE_DIR, w.EXAMPLES_FILE = saved
+
+
+def _assert_copy_example_roundtrip():
+    assert w.record_example("Burn 251% on X", "x is at 251%, raise the estimate?") is True
+    got = w.recent_examples(5)
+    assert got, "a recorded example must come back"
+    assert got[-1]["after"].startswith("x is at 251%")
+    assert w.record_example("same", "same") is False, "an unchanged line is not a correction"
+    assert w.record_example("", "x") is False, "an empty before is not a correction"
+
+
 def test_ttl_prunes_old_keys():
     state = w.load_state("t2")
     state["_sent_keys"] = ["2020-01-01|deadbeef", f"{w.today_wib()}|keepme"]
@@ -192,7 +214,8 @@ def test_spool_resent_after_failed_delivery():
     batch.run_checker = lambda name: ""
     batch.post = lambda route, message, sec: (calls.append((route, message)) or (True, "ok"))
     assert batch.main() == 0
-    assert calls[-1][1] == "OVERDUE: demo", calls
+    assert "OVERDUE: demo" in calls[-1][1], calls
+    assert calls[-1][1].rstrip().endswith("OVERDUE: demo"), calls
     assert not os.path.exists(spool), "spool must clear once delivered"
 
 

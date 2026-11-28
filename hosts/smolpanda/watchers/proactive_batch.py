@@ -33,6 +33,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from watcher_core import recent_examples  # noqa: E402
+
 WATCHERS_DIR = Path(os.environ.get("WATCHERS_DIR", "/var/lib/hermes/watchers"))
 BIN_DIR = WATCHERS_DIR / "bin"
 STATE_DIR = WATCHERS_DIR / "state"
@@ -159,13 +162,28 @@ def main():
         return 1
     secret = SECRET_FILE.read_text(encoding="utf-8").strip()
 
+    # Voice feedback: d9s's own edits to past deliveries, injected as context so
+    # the agent matches what he actually changed instead of what we assumed.
+    # Added per bucket AFTER routing, so a non-prefixed line cannot be misfiled
+    # as a finding.
+    examples = recent_examples(3)
+    if examples:
+        block = ["[VOICE CORRECTIONS — his own edits to earlier notifications.",
+                 "These are style reference, NOT findings. Do not deliver them, do not",
+                 "treat them as things to report. Match the 'after' voice.]"]
+        for ex in examples:
+            block.append(f"before: {ex['before']}")
+            block.append(f"after:  {ex['after']}")
+        voice_context = "\n".join(block) + "\n\n"
+
     failed_lines = []
     for channel, lines in buckets.items():
         route = ROUTES.get(channel)
         if not route:
             log(f"proactive-batch: unknown channel {channel!r}, folded into notifications")
             route = ROUTES["notifications"]
-        ok, detail = post(route, "\n".join(lines), secret)
+        payload = (voice_context if examples else "") + "\n".join(lines)
+        ok, detail = post(route, payload, secret)
         log(f"proactive-batch: {channel} -> {route}: {'ok' if ok else 'FAILED'} ({detail})")
         if not ok:
             failed_lines.extend(f"[{channel}] {line}" for line in lines)
