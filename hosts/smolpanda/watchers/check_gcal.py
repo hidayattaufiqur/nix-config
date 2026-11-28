@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """Calendar events starting within the next 90 minutes.
 
-Backend order: `gws` (if installed) -> the bundled google-workspace
-`google_api.py` (OAuth token at $HERMES_HOME/google_token.json). Neither
-present means the calendar lane is dark: emit ONE finding (never day-scoped,
-so it does not repeat daily) telling the operator how to wire it, then stay
-silent until the credential appears.
+Backend: the bundled google-workspace `google_api.py`, which prefers the `gws`
+binary when installed and falls back to the Python client libraries. It owns
+the token refresh, so this script never touches OAuth itself.
+
+A missing token means the calendar lane is dark: emit ONE finding (never
+day-scoped, so it does not repeat daily) telling the operator how to wire it,
+then stay silent until the credential appears.
 
 Usage: check_gcal.py [--check]
 """
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -23,16 +24,47 @@ from watcher_core import (  # noqa: E402
 )
 
 WINDOW_MINUTES = int(os.environ.get("GCAL_LOOKAHEAD_MINUTES", "90"))
+# Google returns every event OVERLAPPING [timeMin, timeMax], so an all-day or
+# in-progress event comes back too. Only alert for events that have not started
+# yet; anything older than this grace is already under way and not actionable.
+START_GRACE_MIN = int(os.environ.get("GCAL_START_GRACE_MINUTES", "5"))
+# Events he schedules ON PURPOSE as background context (the DeepSeek off-peak
+# windows recur twice a day) would otherwise ping the notification lane ~15x a
+# week and train him to ignore it. Comma-separated case-insensitive substrings;
+# set GCAL_IGNORE_TITLES="" to alert on everything.
+IGNORE_TITLES = tuple(
+    t.strip().lower()
+    for t in os.environ.get(
+        "GCAL_IGNORE_TITLES", "DeepSeek Off-Peak Window"
+    ).split(",")
+    if t.strip()
+)
 HERMES_HOME = os.environ.get("HERMES_HOME", "/var/lib/hermes/.hermes")
 TOKEN = os.path.join(HERMES_HOME, "google_token.json")
-CLIENT = os.path.join(HERMES_HOME, "google_client_secret.json")
 GOOGLE_API = os.path.join(HERMES_HOME, "skills/productivity/google-workspace/scripts/google_api.py")
 PY = os.environ.get("WATCHERS_PYTHON") or "/run/current-system/sw/bin/python3"
 
 
-def _run(cmd):
+def _token_usable():
+    """A real token file carries refresh_token; the client-secret file does not."""
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        with open(TOKEN, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return False
+    if "installed" in data or "web" in data:
+        return False
+    return bool(data.get("refresh_token"))
+
+
+def _run(cmd):
+    # google_api.py resolves its own HERMES_HOME from the environment and falls
+    # back to ~/.hermes, which for this service user is the wrong tree. Pass the
+    # one this script already resolved.
+    env = dict(os.environ)
+    env["HERMES_HOME"] = HERMES_HOME
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=env)
     except Exception:
         return None
     if out.returncode != 0:
@@ -42,18 +74,11 @@ def _run(cmd):
 
 def fetch_events(start, end):
     """Return list of dicts with id/summary/start, or None when unavailable."""
-    gws = shutil.which("gws")
-    if gws:
-        raw = _run([gws, "calendar", "events", "list", "--calendar", "primary",
-                    "--time-min", start, "--time-max", end,
-                    "--max-results", "25", "--format", "json"])
-        parsed = _parse(raw)
-        if parsed is not None:
-            return parsed
-    if os.path.exists(GOOGLE_API) and os.path.exists(TOKEN) and os.path.exists(PY):
-        raw = _run([PY, GOOGLE_API, "calendar", "list", "--start", start, "--end", end])
-        return _parse(raw)
-    return None
+    if not os.path.exists(GOOGLE_API):
+        return None
+    raw = _run([PY, GOOGLE_API, "calendar", "list",
+                "--start", start, "--end", end, "--max", "25"])
+    return _parse(raw)
 
 
 def _parse(raw):
@@ -96,14 +121,14 @@ def main():
     start = now.replace(microsecond=0).isoformat()
     end = (now + timedelta(minutes=WINDOW_MINUTES)).replace(microsecond=0).isoformat()
 
-    if not (shutil.which("gws") or (os.path.exists(GOOGLE_API) and os.path.exists(TOKEN))):
+    if not _token_usable():
         key = make_key("gcal not wired")
         if not already_sent(state, key):
             mark_sent(state, key)
             emit("notifications",
-                 "Calendar watcher is dark: no `gws` binary and no OAuth token at "
-                 f"{TOKEN}. Run the google-workspace skill's setup (calendar only) "
-                 "and this lane starts reporting events <90m out.")
+                 f"Calendar watcher is dark: {TOKEN} holds no refresh_token. "
+                 "Finish the google-workspace OAuth setup (calendar scope) and "
+                 "this lane starts reporting events <90m out.")
         save_state("gcal", state)
         return 0
 
@@ -119,19 +144,24 @@ def main():
         return 0
 
     for ev in events:
+        if any(t in str(ev["summary"]).lower() for t in IGNORE_TITLES):
+            continue
+        try:
+            dt = datetime.fromisoformat(str(ev["start"]).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=WIB)
+        except Exception:
+            dt = None
+        if dt is not None and (dt - datetime.now(WIB)).total_seconds() / 60 < -START_GRACE_MIN:
+            continue  # already started — an overlap hit, not an upcoming event
         key = make_key(f"gcal {ev['id']}:{ev['start']}")
         if already_sent(state, key):
             continue
         mark_sent(state, key)
         when = ev["start"]
-        try:
-            dt = datetime.fromisoformat(when.replace("Z", "+00:00"))
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=WIB)
+        if dt is not None:
             mins = int((dt - datetime.now(WIB)).total_seconds() / 60)
             when = f"{dt.astimezone(WIB):%H:%M} WIB (in {mins}m)"
-        except Exception:
-            pass
         where = f" @ {ev['location']}" if ev["location"] else ""
         emit("notifications", f"Calendar: {ev['summary']} — {when}{where}")
 

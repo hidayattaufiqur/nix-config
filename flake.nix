@@ -48,12 +48,18 @@ inputs = {
   jev-mcp.url = "git+file:///home/smolpanda/Fun/Projects/jev-mcp";
   jev-mcp.inputs.nixpkgs.follows = "nixpkgs-unstable";
   jev-mcp.inputs.flake-utils.follows = "flake-utils";
+  # Google Workspace CLI (`gws`) — the execution backend the google-workspace
+  # skill prefers for Calendar/Gmail/Drive/Sheets/Docs. Not in nixpkgs, so it
+  # comes from upstream's own flake. No nixpkgs follows: its own pin is what the
+  # upstream cache was built against, and following ours would turn a cache hit
+  # into a 20-minute Rust build.
+  gws-cli.url = "github:googleworkspace/cli";
   sops-nix.url = "github:Mic92/sops-nix";
   # do NOT set inputs.nixpkgs.follows — let sops-nix use its own nixpkgs
   # (needs buildGo125Module, not available in 24.11)
 };
 
-outputs = { self, home-manager, nixpkgs, nixpkgs-unstable, nixpkgs-6e99f2a2, disko, hermes-agent, sops-nix, d365fo-mcp, jev-mcp, ... }@inputs:
+outputs = { self, home-manager, nixpkgs, nixpkgs-unstable, nixpkgs-6e99f2a2, disko, hermes-agent, sops-nix, d365fo-mcp, jev-mcp, gws-cli, ... }@inputs:
   let
     system = "x86_64-linux";
 
@@ -100,7 +106,7 @@ outputs = { self, home-manager, nixpkgs, nixpkgs-unstable, nixpkgs-6e99f2a2, dis
       };
     };
 
-    specialArgs = { inherit pkgs upkgs pinnedPkgs; } // { inherit d365fo-mcp jev-mcp; };
+    specialArgs = { inherit pkgs upkgs pinnedPkgs; } // { inherit d365fo-mcp jev-mcp gws-cli; };
 
     # Build sops-install-secrets using nixpkgs-unstable (has buildGo125Module).
     # The system nixpkgs (24.11) only ships up to buildGo124Module, so we

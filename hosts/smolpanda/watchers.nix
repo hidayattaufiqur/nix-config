@@ -1,4 +1,4 @@
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, gws-cli, ... }:
 
 # ── Proactive watchers ───────────────────────────────────────────────────────
 # Deterministic polling, LLM triage. The checkers are plain Python that print
@@ -68,6 +68,14 @@ let
     };
   };
 
+  # Google Workspace CLI. Fetched from upstream's flake (not nixpkgs) and pinned
+  # to the revision whose binary is already on the upstream cache, so this is a
+  # download, not a Rust build. The skill's google_api.py finds it via
+  # `shutil.which("gws")` and authenticates with $HERMES_HOME/google_token.json
+  # (passed through GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE), so no separate
+  # `gws auth login` is needed.
+  gwsPkg = gws-cli.packages.${pkgs.stdenv.hostPlatform.system}.default;
+
   # Rendered as Python because the secret is only known at runtime and must
   # never be interpolated into a store path.
   subscriptionsWriter = pkgs.writeText "watchers-subscriptions.py" ''
@@ -130,6 +138,10 @@ in
     "d ${watchersDir}/jobs.d 2770 ${role.user} users - -"
     "d ${watchersDir}/state  2770 ${role.user} users - -"
   ];
+
+  # gws: the Google Workspace execution backend for the google-workspace skill
+  # and the calendar lane in check_gcal.py.
+  environment.systemPackages = [ gwsPkg ];
 
   # ── Secret + route declarations ─────────────────────────────────────────
   # A oneshot rather than an activation script: it must run after the hermes
@@ -212,6 +224,8 @@ in
         "WATCHERS_DIR=${watchersDir}"
         "WATCHERS_PYTHON=${pkgs.python3}/bin/python3"
         "HERMES_WEBHOOK_PORT=8644"
+        # google_api.py (calendar lane) resolves its OAuth token from here.
+        "HERMES_HOME=/var/lib/hermes/.hermes"
         "PATH=/run/current-system/sw/bin"
       ];
     };
