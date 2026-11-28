@@ -22,12 +22,18 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from watcher_core import (  # noqa: E402
     WIB, already_sent, drop_job, emit, load_jobs, load_state, make_key,
-    mark_sent, save_state, today_wib,
+    mark_sent, period_wib, save_state, today_wib,
 )
 
 CONTAINER = os.environ.get("ODS_CONTAINER", "notion-helix-notion-ods-1")
 BURN_RATIO = float(os.environ.get("MD_BURN_WARN_RATIO", "0.80"))
 MAX_ODS_AGE_H = float(os.environ.get("MAX_ODS_AGE_HOURS", "15.0"))
+# How often a finding that persists may repeat. Deadlines are per-day: T-24h,
+# T-3h and overdue are each a one-shot per calendar day, which is the useful
+# cadence. A standing condition — burn over budget, an overdue task that has
+# been ignored for weeks — is per-week: repeating it daily trains the user to
+# scroll past the channel, and the fact does not change overnight anyway.
+STANDING_PERIOD = os.environ.get("STANDING_NOTIFY_PERIOD", "week")
 # Delegated work belongs to whoever it was handed to, so it is excluded from
 # every lane below — a Delegated leftover must not keep a project in the burn
 # lane nor show up as an overdue task.
@@ -101,8 +107,8 @@ def rows(lines):
     return parsed
 
 
-def upstream_down(state, day, what):
-    key = make_key(f"upstream-down {what}", day)
+def upstream_down(state, period, what):
+    key = make_key(f"upstream-down {what}", period)
     if already_sent(state, key):
         return
     mark_sent(state, key)
@@ -154,7 +160,7 @@ def chat_deadlines(state, day, now):
                      f"Not in Notion's Timeline Date; this comes from what you said in chat.")
 
 
-def notion_deadlines(state, day, now, lines, stale_count):
+def notion_deadlines(state, period, now, lines, stale_count):
     """Tier 2. Tasks whose Timeline Date is populated and still open.
 
     Only a RECENT overdue window alerts (the SQL already bounds it to 21 days).
@@ -172,7 +178,7 @@ def notion_deadlines(state, day, now, lines, stale_count):
             continue
         hours = (due - now).total_seconds() / 3600.0
         if hours <= 0:
-            key = make_key(f"overdue notion {task_key}", day)
+            key = make_key(f"overdue notion {task_key}", period)
             if not already_sent(state, key):
                 mark_sent(state, key)
                 emit("notifications",
@@ -185,7 +191,7 @@ def notion_deadlines(state, day, now, lines, stale_count):
                      f"T-24h: {name} — Notion Timeline Date {date_s} (status {status}).")
 
     if stale_count >= STALE_DIGEST_MIN:
-        key = make_key("stale timeline dates", day)
+        key = make_key("stale timeline dates", period)
         if not already_sent(state, key):
             mark_sent(state, key)
             emit("digest",
@@ -194,8 +200,8 @@ def notion_deadlines(state, day, now, lines, stale_count):
                  f"Clear them in the Tasks DB so the notification lane stays trustworthy.")
 
 
-def burn(state, day, lines):
-    """Tier 3. Project-level manday burn; once per day per project."""
+def burn(state, period, lines):
+    """Tier 3. Project-level manday burn; once per period per project."""
     for project_key, name, mandays, used_min, open_tasks, open_statuses in rows(lines):
         try:
             budget = float(mandays) * 8 * 60
@@ -205,19 +211,21 @@ def burn(state, day, lines):
         if budget <= 0:
             continue
         pct = used / budget * 100.0
-        key = make_key(f"burn {project_key}", day)
+        key = make_key(f"burn {project_key}", period)
         if already_sent(state, key):
             continue
         mark_sent(state, key)
-        # A Delegated leftover means the remaining work is not yours: say
-        # "re-scope" and stop, so the alert never sends him chasing someone
-        # else's task.
+        # The numbers are already booked; no amount of wrapping changes them.
+        # What the alert is actually asking for is a decision about the
+        # ESTIMATE, so name that and nothing else. A Delegated leftover means
+        # the remaining work is not yours, which makes "wrap up" impossible.
         statuses = (open_statuses or "").replace(",", ", ")
         yours = [s for s in (open_statuses or "").split(",") if s and s != "Delegated"]
         if yours:
-            ask = f"{open_tasks} task(s) still open ({statuses}) — re-scope or wrap up."
+            ask = f"{open_tasks} task(s) still open ({statuses}) — finish them and log the extra, or raise the manday estimate."
         else:
-            ask = f"only open task(s) are {statuses} — nothing left to wrap, re-scope the estimate."
+            ask = (f"no open work of yours is left ({statuses}) — the only fix is to "
+                   f"raise the manday estimate or reclassify the overrun.")
         emit("notifications",
              f"Burn {pct:.0f}% on {name} — {used/60:.1f}h of {float(mandays)*8:.0f}h "
              f"({mandays} md); {ask}")
@@ -226,19 +234,20 @@ def burn(state, day, lines):
 def main():
     now = datetime.now(WIB)
     day = today_wib()
+    period = period_wib(STANDING_PERIOD)   # standing conditions repeat per week
     state = load_state("deadlines")  # load BEFORE evaluating
 
     chat_deadlines(state, day, now)
 
     fresh = query(SQL_FRESH)
     if fresh is None:
-        upstream_down(state, day, "the Notion ODS (Postgres)")
+        upstream_down(state, period, "the Notion ODS (Postgres)")
     else:
         try:
             synced = datetime.fromisoformat(fresh[0].strip()).replace(tzinfo=timezone.utc)
             age_h = (datetime.now(timezone.utc) - synced).total_seconds() / 3600.0
             if age_h > MAX_ODS_AGE_H:
-                key = make_key("ods stale", day)
+                key = make_key("ods stale", period)
                 if not already_sent(state, key):
                     mark_sent(state, key)
                     emit("notifications",
@@ -246,24 +255,24 @@ def main():
                          f"and 19:45 WIB). Deadline/burn alerts use stale data — "
                          f"check: systemctl --user status notion-ods-sync.service")
         except Exception:
-            upstream_down(state, day, "the ODS sync timestamp")
+            upstream_down(state, period, "the ODS sync timestamp")
 
         timeline = query(SQL_TIMELINE)
         if timeline is None:
-            upstream_down(state, day, "ods.task")
+            upstream_down(state, period, "ods.task")
         else:
             stale_rows = query(SQL_STALE_COUNT)
             try:
                 stale_count = int(stale_rows[0].strip()) if stale_rows else 0
             except Exception:
                 stale_count = 0
-            notion_deadlines(state, day, now, timeline, stale_count)
+            notion_deadlines(state, period, now, timeline, stale_count)
 
         burn_lines = query(SQL_BURN)
         if burn_lines is None:
-            upstream_down(state, day, "ods.project (burn rate)")
+            upstream_down(state, period, "ods.project (burn rate)")
         else:
-            burn(state, day, burn_lines)
+            burn(state, period, burn_lines)
 
     save_state("deadlines", state)
     return 0

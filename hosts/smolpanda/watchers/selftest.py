@@ -53,6 +53,31 @@ def test_state_roundtrip_and_dedupe():
     assert again["_sent_keys"].count(key) == 1, "marking twice must not duplicate"
 
 
+
+def test_weekly_period_is_stable_across_the_week():
+    # Whatever day it is now, the weekly scope must be the same string all week
+    # and different from the daily one — otherwise a "weekly" nag fires daily.
+    weekly = w.period_wib("week")
+    daily = w.period_wib("day")
+    assert weekly == w.period_wib("week"), "weekly scope must be deterministic"
+    from datetime import datetime as _dt
+    weekday = _dt.strptime(weekly, "%Y-%m-%d").weekday()
+    assert weekday == 0, f"weekly scope must be a Monday, got weekday {weekday}"
+    # A standing finding keyed weekly must survive state pruning (needs a date).
+    key = w.make_key("burn prj:x", weekly)
+    doc = {"_sent_keys": [key]}
+    w.save_state("periodtest", doc)
+    assert key in w.load_state("periodtest")["_sent_keys"], "weekly key must survive pruning"
+
+
+def test_unknown_period_rejected():
+    try:
+        w.period_wib("month")
+    except ValueError:
+        return
+    raise AssertionError("an unknown period unit must raise, not silently pass")
+
+
 def test_ttl_prunes_old_keys():
     state = w.load_state("t2")
     state["_sent_keys"] = ["2020-01-01|deadbeef", f"{w.today_wib()}|keepme"]

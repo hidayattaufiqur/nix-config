@@ -103,8 +103,26 @@ def mark_sent(state, key):
         sent.append(key)
 
 
+def period_wib(unit="day"):
+    """A date-shaped dedupe scope: the same finding re-fires once per period.
+
+    ``day``  -> today
+    ``week`` -> the Monday of the current ISO week
+
+    Date-shaped on purpose: ``save_state`` prunes ``_sent_keys`` by parsing the
+    part before ``|`` as ``%Y-%m-%d``, so a scope has to look like a date or the
+    key never expires.
+    """
+    now = datetime.now(WIB)
+    if unit == "week":
+        now -= timedelta(days=now.weekday())
+    elif unit != "day":
+        raise ValueError(f"unknown period unit {unit!r}")
+    return now.strftime("%Y-%m-%d")
+
+
 def today_wib():
-    return datetime.now(WIB).strftime("%Y-%m-%d")
+    return period_wib("day")
 
 
 def emit(channel, text):

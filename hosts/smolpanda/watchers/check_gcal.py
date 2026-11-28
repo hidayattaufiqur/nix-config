@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from watcher_core import (  # noqa: E402
-    WIB, already_sent, emit, load_state, make_key, mark_sent, save_state,
+    WIB, already_sent, emit, load_state, make_key, mark_sent, period_wib, save_state,
 )
 
 WINDOW_MINUTES = int(os.environ.get("GCAL_LOOKAHEAD_MINUTES", "90"))
@@ -28,6 +28,8 @@ WINDOW_MINUTES = int(os.environ.get("GCAL_LOOKAHEAD_MINUTES", "90"))
 # in-progress event comes back too. Only alert for events that have not started
 # yet; anything older than this grace is already under way and not actionable.
 START_GRACE_MIN = int(os.environ.get("GCAL_START_GRACE_MINUTES", "5"))
+# A standing failure (auth broken, API down) repeats per week, not per day.
+STANDING_PERIOD = os.environ.get("STANDING_NOTIFY_PERIOD", "week")
 # Events he schedules ON PURPOSE as background context (the DeepSeek off-peak
 # windows recur twice a day) would otherwise ping the notification lane ~15x a
 # week and train him to ignore it. Comma-separated case-insensitive substrings;
@@ -134,7 +136,7 @@ def main():
 
     events = fetch_events(start, end)
     if events is None:
-        key = make_key("gcal", datetime.now(WIB).strftime("%Y-%m-%d"))
+        key = make_key("gcal unreadable", period_wib(STANDING_PERIOD))
         if not already_sent(state, key):
             mark_sent(state, key)
             emit("notifications",
