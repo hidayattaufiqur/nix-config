@@ -34,6 +34,9 @@ MAX_ODS_AGE_H = float(os.environ.get("MAX_ODS_AGE_HOURS", "15.0"))
 # been ignored for weeks — is per-week: repeating it daily trains the user to
 # scroll past the channel, and the fact does not change overnight anyway.
 STANDING_PERIOD = os.environ.get("STANDING_NOTIFY_PERIOD", "week")
+# A project is only "burning" while someone is still on it: an estimate blown
+# on work that stopped months ago is history, not a live alert.
+BURN_ACTIVE_WINDOW_D = int(os.environ.get("BURN_ACTIVE_WINDOW_DAYS", "45"))
 # Delegated work belongs to whoever it was handed to, so it is excluded from
 # every lane below — a Delegated leftover must not keep a project in the burn
 # lane nor show up as an overdue task.
@@ -65,22 +68,41 @@ select count(*)
 """
 
 SQL_BURN = """
-select p.project_key, p.name, round(p.mandays,1), coalesce(sum(t.minutes),0),
-       count(*) filter (where t.status not in ('Completed','Discarded')),
-       string_agg(distinct t.status, ',')
-         filter (where t.status not in ('Completed','Discarded'))
+with linked as (
+  select tp.project_key,
+         coalesce(sum(t.minutes), 0)                                    as linked_min,
+         count(*) filter (where t.status not in ('Completed','Discarded','Delegated'))
+                                                                       as open_mine,
+         count(*) filter (where t.status = 'Delegated')                 as open_delegated,
+         max(coalesce(t.ended_at, t.started_at))                        as last_activity
+    from ods.task_project tp
+    join ods.task t on t.task_key = tp.task_key
+   group by 1
+)
+select p.project_key, p.name, round(p.mandays,1),
+       -- The project row already carries Notion's own rollup of every task on
+       -- the tracker, including tasks that were never linked through
+       -- task_project (4 of the 15 TW PowerBI tasks live on TW - Internal
+       -- instead). Summing only the linked ones under-reports the burn, which
+       -- is what made this lane claim 251% was "already booked" with nothing
+       -- left to do. GREATEST keeps a freshly logged unlinked task visible
+       -- before Notion's rollup catches up.
+       greatest(coalesce(p.total_minutes, 0), coalesce(l.linked_min, 0)),
+       coalesce(l.open_mine, 0),
+       coalesce(l.open_delegated, 0),
+       to_char(l.last_activity, 'YYYY-MM-DD')
   from ods.project p
-  join ods.task_project tp on tp.project_key = p.project_key
-  join ods.task t on t.task_key = tp.task_key
+  left join linked l on l.project_key = p.project_key
  where p.mandays is not null and p.mandays > 0
    and p.status is not null and p.status not in ('Done','Delegated/Dropped')
- group by 1,2,3
-having coalesce(sum(t.minutes),0) >= {ratio} * p.mandays * 8 * 60
-   and count(*) filter (where t.status not in ('Completed','Discarded')) >= 1
+   and greatest(coalesce(p.total_minutes, 0), coalesce(l.linked_min, 0))
+       >= {ratio} * p.mandays * 8 * 60
+   -- A project is only "burning" while someone is still on it. Without this,
+   -- a stale estimate on an abandoned project keeps alerting forever.
+   and coalesce(l.last_activity, p.created_at) >= now() - interval '{active_days} days'
  order by 4 desc
  limit 10;
-""".format(ratio=BURN_RATIO)
-
+""".format(ratio=BURN_RATIO, active_days=BURN_ACTIVE_WINDOW_D)
 
 def query(sql):
     """Run one read-only query inside the ODS container. None => unreachable."""
@@ -201,8 +223,17 @@ def notion_deadlines(state, period, now, lines, stale_count):
 
 
 def burn(state, period, lines):
-    """Tier 3. Project-level manday burn; once per period per project."""
-    for project_key, name, mandays, used_min, open_tasks, open_statuses in rows(lines):
+    """Tier 3. Project-level manday burn, once per period per project.
+
+    Two outcomes, deliberately different channels:
+
+    * still live (open work of yours, or an open delegation) -> a notification,
+      because it is a decision waiting on you;
+    * finished but over budget -> one digest line for ALL such projects,
+      because "mark it Done and fix the estimate" is bookkeeping, not a ping.
+    """
+    finished_over = []
+    for project_key, name, mandays, used_min, open_mine, open_delegated, last_act in rows(lines):
         try:
             budget = float(mandays) * 8 * 60
             used = float(used_min)
@@ -211,24 +242,39 @@ def burn(state, period, lines):
         if budget <= 0:
             continue
         pct = used / budget * 100.0
+        mine, delegated = int(open_mine or 0), int(open_delegated or 0)
+
+        if not mine and not delegated:
+            finished_over.append(f"{name} {pct:.0f}%")
+            continue
+
         key = make_key(f"burn {project_key}", period)
         if already_sent(state, key):
             continue
         mark_sent(state, key)
-        # The numbers are already booked; no amount of wrapping changes them.
-        # What the alert is actually asking for is a decision about the
-        # ESTIMATE, so name that and nothing else. A Delegated leftover means
-        # the remaining work is not yours, which makes "wrap up" impossible.
-        statuses = (open_statuses or "").replace(",", ", ")
-        yours = [s for s in (open_statuses or "").split(",") if s and s != "Delegated"]
-        if yours:
-            ask = f"{open_tasks} task(s) still open ({statuses}) — finish them and log the extra, or raise the manday estimate."
+        # Used is the project's whole rollup, which includes tasks logged
+        # against a sibling project (TW's PowerBI work sits partly on TW -
+        # Internal). Never imply every booked hour is one of yours.
+        if mine:
+            ask = (f"{mine} of your own task(s) still open — finish and log them, "
+                   f"or raise the estimate to match.")
         else:
-            ask = (f"no open work of yours is left ({statuses}) — the only fix is to "
-                   f"raise the manday estimate or reclassify the overrun.")
+            ask = (f"the only open task is Delegated, so the remaining work is not "
+                   f"yours — raise the estimate to match or close the delegation.")
         emit("notifications",
-             f"Burn {pct:.0f}% on {name} — {used/60:.1f}h of {float(mandays)*8:.0f}h "
-             f"({mandays} md); {ask}")
+             f"Burn {pct:.0f}% on {name} — {used/60:.1f}h booked against "
+             f"{float(mandays)*8:.0f}h ({mandays} md). {ask} "
+             f"Hours include every task on the tracker, not just the linked ones. "
+             f"Last activity {last_act}.")
+
+    if len(finished_over) >= 2:
+        key = make_key("finished over budget", period)
+        if not already_sent(state, key):
+            mark_sent(state, key)
+            emit("digest",
+                 f"{len(finished_over)} projects are over their manday estimate with no "
+                 f"open task left ({', '.join(finished_over)}) — mark them Done and fix "
+                 f"the estimate, or the burn lane keeps flagging finished work.")
 
 
 def main():
