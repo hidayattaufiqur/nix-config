@@ -40,9 +40,9 @@ let
         {message}
 
         Follow the proactive-wire skill, Mode 2, then rewrite every line under
-        the copy contract below. Every delivered line MUST begin with
-        <@384880233288957952>. If nothing survives the checks, reply exactly
-        NO_REPLY.
+        the copy contract below. The message MUST begin with
+        <@384880233288957952> on its FIRST line only, never repeated on later
+        lines. If nothing survives the checks, reply exactly NO_REPLY.
 
         --- COPY CONTRACT (authoritative, from the proactive-copy skill) ---
         ${builtins.readFile ./watchers/proactive-copy/SKILL.md}
