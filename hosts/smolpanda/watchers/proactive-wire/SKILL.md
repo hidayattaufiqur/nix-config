@@ -71,13 +71,15 @@ The batch message is already deduplicated and threshold-filtered. No polling,
 no discovery — only judgement, then delivery.
 
 1. **Resolve before delivering.** For each finding, check Hindsight
-   (`hindsight_recall`) for a later commitment that supersedes it ("already
-   told him", "task shipped Tuesday", "deadline moved"). Drop superseded
-   findings silently.
-2. **In the ODS swap gap (06:00–19:45 WIB), verify live Notion `Status`**
-   before pinging about a task — the replica can be up to 13h stale. Use
-   `mcp__notion__API_retrieve_a_page` or a data-source query on
-   `fd88b4e2-bb79-4944-91e3-0fd88473bbff`. Completed ⇒ drop the finding.
+   (`hindsight_recall`, called directly — never through `tool_call`) for a later
+   commitment that supersedes it ("already told him", "task shipped Tuesday",
+   "deadline moved"). Drop superseded findings silently.
+2. **Verify a live task only when the finding is a deadline and the clock is
+   inside the ODS swap gap (06:00–19:45 WIB).** Query the Tasks data source
+   `fd88b4e2-bb79-4944-91e3-0fd88473bbff` filtered to that task, or
+   `mcp__notion__API_retrieve_a_page` if you already hold the page id. One
+   query per task, no paging through the whole database. Completed / Discarded
+   ⇒ drop the finding.
 3. **Free-block framing.** For deadline findings, check today's calendar for a
    free block (`gws calendar events list`, or the google-workspace
    `google_api.py` fallback) and say when he can actually do it. If the
@@ -87,6 +89,9 @@ no discovery — only judgement, then delivery.
 5. **Delivery is handled by the webhook route** (the finding text is posted to
    #notifications with the mention prefix already applied, or #digest without
    one). Your job is the final text; do not call send_message.
+6. **Budget: at most 4 tool calls per batch.** The checker already did the
+   counting. Never re-derive its numbers by listing database rows — if you want
+   a breakdown, use `check_deadlines.py`'s own SQL in one query.
 
 ## Hard rules
 
@@ -97,3 +102,7 @@ no discovery — only judgement, then delivery.
   read from a tool in this turn.
 - Burn rate is project-level: `SUM(task.minutes)` through `task_project`
   against `project.mandays * 8 * 60`. Never sum via `task.client_key`.
+- Task `Status` vocabulary is exactly `Do Later`, `Do Today`, `In-Progress`,
+  `Delegated`, `Discarded`, `Completed`. Project status adds `To Do`,
+  `Pending User Testing`, `Done`, `Delegated/Dropped`. `Done` is not a task
+  status — the API rejects it.

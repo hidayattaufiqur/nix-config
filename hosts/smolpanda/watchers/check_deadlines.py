@@ -28,11 +28,14 @@ from watcher_core import (  # noqa: E402
 CONTAINER = os.environ.get("ODS_CONTAINER", "notion-helix-notion-ods-1")
 BURN_RATIO = float(os.environ.get("MD_BURN_WARN_RATIO", "0.80"))
 MAX_ODS_AGE_H = float(os.environ.get("MAX_ODS_AGE_HOURS", "15.0"))
-OPEN_STATUSES = ("Completed", "Discarded")
+# Delegated work belongs to whoever it was handed to, so it is excluded from
+# every lane below — a Delegated leftover must not keep a project in the burn
+# lane nor show up as an overdue task.
+DEAD_STATUSES = ("Completed", "Discarded", "Delegated")
 DEAD_PROJECT_STATUSES = ("Done", "Delegated/Dropped")
 JOB_LIFETIME_AFTER_DUE = timedelta(hours=48)
 # How far back an overdue Timeline Date still counts as a live deadline.
-OVERDUE_ALERT_WINDOW_H = int(os.environ.get("OVERDUE_ALERT_WINDOW_HOURS", str(24 * 21)))
+OVERDUE_ALERT_WINDOW_H = int(os.environ.get("OVERDUE_ALERT_WINDOW_HOURS", str(24 * 45)))
 STALE_DIGEST_MIN = 3
 
 SQL_FRESH = "select to_char(synced_at at time zone 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS') from ods.ods_meta order by id desc limit 1;"
@@ -41,23 +44,25 @@ SQL_TIMELINE = """
 select t.task_key, t.name, t.status, to_char(t.timeline_date,'YYYY-MM-DD')
   from ods.task t
  where t.timeline_date is not null
-   and t.status not in ('Completed','Discarded')
-   and t.timeline_date between current_date - 21 and current_date + 2
+   and t.status not in ('Completed','Discarded','Delegated')
+   and t.timeline_date between current_date - {window} and current_date + 2
  order by t.timeline_date
  limit 50;
-"""
+""".format(window=OVERDUE_ALERT_WINDOW_H // 24)
 
 SQL_STALE_COUNT = """
 select count(*)
   from ods.task t
  where t.timeline_date is not null
-   and t.status not in ('Completed','Discarded')
+   and t.status not in ('Completed','Discarded','Delegated')
    and t.timeline_date < current_date - 21;
 """
 
 SQL_BURN = """
 select p.project_key, p.name, round(p.mandays,1), coalesce(sum(t.minutes),0),
-       count(*) filter (where t.status not in ('Completed','Discarded'))
+       count(*) filter (where t.status not in ('Completed','Discarded')),
+       string_agg(distinct t.status, ',')
+         filter (where t.status not in ('Completed','Discarded'))
   from ods.project p
   join ods.task_project tp on tp.project_key = p.project_key
   join ods.task t on t.task_key = tp.task_key
@@ -191,7 +196,7 @@ def notion_deadlines(state, day, now, lines, stale_count):
 
 def burn(state, day, lines):
     """Tier 3. Project-level manday burn; once per day per project."""
-    for project_key, name, mandays, used_min, open_tasks in rows(lines):
+    for project_key, name, mandays, used_min, open_tasks, open_statuses in rows(lines):
         try:
             budget = float(mandays) * 8 * 60
             used = float(used_min)
@@ -204,10 +209,18 @@ def burn(state, day, lines):
         if already_sent(state, key):
             continue
         mark_sent(state, key)
+        # A Delegated leftover means the remaining work is not yours: say
+        # "re-scope" and stop, so the alert never sends him chasing someone
+        # else's task.
+        statuses = (open_statuses or "").replace(",", ", ")
+        yours = [s for s in (open_statuses or "").split(",") if s and s != "Delegated"]
+        if yours:
+            ask = f"{open_tasks} task(s) still open ({statuses}) — re-scope or wrap up."
+        else:
+            ask = f"only open task(s) are {statuses} — nothing left to wrap, re-scope the estimate."
         emit("notifications",
              f"Burn {pct:.0f}% on {name} — {used/60:.1f}h of {float(mandays)*8:.0f}h "
-             f"({mandays} md), {open_tasks} task(s) still open. "
-             f"Either re-scope the estimate or wrap the remainder up.")
+             f"({mandays} md); {ask}")
 
 
 def main():
