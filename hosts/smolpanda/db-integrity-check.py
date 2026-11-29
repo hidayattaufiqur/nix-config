@@ -131,7 +131,35 @@ def load_baseline() -> dict:
 
 
 def save_baseline(results: list[dict]) -> None:
-    data = {r["db"]: {"counts": r["counts"], "saved_at": time.time()} for r in results}
+    data = {
+        r["db"]: {
+            "counts": r["counts"],
+            # Orphan/FK counts are baselined too, not just row counts.
+            #
+            # Hermes' own session-delete path deliberately orphans children
+            # ("Children of every deleted parent are orphaned, not
+            # cascade-deleted" — hermes_cli/web_routers/sessions.py), and
+            # session_model_usage's ON DELETE CASCADE never fires because the
+            # app does not set PRAGMA foreign_keys=ON. So a permanent, harmless
+            # residue of orphan rows is the EXPECTED steady state on any DB that
+            # has had a session deleted. Treating any non-zero count as a warning
+            # made this unit fail every single night from 2026-11-20 onward
+            # (6 orphans / 319 FK rows, constant) which destroys the
+            # `systemctl --failed` signal the unit exists to provide.
+            #
+            # Baselining makes the check about CHANGE, which is what actually
+            # indicates damage: the 2026-11-01 incident dropped 108 session rows
+            # and orphaned 12,403 messages, so the count jumping is the signal,
+            # not the count existing.
+            "orphans": {
+                "orphan_messages": r["orphan_messages"],
+                "orphan_usage": r["orphan_usage"],
+                "fk_total": r["fk_total"],
+            },
+            "saved_at": time.time(),
+        }
+        for r in results
+    }
     tmp = BASELINE + ".tmp"
     with open(tmp, "w") as f:
         json.dump(data, f, indent=1)
@@ -153,18 +181,61 @@ def assess(r: dict, baseline: dict) -> tuple[int, list[str]]:
             sev = max(sev, 2)
             notes.append(f"{key}: {v}")
 
-    if r["orphan_messages"] > ORPHAN_WARN:
+    db_base = baseline.get(r["db"], {})
+    prev_orphans = db_base.get("orphans") or {}
+
+    def _prev(key: str) -> int | None:
+        v = prev_orphans.get(key)
+        return v if isinstance(v, int) else None
+
+    # Absolute ceiling: this many orphans is damage no matter what the baseline
+    # says (a single delete cannot produce it; it means rows vanished).
+    if r["orphan_messages"] >= ORPHAN_WARN:
         sev = max(sev, 2)
         notes.append(f"{r['orphan_messages']} orphaned session_ids in messages")
     elif r["orphan_messages"]:
-        sev = max(sev, 1)
-        notes.append(f"{r['orphan_messages']} orphaned session_ids (below warn threshold)")
+        prev = _prev("orphan_messages")
+        if prev is None:
+            # No orphan baseline yet (first run after this patch, or a fresh
+            # DB): adopt the current count as normal. Warning here would fail
+            # one more night for residue that predates the measurement.
+            notes.append(
+                f"{r['orphan_messages']} orphaned session_ids "
+                "(no orphan baseline yet — adopting as normal)"
+            )
+        elif r["orphan_messages"] > prev:
+            sev = max(sev, 1)
+            notes.append(
+                f"orphaned session_ids GREW {prev} -> {r['orphan_messages']} "
+                f"({r['orphan_messages'] - prev:+d})"
+            )
 
     if r["orphan_usage"]:
-        sev = max(sev, 1)
-        notes.append(f"{r['orphan_usage']} orphaned session_model_usage rows")
+        prev = _prev("orphan_usage")
+        if prev is not None and r["orphan_usage"] > prev:
+            sev = max(sev, 1)
+            notes.append(
+                f"orphaned session_model_usage rows GREW {prev} -> "
+                f"{r['orphan_usage']} ({r['orphan_usage'] - prev:+d})"
+            )
+        elif prev is None:
+            notes.append(
+                f"{r['orphan_usage']} orphaned session_model_usage rows "
+                "(no orphan baseline yet — adopting as normal)"
+            )
 
-    base = baseline.get(r["db"], {}).get("counts", {})
+    # FK violations are the same rows counted per-child; a jump means the same
+    # thing as an orphan jump. Report growth, not presence.
+    if r["fk_total"]:
+        prev = _prev("fk_total")
+        if prev is not None and r["fk_total"] > prev:
+            sev = max(sev, 1)
+            notes.append(
+                f"fk violations GREW {prev} -> {r['fk_total']} "
+                f"({r['fk_total'] - prev:+d})"
+            )
+
+    base = db_base.get("counts", {})
     for t, cur_n in r["counts"].items():
         prev = base.get(t)
         if isinstance(prev, int) and isinstance(cur_n, int) and prev:
@@ -216,7 +287,25 @@ def main() -> int:
                 print("\nall databases healthy")
 
     if not args.no_baseline:
-        save_baseline(results)
+        # Do NOT persist a DEgraded measurement. If anything warned or failed,
+        # the next run must compare against the last HEALTHY state, or one bad
+        # night silently becomes the new normal and the drift disappears from
+        # the record — the exact "shrink until silent" failure this script is
+        # built to avoid. Seeded baselines (no orphan block yet) still save, so
+        # the first patched run can adopt the existing residue.
+        seeded = any(
+            "no orphan baseline yet" in n
+            for r in results
+            for n in r["notes"]
+        )
+        if worst == 0 or seeded:
+            save_baseline(results)
+        else:
+            print(
+                f"baseline NOT updated (status {worst}) — keeping the last "
+                "healthy baseline so the next run still sees this change",
+                file=sys.stderr,
+            )
 
     return worst
 
