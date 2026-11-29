@@ -109,6 +109,45 @@ def test_ttl_prunes_old_keys():
     assert any(k.endswith("keepme") for k in keys)
 
 
+def test_every_deadline_lane_runs_without_a_nameerror():
+    """A rename that misses one branch must fail here, not in production.
+
+    The T-24h path only runs when a task is due within a day, so a live smoke
+    test on a quiet day never touches it. Call every lane directly with rows
+    that force each branch.
+    """
+    import importlib
+    cd = importlib.import_module("check_deadlines")
+
+    saved = w.STATE_DIR, w.EXAMPLES_FILE
+    tmp = tempfile.mkdtemp(prefix="watchers-lanes-")
+    w.STATE_DIR = __import__("pathlib").Path(tmp)
+    w.EXAMPLES_FILE = w.STATE_DIR / "copy-examples.jsonl"
+
+    emitted = []
+    real_emit = cd.emit
+    cd.emit = lambda channel, text: emitted.append((channel, text))
+    try:
+        state = {}
+        period = w.period_wib("week")
+        # due in 12h -> T-24h branch, due 30d ago -> overdue branch
+        soon = (__import__("datetime").datetime.now(w.WIB)
+                + __import__("datetime").timedelta(hours=12)).strftime("%Y-%m-%d")
+        past = (__import__("datetime").datetime.now(w.WIB)
+                - __import__("datetime").timedelta(days=2)).strftime("%Y-%m-%d")
+        cd.notion_deadlines(state, period, __import__("datetime").datetime.now(w.WIB),
+                            [f"t1|task soon|Do Later|{soon}", f"t2|task late|Do Today|{past}"], 0)
+        cd.burn(state, period, [f"prj:x|Proj X|1.0|900|0|1|2026-11-01"])
+        cd.burn(state, period, [f"prj:y|Proj Y|1.0|900|0|0|2026-11-01"])
+        cd.upstream_down(state, period, "the test ODS")
+        channels = {c for c, _ in emitted}
+        assert emitted, "lanes must emit something for these rows"
+        assert "notifications" in channels
+    finally:
+        cd.emit = real_emit
+        w.STATE_DIR, w.EXAMPLES_FILE = saved
+
+
 def test_corrupt_state_does_not_raise():
     path = os.path.join(STATE, "corrupt.json")
     with open(path, "w") as fh:

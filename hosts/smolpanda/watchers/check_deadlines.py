@@ -206,7 +206,7 @@ def notion_deadlines(state, period, now, lines, stale_count):
                 emit("notifications",
                      f"OVERDUE in Notion: {name} (Timeline Date {date_s}, status {status}).")
         elif hours <= 24:
-            key = make_key(f"t24 notion {task_key}", day)
+            key = make_key(f"t24 notion {task_key}", period)
             if not already_sent(state, key):
                 mark_sent(state, key)
                 emit("notifications",
