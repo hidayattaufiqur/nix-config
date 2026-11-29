@@ -1,0 +1,10 @@
+{
+  "slug": "nixos_news",
+  "type": "watch_feed",
+  "title": "NixOS news",
+  "url": "https://nixos.org/blog/announcements-rss.xml",
+  "keywords": [
+    "nixos",
+    "release"
+  ]
+}

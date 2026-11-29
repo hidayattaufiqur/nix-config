@@ -1,0 +1,9 @@
+{
+  "slug": "github_nixos_releases",
+  "type": "watch_feed",
+  "title": "nixpkgs releases",
+  "url": "https://github.com/NixOS/nixpkgs/releases.atom",
+  "keywords": [
+    "nixpkgs"
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "slug": "go_blog",
+  "type": "watch_feed",
+  "title": "Go blog",
+  "url": "https://go.dev/blog/feed.atom",
+  "keywords": [
+    "go",
+    "golang"
+  ]
+}

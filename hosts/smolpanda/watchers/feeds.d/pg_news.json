@@ -1,0 +1,10 @@
+{
+  "slug": "pg_news",
+  "type": "watch_feed",
+  "title": "PostgreSQL news",
+  "url": "https://www.postgresql.org/news.rss",
+  "keywords": [
+    "postgres",
+    "pg"
+  ]
+}

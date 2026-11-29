@@ -1,0 +1,11 @@
+{
+  "slug": "nixpkgs_unstable",
+  "type": "watch_feed",
+  "title": "NixOS news",
+  "url": "https://nixos.org/news-rss.xml",
+  "keywords": [
+    "nixos",
+    "nixpkgs",
+    "release"
+  ]
+}

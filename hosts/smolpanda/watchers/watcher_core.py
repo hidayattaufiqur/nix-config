@@ -30,12 +30,32 @@ SENT_TTL_DAYS = 14
 
 # Stack the user actually runs. A KEV entry that matches none of these is
 # noise: the catalog covers ~1300 CVEs across every product on earth.
-STACK_KEYWORDS = (
-    "nixos", "nix", "tailscale", "wireguard", "golang", "go ", "node.js",
-    "nodejs", "node", "typescript", "npm", "docker", "containerd", "runc",
-    "kubernetes", "postgresql", "postgres", "redis", "chromium", "chrome",
-    "linux kernel", "openssh", "openssl", "dynamics", "microsoft",
-)
+# What Hidayat actually works on and reads about, grouped so a story can be
+# scored by which lane it lands in rather than by raw popularity. Weights exist
+# because "microsoft" appears in ordinary business news while "x++" appears
+# nowhere else, and HN points measure the crowd, not his interests.
+INTEREST_WEIGHTS = {
+    # day job
+    "x++": 5, "d365": 5, "dynamics 365": 5, "axapta": 5, "f&o": 4,
+    "finance and operations": 4, "dataverse": 3, "power bi": 3, "powerbi": 3,
+    "power platform": 3, "erp": 3, "ssrs": 4,
+    # toolchain, where he spends his own time
+    "nixos": 4, "nix": 2, "flake": 2, "home-manager": 3, "tailscale": 3,
+    "wireguard": 3, "systemd": 2,
+    # languages and data
+    "golang": 3, "rust": 3, "sqlite": 4, "postgres": 4, "postgresql": 4,
+    "typescript": 2, "zig": 2, "elixir": 2,
+    # infra and security
+    "docker": 2, "podman": 2, "kubernetes": 3, "linux kernel": 3,
+    "openssh": 3, "openssl": 3, "supply chain": 3, "cve": 4,
+    # ai agents: his side-project lane
+    "llm": 3, "mcp": 4, "model context protocol": 4, "agent": 2,
+    "agents": 2, "rag": 2, "embedding": 2, "inference": 2,
+    "quantization": 2, "ollama": 3, "vllm": 3, "transformer": 2,
+    "claude": 2, "codex": 2, "copilot": 2,
+}
+# Kept for the KEV lane, which asks a different question: is this a product I run.
+STACK_KEYWORDS = tuple(INTEREST_WEIGHTS)
 
 
 def load_state(name):
@@ -177,8 +197,39 @@ def emit(channel, text):
     print(f"[{channel}] {text.strip()}")
 
 
+# Shipped defaults live beside the code; runtime additions go in jobs.d. Both are
+# read, defaults first so a runtime job with the same slug wins (dedupe is by
+# slug, last occurrence kept).
+DEFAULT_JOBS_DIR = Path(os.environ.get(
+    "WATCHERS_DEFAULT_JOBS_DIR", str(Path(__file__).resolve().parent / "feeds.d")))
+
+
 def load_jobs(job_type=None):
-    """Read jobs.d/*.json, skipping anything malformed instead of dying."""
+    """Read feeds.d/*.json then jobs.d/*.json, skipping malformed instead of dying."""
+    jobs = []
+    by_slug = {}
+    for directory in (DEFAULT_JOBS_DIR, JOBS_DIR):
+        try:
+            paths = sorted(directory.glob("*.json"))
+        except Exception:
+            continue
+        for path in paths:
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(doc, dict):
+                continue
+            doc.setdefault("slug", path.stem)
+            by_slug[doc["slug"]] = doc
+    for doc in by_slug.values():
+        if job_type and doc.get("type") != job_type:
+            continue
+        jobs.append(doc)
+    return jobs
+
+
+def _unused_load_jobs(job_type=None):
     jobs = []
     try:
         paths = sorted(JOBS_DIR.glob("*.json"))

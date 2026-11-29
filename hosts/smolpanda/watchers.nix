@@ -21,6 +21,7 @@ let
   role = config.services.server-role;
   watchersDir = "/var/lib/hermes/watchers";
   binDir = "${watchersDir}/bin";
+  feedDir = "${watchersDir}/feeds.d";
   secretFile = "${watchersDir}/webhook-secret";
   subsFile = "/var/lib/hermes/.hermes/webhook_subscriptions.json";
 
@@ -48,6 +49,54 @@ let
         ${builtins.readFile ./watchers/proactive-copy/SKILL.md}
       '';
       skills = [ "proactive-wire" ];
+      deliver = "discord";
+      deliverChatId = "1534949397044138045";
+    };
+    proactive-brief = {
+      description = "Morning brief: schedule, free blocks, what is due, burn, and the context behind tomorrow's work.";
+      events = [ "proactive" ];
+      prompt = ''
+        [PROACTIVE_MORNING_BRIEF] channel=#notifications
+
+        Below are the facts a deterministic collector pulled from his calendar,
+        the Notion ODS and the timesheet rollup, in one pass, five minutes ago.
+        Every figure in them is already verified. Do not recompute any of it.
+
+        {message}
+
+        Write the brief he reads with his first coffee. Structure it as:
+
+        1. ONE opening line naming what today actually is. If the schedule is
+           light, say so plainly. If it is heavy, say what is doing the damage.
+        2. SCHEDULE as short bullets: each event with time and what it is. Then
+           one line naming the real working blocks (use the "free:" lines; if a
+           block is big enough to hold a task, say which task fits it).
+        3. DUE as short bullets. Lead with anything OVERDUE or DUE TODAY. Name the
+           project it belongs to.
+        4. THE PART THAT IS NOT IN THE FACTS. This is the reason the brief exists.
+           Use your tools to add what the collector could not know:
+           - `hindsight_recall` for anything he said about the project, the person
+             or the deadline that changes how he should walk into it.
+           - `mcp__notion__API_retrieve_a_page` ONLY if a specific task needs its
+             full detail; never list a database.
+           Tell him the thing he would not have thought to ask: a person he needs
+           to chase before that meeting, a decision blocking the task that is due
+           today, a risk in the CONTEXT descriptions, an estimate that cannot
+           hold. Cite the task, person or date you are basing it on.
+        5. One closing line: the single thing to do first, and why.
+
+        Rules: facts frozen, no invented figures. If a section is empty say so in
+        one short clause, never pad it. No em dashes, no semicolons joining
+        independent clauses. Markdown is required: bold the one figure that
+        matters per line, italics for a status. Write like his assistant, warm
+        and brief, not like a dashboard. Cap the whole thing at about 15 lines.
+
+        The message MUST begin with <@384880233288957952> INLINE at the start of
+        the opening sentence, never alone on its own line. Follow the
+        proactive-copy skill for voice. Put burn findings under their own short
+        heading, not under "Not in the facts".
+      '';
+      skills = [ "proactive-wire" "proactive-copy" ];
       deliver = "discord";
       deliverChatId = "1534949397044138045";
     };
@@ -188,7 +237,23 @@ in
     install -o ${role.user} -g users -m 0660 -D ${./watchers/check_deadlines.py} "$dest/check_deadlines.py"
     install -o ${role.user} -g users -m 0660 -D ${./watchers/check_gcal.py} "$dest/check_gcal.py"
     install -o ${role.user} -g users -m 0660 -D ${./watchers/check_radar.py} "$dest/check_radar.py"
+    install -o ${role.user} -g users -m 0660 -D ${./watchers/check_briefing.py} "$dest/check_briefing.py"
     install -o ${role.user} -g users -m 0660 -D ${./watchers/proactive_batch.py} "$dest/proactive_batch.py"
+    install -o ${role.user} -g users -m 0660 -D ${./watchers/brief_run.py} "$dest/brief_run.py"
+
+    # Default interest feeds. Shipped with the flake so a fresh host reports
+    # something on day one; jobs.d stays the runtime place for per-request watches.
+    fdest="${feedDir}"
+    mkdir -p "$fdest"
+    # Prune feeds removed from the flake: activation only ever installs, so a
+    # renamed or deleted feed would otherwise keep reporting from a stale file.
+    for f in "$fdest"/*.json; do
+      [ -e "$f" ] || continue
+      [ -e "${./watchers/feeds.d}/$(basename "$f")" ] || rm -f "$f"
+    done
+    for f in ${./watchers/feeds.d}/*.json; do
+      install -o ${role.user} -g users -m 0660 -D "$f" "$fdest/$(basename "$f")"
+    done
 
     # The skill is what turns a batch into judgement. Installed here because a
     # profile reset would otherwise leave the route pointing at a skill that no
@@ -247,11 +312,46 @@ in
     '';
   };
 
-  systemd.timers.hermes-proactive-watchers = {
-    description = "Proactive watcher tick (:00/:30 plus 06:15 and 20:05 WIB)";
+  # The morning brief is its own unit: it must always speak, and it is the one
+  # lane allowed a real agent turn. Sharing the watcher service would drag both
+  # properties into the silence-first batch runner.
+  systemd.services.hermes-morning-brief = {
+    description = "Morning brief: schedule, due work, burn, and context";
+    serviceConfig = {
+      Type = "oneshot";
+      User = role.user;
+      Group = "users";
+      WorkingDirectory = binDir;
+      Environment = [
+        "WATCHERS_DIR=${watchersDir}"
+        "WATCHERS_PYTHON=${pkgs.python3}/bin/python3"
+        "HERMES_WEBHOOK_PORT=8644"
+        "HERMES_HOME=/var/lib/hermes/.hermes"
+        "PATH=/run/current-system/sw/bin"
+      ];
+    };
+    script = ''
+      exec ${pkgs.python3}/bin/python3 ${binDir}/brief_run.py
+    '';
+  };
+
+  systemd.timers.hermes-morning-brief = {
+    description = "Morning brief at 06:30 WIB";
     wantedBy = [ "timers.target" ];
     timerConfig = {
-      OnCalendar = [ "*:00,30" "06:15" "20:05" ];
+      OnCalendar = "*-*-* 06:30:00";
+      AccuracySec = "1min";
+      # If the box was off at 06:30 he still wants the brief when it comes up.
+      Persistent = true;
+      Unit = "hermes-morning-brief.service";
+    };
+  };
+
+  systemd.timers.hermes-proactive-watchers = {
+    description = "Proactive watcher tick (every :00 and :30 WIB)";
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnCalendar = [ "*:00,30" ];
       AccuracySec = "30s";
       Persistent = false;
       Unit = "hermes-proactive-watchers.service";

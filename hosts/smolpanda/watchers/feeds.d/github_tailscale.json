@@ -1,0 +1,9 @@
+{
+  "slug": "github_tailscale",
+  "type": "watch_feed",
+  "title": "Tailscale releases",
+  "url": "https://github.com/tailscale/tailscale/releases.atom",
+  "keywords": [
+    "release"
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "slug": "d365_blog",
+  "type": "watch_feed",
+  "title": "Dynamics 365 blog",
+  "url": "https://www.microsoft.com/en-us/dynamics-365/blog/feed/",
+  "keywords": [
+    "dynamics 365",
+    "d365",
+    "finance",
+    "supply chain",
+    "copilot",
+    "release"
+  ]
+}

@@ -100,6 +100,53 @@ def _assert_copy_example_roundtrip():
     assert w.record_example("", "x") is False, "an empty before is not a correction"
 
 
+def test_interest_score_ranks_his_stack_above_noise():
+    import importlib
+    radar = importlib.import_module("check_radar")
+    on_topic, _ = radar.interest_score("Show HN: A local MCP server for SQLite")
+    nix, matched = radar.interest_score("NixOS 26.05 released")
+    off_topic, _ = radar.interest_score("Attention Kmart shoppers music over the PA")
+    assert on_topic >= 6, on_topic
+    # "nixos" must not also score as "nix": one word, one contribution.
+    assert matched == ["nixos"], matched
+    assert nix == 4, nix
+    assert off_topic == 0, off_topic
+    assert on_topic > off_topic
+
+
+def test_feed_first_contact_backfills_then_goes_quiet():
+    """Installing a feed must not replay its history, but must not mute it either."""
+    import importlib
+    radar = importlib.import_module("check_radar")
+    state = {}
+    slug = "demo_feed"
+
+    items = [("One", "http://x/1", ""), ("Two", "http://x/2", "")]
+    flag = w.make_key(f"feedbackfill {slug}")
+    assert not w.already_sent(state, flag), "fresh state looks unbackfilled"
+    for title, link, _ in items:
+        w.mark_sent(state, w.make_key(f"feed {slug} {link}"))
+    w.mark_sent(state, flag)
+    assert w.already_sent(state, flag), "flag must survive as its own hashed key"
+    assert w.already_sent(state, w.make_key(f"feed {slug} http://x/1"))
+
+
+def test_free_blocks_skips_booked_time():
+    import importlib
+    from datetime import datetime, time
+    brief = importlib.import_module("check_briefing")
+    day = datetime(2026, 11, 30).date()
+    def ev(h1, m1, h2, m2):
+        return {"_start": datetime(2026, 11, 30, h1, m1, tzinfo=w.WIB),
+                "_end": datetime(2026, 11, 30, h2, m2, tzinfo=w.WIB)}
+    gaps = brief.free_blocks([ev(10, 0, 12, 0), ev(13, 0, 14, 0)], day)
+    assert gaps[0][0].hour == brief.DAY_START
+    assert gaps[0][1].hour == 10, gaps
+    # 12:00-13:00 is exactly MIN_FREE_MIN by default and must count as free
+    assert any(a.hour == 12 and b.hour == 13 for a, b in gaps), gaps
+    assert gaps[-1][1].hour == brief.DAY_END
+
+
 def test_ttl_prunes_old_keys():
     state = w.load_state("t2")
     state["_sent_keys"] = ["2020-01-01|deadbeef", f"{w.today_wib()}|keepme"]
@@ -165,10 +212,17 @@ def test_jobs_loader_skips_malformed():
     with open(os.path.join(jobs_dir, "feed.json"), "w") as fh:
         json.dump({"type": "watch_feed", "url": "https://example.com/feed.atom"}, fh)
 
-    deadlines = w.load_jobs("deadline")
-    assert [j["slug"] for j in deadlines] == ["good"], deadlines
-    feeds = w.load_jobs("watch_feed")
-    assert [j["slug"] for j in feeds] == ["feed"]
+    # feeds.d ships default watches and is read too, so isolate it or the
+    # assertion below sees those as well as the local fixture.
+    saved_default = w.DEFAULT_JOBS_DIR
+    w.DEFAULT_JOBS_DIR = __import__("pathlib").Path(tempfile.mkdtemp(prefix="watchers-nodefault-"))
+    try:
+        deadlines = w.load_jobs("deadline")
+        assert [j["slug"] for j in deadlines] == ["good"], deadlines
+        feeds = w.load_jobs("watch_feed")
+        assert [j["slug"] for j in feeds] == ["feed"]
+    finally:
+        w.DEFAULT_JOBS_DIR = saved_default
 
 
 def test_split_lines_routing():

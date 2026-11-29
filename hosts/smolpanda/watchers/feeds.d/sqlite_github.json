@@ -1,0 +1,10 @@
+{
+  "slug": "sqlite_github",
+  "type": "watch_feed",
+  "title": "SQLite releases",
+  "url": "https://github.com/sqlite/sqlite/releases.atom",
+  "keywords": [
+    "release",
+    "version"
+  ]
+}

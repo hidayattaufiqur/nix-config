@@ -23,14 +23,19 @@ from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from watcher_core import (  # noqa: E402
-    STACK_KEYWORDS, WIB, already_sent, emit, load_jobs, load_state, make_key,
-    mark_sent, save_state, today_wib,
+    INTEREST_WEIGHTS, STACK_KEYWORDS, WIB, already_sent, emit, load_jobs,
+    load_state, make_key, mark_sent, save_state, today_wib,
 )
 
 KEV_URL = ("https://www.cisa.gov/sites/default/files/feeds/"
            "known_exploited_vulnerabilities.json")
 HN_URL = "https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=40"
-HN_MIN_POINTS = int(os.environ.get("RADAR_HN_MIN_POINTS", "180"))
+# HN's front page is 30-40 stories and >=180 points passes about five of them, of
+# which maybe one is his. Raw popularity is the wrong gate: it lets a store-music
+# story through and holds back a niche MCP bug that matters to him. Score by
+# interest instead, and keep a much lower points floor as a crude spam guard.
+HN_MIN_POINTS = int(os.environ.get("RADAR_HN_MIN_POINTS", "40"))
+HN_MIN_SCORE = int(os.environ.get("RADAR_HN_MIN_SCORE", "3"))
 KEV_WINDOW_DAYS = 14
 UA = {"User-Agent": "hermes-proactive-radar/1.0"}
 LOCAL_WORDS = (
@@ -42,6 +47,10 @@ EVENT_WORDS = (
     "webinar", "community", "event", "bootcamp", "conference 20",
 )
 MAX_DIGEST_ITEMS = 8
+# Per feed: how many items one tick may deliver, and how many are swallowed when a
+# feed is seen for the first time so installing it does not replay its history.
+MAX_FEED_ITEMS = int(os.environ.get("RADAR_MAX_FEED_ITEMS", "2"))
+MAX_FEED_BACKFILL = int(os.environ.get("RADAR_FEED_BACKFILL", "25"))
 
 
 def fetch(url, timeout=25):
@@ -90,13 +99,26 @@ def hn_lane(state):
         doc = json.loads(fetch(HN_URL))
     except Exception:
         return
-    shown = 0
+    scored = []
     for hit in doc.get("hits", []):
-        if shown >= MAX_DIGEST_ITEMS:
-            break
         points = hit.get("points") or 0
         if points < HN_MIN_POINTS:
             continue
+        title = hit.get("title") or ""
+        if not title:
+            continue
+        score, matched = interest_score(title)
+        if score < HN_MIN_SCORE:
+            continue
+        scored.append((score, points, hit, matched))
+    # Most relevant first, not most upvoted: he wants the story about his stack
+    # even when the crowd ranks a funny one higher.
+    scored.sort(key=lambda row: (row[0], row[1]), reverse=True)
+
+    shown = 0
+    for score, points, hit, matched in scored:
+        if shown >= MAX_DIGEST_ITEMS:
+            break
         title = hit.get("title") or ""
         if not title:
             continue
@@ -107,8 +129,28 @@ def hn_lane(state):
         mark_sent(state, key)
         url = hit.get("url") or f"https://news.ycombinator.com/item?id={obj_id}"
         comments = hit.get("num_comments") or 0
-        emit("digest", f"HN {points}p/{comments}c — {title} {url}")
+        # The matched terms ride along so the copy step can say WHY this one, and
+        # so a bad score is visible instead of mysterious.
+        why = f" [{'/'.join(matched[:3])}]" if matched else ""
+        emit("digest", f"HN {points}p/{comments}c{why} — {title} {url}")
         shown += 1
+
+
+def interest_score(title):
+    """Weighted keyword score for one headline. Returns (score, matched terms).
+
+    Longest terms match first and consume their span, so "nixos" does not also
+    score as "nix" and "postgresql" does not also score as "postgres". Without
+    this the same word counts twice and a single mention looks like two topics.
+    """
+    low = " " + title.lower() + " "
+    score, matched = 0, set()
+    for term in sorted(INTEREST_WEIGHTS, key=len, reverse=True):
+        if term in low:
+            score += INTEREST_WEIGHTS[term]
+            matched.add(term)
+            low = low.replace(term, " \0 ")
+    return score, sorted(matched)
 
 
 def _strip_tags(text):
@@ -150,8 +192,23 @@ def feed_lane(state, today):
                      f"Watched feed '{job.get('title') or slug}' is unreachable: {url}")
             continue
         keywords = job.get("keywords") or []
+        items = _rss_items(raw)
+        # FIRST CONTACT. With no prior state every item in the feed looks new, so
+        # a fresh install would dump 10 items per feed (24 in one tick). Record
+        # the current items as already-seen and stay silent; the next genuinely
+        # new entry is what deserves a line.
+        #
+        # The flag is its own key because dedupe keys are HASHED, so scanning
+        # _sent_keys for a "feed <slug>" prefix can never match and would make
+        # this branch true on every run, silencing the lane permanently.
+        seen_flag = make_key(f"feedbackfill {slug}")
+        if not already_sent(state, seen_flag):
+            for title, link, _ in items[:MAX_FEED_BACKFILL]:
+                mark_sent(state, make_key(f"feed {slug} {link or title}"))
+            mark_sent(state, seen_flag)
+            continue
         shown = 0
-        for title, link, date in _rss_items(raw):
+        for title, link, date in items:
             if keywords and not any(k.lower() in title.lower() for k in keywords):
                 continue
             key = make_key(f"feed {slug} {link or title}")
@@ -160,7 +217,7 @@ def feed_lane(state, today):
             mark_sent(state, key)
             emit("digest", f"{job.get('title') or slug} — {title} {link}".strip())
             shown += 1
-            if shown >= 5:
+            if shown >= MAX_FEED_ITEMS:
                 break
 
 
