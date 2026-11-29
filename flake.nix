@@ -34,6 +34,13 @@ inputs = {
   #    Upstream #90734 fixed it by moving those callers onto _read_ctx(); that
   #    read pool does not exist in 0.20.1, so the patch takes the lock instead.
   #    Drop it when the pin reaches v0.22.0+.
+  #  - vendor/hermes-discord-section-split.patch: DiscordAdapter.truncate_message
+  #    now splits oversized replies on `##`/`###` headings and `---` rules
+  #    before falling back to the base char splitter, so each section lands as
+  #    its own Discord message and is natively right-click quotable. Discord has
+  #    no text-selection quoting; a 1900-char wall was one indivisible unit.
+  #    Falls back untouched for a single oversized section, a fence-crossing
+  #    split, or >6 sections (2026-11-29).
   # The vendored tree == upstream @ 1b1975781 plus these patches.
   hermes-agent.url = "path:/home/smolpanda/nix-config/vendor/hermes-agent";
   # git+file:// (not path:) — path: inputs copy the whole dir and ignore

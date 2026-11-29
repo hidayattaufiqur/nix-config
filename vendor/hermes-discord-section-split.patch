@@ -1,0 +1,91 @@
+diff --git a/plugins/platforms/discord/adapter.py b/plugins/platforms/discord/adapter.py
+index b5a1f4f..2d0a5b2 100644
+--- a/plugins/platforms/discord/adapter.py
++++ b/plugins/platforms/discord/adapter.py
+@@ -5737,6 +5737,86 @@ class DiscordAdapter(BasePlatformAdapter):
+             return content
+         return convert_table_to_bullets(content)
+ 
++    _SECTION_MAX_CHUNKS = 6   # above this, sectioning spams the channel
++    _SECTION_MIN_CHARS = 200  # shorter sections merge into a neighbour
++
++    @classmethod
++    def _split_on_sections(
++        cls, content: str, budget: int, len_fn: Callable[[str], int] = len,
++    ) -> Optional[List[str]]:
++        """Split a reply so each ``##``/``###`` section is its own message.
++
++        Discord has no text-selection quoting, so one section per message is
++        what makes right-click -> Reply useful.  Returns ``None`` whenever the
++        section split is not clearly better than the char-based base splitter
++        (fewer than two usable sections, one section over *budget*, an
++        unbalanced code fence, or too many messages), so the caller keeps the
++        fence-aware path.
++        """
++        starts: List[int] = []
++        pos = 0
++        in_fence = False
++        for line in content.splitlines(keepends=True):
++            if line.lstrip().startswith("```"):
++                in_fence = not in_fence
++            elif not in_fence and (
++                re.match(r"#{2,3}[ \t]", line) or line.rstrip() == "---"
++            ):
++                starts.append(pos)
++            pos += len(line)
++        if in_fence:
++            return None
++
++        # A preamble before the first heading rides forward with section 1.
++        if not starts or starts[0] != 0:
++            starts = [0] + starts
++        edges = starts + [len(content)]
++        sections = [content[a:b] for a, b in zip(edges, edges[1:])]
++        if len(sections) < 2:
++            return None
++        if any(len_fn(sec) > budget for sec in sections):
++            return None
++
++        chunks: List[str] = []
++        carry = ""
++        for sec in sections:
++            if len_fn(sec) < cls._SECTION_MIN_CHARS:
++                if chunks:
++                    chunks[-1] += sec
++                else:
++                    carry += sec
++                continue
++            chunks.append(carry + sec)
++            carry = ""
++        if carry:
++            chunks[-1] += carry
++        if len(chunks) < 2 or len(chunks) > cls._SECTION_MAX_CHUNKS:
++            return None
++        return [chunk.rstrip() for chunk in chunks]
++
++    def truncate_message(  # type: ignore[override]
++        self,
++        content: str,
++        max_length: int = MAX_MESSAGE_LENGTH,
++        len_fn: Optional[Callable[[str], int]] = None,
++    ) -> List[str]:
++        """Base splitter, but section-aligned for Discord.
++
++        Only when the content must be split anyway: a single oversized section
++        or a fence-crossing split falls through to the base implementation
++        untouched.
++        """
++        _len = len_fn or len
++        if _len(content) > max_length:
++            sectioned = self._split_on_sections(content, max_length - 10, _len)
++            if sectioned:
++                total = len(sectioned)
++                return [
++                    f"{chunk} ({i + 1}/{total})"
++                    for i, chunk in enumerate(sectioned)
++                ]
++        return BasePlatformAdapter.truncate_message(content, max_length, len_fn)
++
+     async def _run_simple_slash(
+         self,
+         interaction: discord.Interaction,
