@@ -27,7 +27,10 @@ from watcher_core import (  # noqa: E402
 
 CONTAINER = os.environ.get("ODS_CONTAINER", "notion-helix-notion-ods-1")
 BURN_RATIO = float(os.environ.get("MD_BURN_WARN_RATIO", "0.80"))
-MAX_ODS_AGE_H = float(os.environ.get("MAX_ODS_AGE_HOURS", "15.0"))
+# Hourly sync 08:00-20:00 means 3h of age is a broken sync, not a quiet period.
+# At 15h (the twice-daily setting) the threshold could never fire on the 13.7h
+# gap it was supposed to guard, so a real failure looked identical to normal.
+MAX_ODS_AGE_H = float(os.environ.get("MAX_ODS_AGE_HOURS", "3.0"))
 # How often a finding that persists may repeat. Deadlines are per-day: T-24h,
 # T-3h and overdue are each a one-shot per calendar day, which is the useful
 # cadence. A standing condition — burn over budget, an overdue task that has
