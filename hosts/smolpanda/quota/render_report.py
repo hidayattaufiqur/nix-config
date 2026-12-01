@@ -125,7 +125,7 @@ td.dim{color:#5c6370}
 /* Provider section headings share one accent colour. Yellow is bright against
    the near-black background and reads as a heading, not as state — the bars
    keep green/amber/red to themselves. */
-.sec h2.cc,.sec h2.ocg,.sec h2.cp{color:#d9a441}
+.sec h2.cc,.sec h2.ocg{color:#d9a441}
 /* State colours: green ok, amber warn, red crit. */
 .g{background:#7ec87e}.y{background:#d9a441}.r{background:#d96a6a}.b{background:#6a9fd9}
 .warn{margin-top:16px;padding:10px 12px;
@@ -236,27 +236,6 @@ def html_quota(doc: dict) -> str:
     else:
         body.append('<div class="sec"><h2 class="ocg">OpenCode Go</h2>'
                     f'<div class="note">unreadable: {_esc(og.get("error", "unknown"))}</div></div>')
-
-    cp = doc.get("copilot") or {}
-    if cp.get("ok"):
-        cr = cp.get("credits") or {}
-        used, allow = cr.get("used"), cr.get("allowance_per_seat")
-        pct = cr.get("percent_of_seat_allowance") or 0
-        left = (allow or 0) - (used or 0)
-        body.append(
-            '<div class="sec"><h2 class="cp">GitHub Copilot · business · credits</h2>'
-            '<div class="row">'
-            f'<div class="head"><span class="lbl">AI credits</span>'
-            f'<span class="pct">{pct:.0f}%</span></div>'
-            f'{_bar(pct)}'
-            f'<div class="val"><b>{used}</b> of {allow} credits'
-            f' · {left} left (~${left * 0.01:.2f})'
-            f' · resets {_esc(cp.get("reset_date", "?"))}</div></div>'
-            '<div class="note">Pooled org-wide, so this is one seat\'s contribution, not a ceiling.</div>'
-            '</div>')
-    else:
-        body.append('<div class="sec"><h2 class="cp">GitHub Copilot</h2>'
-                    f'<div class="note">unreadable: {_esc(cp.get("error", "unknown"))}</div></div>')
 
     return f"<html><head><meta charset='utf-8'><style>{CSS}</style></head><body>{''.join(body)}</body></html>"
 
@@ -632,7 +611,10 @@ def _crop_to_content(png: Path) -> None:
 # reads) is missing one, the card renders fine but silently under-reports — a
 # whole provider vanished this way once, with no error anywhere. `--verify`
 # turns that into a visible warning from quota_digest.sh.
-_REQUIRED_SECTIONS = ("CommandCode", "OpenCode Go", "GitHub Copilot")
+#
+# "GitHub Copilot" was dropped 2026-12-01 with the disabled seat. Keeping it
+# here would make every digest warn about a section that is gone on purpose.
+_REQUIRED_SECTIONS = ("CommandCode", "OpenCode Go")
 
 
 def verify_quota(src: Path | None = None) -> list[str]:
@@ -652,8 +634,7 @@ def verify_quota(src: Path | None = None) -> list[str]:
     missing = []
     # map: label shown on the card -> snapshot key that must carry data
     for label, key in (("CommandCode", "commandcode"),
-                       ("OpenCode Go", "opencode_go"),
-                       ("GitHub Copilot", "copilot")):
+                       ("OpenCode Go", "opencode_go")):
         block = doc.get(key)
         if not isinstance(block, dict) or not block.get("ok"):
             missing.append(label)

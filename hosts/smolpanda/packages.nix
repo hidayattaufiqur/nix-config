@@ -55,7 +55,6 @@
     nginx
     ollama
     upkgs.opencode
-    upkgs.github-copilot-cli
     upkgs.claude-code
     upkgs.rtk
 

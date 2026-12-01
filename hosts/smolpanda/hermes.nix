@@ -38,6 +38,95 @@ let
   dispatchGateEpoch = builtins.substring 0 8 (builtins.hashString "sha256"
     (builtins.readFile ./dispatch-gate/__init__.py
      + builtins.readFile ./dispatch-gate/plugin.yaml));
+
+  # copilotRetireEpoch: hash of the copilot-retirement patcher, for the same
+  # reason as the others. atlas/config.yaml is written by the activation script
+  # AFTER restartTriggers hashes it, so a switch that retires a provider pin
+  # would otherwise leave the running atlas gateway on the old model forever.
+  # Derived, never hand-bumped: edit the script, the epoch changes, the
+  # gateway restarts.
+  copilotRetireEpoch = builtins.substring 0 8 (builtins.hashString "sha256"
+    (builtins.readFile ./retire-copilot.py));
+
+  # soulEpoch: hash of the SOUL.md sources, for the same reason as the two epochs
+  # above. SOUL.md is listed in restartTriggers, but the activation script WRITES
+  # the profile's SOUL.md at install time — after restartTriggers has taken its
+  # hashes — so the changed content never triggers anything. Before this existed
+  # each profile carried a hand-incremented literal ("5-${...}", "6-${...}") and
+  # the counters raced exactly as the d365foEpoch comment warns: a SOUL edit that
+  # did not bump a number meant a running gateway kept the old personality in
+  # memory forever, silently.
+  #
+  # To add a new SOUL-steered profile, append its file here. Do not add a literal.
+  soulEpoch = builtins.substring 0 8 (builtins.hashString "sha256"
+    (builtins.readFile ./atlas-SOUL.md
+     + builtins.readFile ./dossier-SOUL.md));
+
+  # researchSourcesEpoch: hash of the rsrc SKILL.md, for the same reason as
+  # soulEpoch above. Adding a PACKAGE bumps no epoch, so without this a switch
+  # that installs `rsrc` would leave every running gateway with the binary on
+  # PATH but no skill telling the agent to use it — the tool would sit there
+  # invisible until some unrelated restart. A changed skill text or a new skill
+  # dir now forces the restart by itself.
+  researchSourcesEpoch = builtins.substring 0 8 (builtins.hashString "sha256"
+    (builtins.readFile ./research-sources/SKILL.md));
+
+  # ── Auxiliary context compression ──────────────────────────────────────
+  # Hoisted into the `let` so the epoch below can hash EXACTLY what settings
+  # installs. Two defects this pins down (diagnosed 2026-11-30):
+  #
+  # 1. MODEL. With auxiliary.compression unset, Hermes falls back to the MAIN
+  #    model — `hermes-agent`, which is a 9router COMBO alias, not a model. The
+  #    context-length resolver can only read 330,000 off the live catalogue for
+  #    that alias (cached in ~/.hermes/context_length_cache.yaml), so the startup
+  #    feasibility check auto-lowered the session compression threshold from
+  #    500,000 to 330,000 to "keep compression working". Pinning a CONCRETE
+  #    model restores a real window (measured 1,000,000) and a cheaper summary.
+  #
+  # 2. REASONING DEPTH — the actual cause of the recurring timeout. The main
+  #    agent runs agent.reasoning_effort = "high", and an auxiliary call with no
+  #    explicit effort inherits that depth. A reasoning model emits NOTHING on
+  #    the wire while it thinks, and the hygiene/context wait is an INACTIVITY
+  #    budget (30 s default), so the silent think phase is indistinguishable
+  #    from a hung socket and is killed at exactly 30.0 s. Reproduced live:
+  #
+  #      ocg/deepseek-v4.1-flash  ctx~200k  effort=high  max_gap  9.62 s  total 15.66 s
+  #      ocg/deepseek-v4.1-flash  ctx~330k  effort=high  max_gap 31.11 s  total 35.91 s   <-- killed
+  #      ocg/deepseek-v4.1-flash  ctx~330k  effort=none  max_gap  3.31 s  total  7.06 s   <-- fix
+  #
+  #    All ten combo legs answer in under 18 s at effort=none, so the leg was
+  #    never the problem. Summarising is plain extraction; thinking buys nothing
+  #    and spends the inactivity window. Do not "fix" this by raising the
+  #    timeouts — that hides the silence and makes every pass slower than the
+  #    work it does.
+  auxCompression = {
+    provider = "9router";
+    model = "ocg/deepseek-v4.1-flash";
+    reasoning_effort = "none";
+    # Must clear think-free latency at full window: measured TTFT 4.2 s at
+    # ~100k and 12.5 s at ~1.2M tokens on this box.
+    timeout = 120;
+    # Never let the resolver re-derive a bogus window from an alias.
+    context_length = 1000000;
+  };
+
+  # Idle budgets, raised off the 30 s default for headroom. They stay an
+  # INACTIVITY measure, which is why effort=none above is the real fix.
+  compressionTimeouts = {
+    hygiene_timeout_seconds = 60;
+    hygiene_total_ceiling_seconds = 600;
+    context_timeout_seconds = 120;
+    context_total_ceiling_seconds = 600;
+  };
+
+  # compressionEpoch: hash of the two blocks above, for the same reason as
+  # dispatchGateEpoch — settings are written into config.yaml at ACTIVATION, after
+  # restartTriggers has taken its hashes, so a settings-only change would rewrite
+  # the file and leave every running gateway on the old compression model
+  # forever. Without this, the fix below would ship silently and the warning
+  # would keep appearing. Derived, never a hand counter.
+  compressionEpoch = builtins.substring 0 8 (builtins.hashString "sha256"
+    (builtins.toJSON { inherit auxCompression compressionTimeouts; }));
   # ── Worker gateways (per-profile systemd services) ──────────────────────
   # The 6 worker profiles each run their own gateway so they can connect to
   # Discord as their own bot (mastermind = default profile, managed by
@@ -161,7 +250,9 @@ let
       # kanban.max_in_progress. The activation script writes the block during
       # activation, after restartTriggers hashes are taken, so the epoch is the
       # only thing that makes the running dispatcher re-read it.
-      HERMES_CONFIG_EPOCH = "10-${d365foEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}";
+      # 2026-11-29: the hand counter is gone — soulEpoch is derived from the
+      # SOUL.md sources, so a SOUL edit forces the restart by itself.
+      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${d365foEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}";
 
     }
     // lib.optionalAttrs (name == "dossier") {
@@ -176,7 +267,13 @@ let
       # 2026-11-24: carries dispatchGateEpoch too, for symmetry — if the lock
       # ever lands here (atlas restarting, dossier winning the race) this profile
       # supplies kanban.max_in_progress, and the caps must already be in place.
-      HERMES_CONFIG_EPOCH = "5-${d365foEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}";
+      # 2026-11-29: v5 -> v6 for the personal-finance-system lazy pointer in
+      # dossier-SOUL.md. SOUL.md is a restartTrigger, but the activation script
+      # writes it at install time, after the hash is taken, so the epoch is what
+      # actually forces the restart.
+      # 2026-11-29 (later): the literal is gone — soulEpoch is derived from the
+      # SOUL.md sources, so a SOUL edit now forces the restart by itself.
+      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${d365foEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}";
     };
     serviceConfig = {
       Type = "simple";
@@ -243,7 +340,8 @@ in
       # Global model: CommandCode Provider API — fully qualified
       # provider/model so bare 'ox-alpha' never fuzzy-matches onto
       # opencode-go's catalog (which has ox-alpha-free) for NEW sessions.
-      # Work + upskilling channels stay Copilot via channel_overrides below.
+      # Work + upskilling channels also use the global Combo — the per-channel
+      # Copilot pins were removed 2026-12-01 with the disabled seat.
       # Primary traffic routes via 9router (local OpenAI-compat proxy).
       # model changes happen in the 9router Combo without editing hermes.nix.
       model.default = "hermes-agent";
@@ -261,14 +359,13 @@ in
       # Mastermind reasoning effort: max for the orchestrator/CEO profile;
       # workers default to high (set per-profile in their config.yaml).
       agent.reasoning_effort = "high";
-      # Per-model Luna overrides: request high reasoning; Copilot's live
-      # catalog advertises ["minimal","low","medium","high"] and the provider
-      # clamps verbatim — "max" would downgrade to "medium", so "high" is the
-      # safe ceiling that always lands at the highest available level.
-      agent.reasoning_overrides = {
-        "gpt-6-luna" = "high";
-        "gpt-5.6-luna" = "high";
-      };
+      # Per-model reasoning overrides. Empty since the Copilot seat was
+      # disabled (2026-12-01): global agent.reasoning_effort = "high" covers
+      # the 9router Combo, and the old gpt-6-luna / gpt-5.6-luna entries only
+      # existed because Copilot's catalog advertised
+      # ["minimal","low","medium","high"] and clamped "max" down to "medium".
+      # Re-add a per-model entry only for a model with a clamped ceiling.
+      agent.reasoning_overrides = { };
       # Mastermind skill disable-list (2026-08-27 harness audit): 10 bundled
       # skills with zero use/view since install (2026-08-13) — design &
       # entertainment shelfware that never fires for the orchestrator role.
@@ -526,6 +623,19 @@ in
         provider = "9router";
         model = "ocg/muse-spark-1.3-contributor";
       };
+      # ── Auxiliary context compression (2026-11-30) ──────────────────────
+      # Fixes the recurring "⚠ Context compression timed out after 30.0s with no
+      # output from the summary model". The blocks live in the `let` above
+      # (auxCompression / compressionTimeouts) so compressionEpoch can hash them
+      # and force the gateway restart this needs — settings are written into
+      # config.yaml at activation, after restartTriggers hashes, so without the
+      # epoch the fix would ship silently and the warning would keep appearing.
+      # Read the comments on those two bindings for the measurements.
+      auxiliary.compression = auxCompression;
+      # Keep the two progress-aware waits generous relative to the above, so a
+      # slow-but-streaming summary is never cut off, while a silent one still
+      # dies quickly. Defaults are 30 s idle / 600 s ceiling.
+      compression = compressionTimeouts;
       # MCP servers ported from the user's opencode setup (~/.config/opencode/opencode.json).
       # - microsoft_learn: official Microsoft Learn MCP (remote, no auth) — used by the
       #   d365fo-developer / d365fo-troubleshooter skills.
@@ -584,26 +694,20 @@ in
           "1535217343179923456" = "This is the PROJECTS channel (side projects and personal software).";
           "1537124050546204824" = "This is the UPSKILLING channel (D365FO technical upskilling program). Hands-on: modules M0-M9 of the curriculum (D365FO_Upskilling_Curriculum.md), real perf challenges with before/after measurements. Use the d365fo-architect skill and the ~/d365fo-src source mirror; keep answers practical and session-oriented.";
         };
-        # Copilot GPT-6 Luna high-reasoning for work/atlas (2026-09-30 user
-        # request: gpt-5.6-luna -> gpt-6-luna); upskilling stays on
-        # gpt-5.6-luna. Threads auto-inherit the parent channel's override
-        # via gateway _get_channel_override parent_id lookup — no per-thread
-        # config needed. Global agent.reasoning_effort = "high" covers both;
-        # per-model override pins max reasoning where catalog allows it.
-        channel_overrides = {
-          "1535217253543575603" = {   # work
-            provider = "copilot";
-            model = "gpt-6-luna";
-          };
-          "1537124050546204824" = {   # upskilling
-            provider = "copilot";
-            model = "gpt-6-luna";
-          };
-          "1535315824485732423" = {   # atlas-agent
-            provider = "copilot";
-            model = "gpt-6-luna";
-          };
-        };
+        # 2026-12-01: the org disabled the GitHub Copilot seat (probe:
+        # copilot_internal/user -> plan=individual, sku=no_access), so every
+        # Copilot pin is gone and these channels fall through to the global
+        # 9router/hermes-agent Combo. Shell-copied from the blocked shape:
+        #
+        #   channel_overrides = {
+        #     "1535217253543575603" = { provider = "copilot"; model = "gpt-6-luna"; };
+        #     ...
+        #   };
+        #
+        # Do NOT restore it without a live Copilot entitlement — a pin to a
+        # dead provider makes every turn in that channel walk the fallback
+        # chain, which is the silent-quota-drain failure documented in the
+        # smolpanda-llm-routing skill.
       };
     };
   };
@@ -672,6 +776,27 @@ in
       ${pkgs.python3}/bin/python3 ${./dispatch-gate/worker-kanban-caps.py}
     '';
 
+  # ── retire GitHub Copilot from worker profile configs ────────────────────
+  # 2026-12-01: the org disabled d9s's Copilot seat (github probe returned
+  # copilot_plan=individual, access_type_sku=no_access). Every Hermes route
+  # that pointed at copilot moved to 9router/hermes-agent: the three Discord
+  # channel_overrides are gone from `settings` above, and atlas's CLI-owned
+  # config.yaml is patched here (it is the one worker profile that carried a
+  # copilot DEFAULT plus a copilot vision pin).
+  #
+  # Why a script and not a yaml round-trip: profile config.yaml is CLI-owned,
+  # so a load/dump reorders every key and produces a diff nobody can review.
+  # The patcher is text-only and idempotent. Same lifecycle as jev-gate and
+  # the kanban caps — chained after them so three writers never race one file.
+  #
+  # Chained last on purpose: the caps and jev patches also touch this file, and
+  # a partial copilot rewrite must not be the version those two read.
+  system.activationScripts.hermes-copilot-retire =
+    lib.stringAfter [ "users" "hermes-kanban-caps" ] ''
+      ${pkgs.python3}/bin/python3 ${./retire-copilot.py} \
+        /var/lib/hermes/.hermes/profiles/atlas/config.yaml || true
+    '';
+
   # ── proactive-gate plugin install ────────────────────────────────────────
   # Relevancy/materiality gate for cron deliveries. Same lifecycle as jev-gate:
   # the plugin dir lives in the profile state dir that the CLI owns, so the
@@ -713,7 +838,7 @@ in
   '';
 
   # ── quota snapshot scripts ───────────────────────────────────────────────
-  # Real subscription quota for CommandCode and Copilot, consumed by the
+  # Real subscription quota for CommandCode and OpenCode Go, consumed by the
   # "Quota watch" cron job and available to any skill that wants the numbers.
   #
   # Why flake-owned: both scripts are load-bearing for a cron job, and a profile
@@ -728,9 +853,9 @@ in
   # INITIAL_PASSWORD — running the probe in-container keeps the secret off the
   # host shell and off disk.
   #
-  # Why Copilot is read from .env instead: Hermes already holds a gho_ user
-  # token (COPILOT_GITHUB_TOKEN) generated by nix, so no extra credential is
-  # introduced.
+  # Why Copilot is no longer read: the org disabled the seat on 2026-12-01
+  # (copilot_internal/user -> plan=individual, sku=no_access), so the collector
+  # and its card section were removed rather than left failing every tick.
   system.activationScripts.hermes-quota-scripts = lib.stringAfter [ "users" ] ''
     dest="/var/lib/hermes/.hermes/scripts"
     mkdir -p "$dest"
@@ -860,7 +985,9 @@ in
         # platforms.webhook (proactive watchers POST to 127.0.0.1:8644).
         # Platform adapters connect at gateway START; a config-only change
         # would leave the listener absent and every watcher POST refused.
-        environment.HERMES_CONFIG_EPOCH = "19-${d365foEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}";
+        # 2026-11-29: hand counter replaced by soulEpoch, derived from the
+        # SOUL.md sources — see the comment near d365foEpoch.
+        environment.HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${d365foEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}";
         serviceConfig.ReadWritePaths = [ "/home/smolpanda" ];
         # Cgroup memory caps (2026-11-24). Previously BOTH were infinity, which
         # is why the kernel OOM killer picked victims host-wide instead of

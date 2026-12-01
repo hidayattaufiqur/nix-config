@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""quota_snapshot.py — real subscription quota for CommandCode and Copilot.
+"""quota_snapshot.py — real subscription quota for CommandCode and OpenCode Go.
 
 Writes one JSON document with every quota window we can actually observe, so a
 cron job (or the proactive-gate) can reason about the numbers instead of the
@@ -21,19 +21,10 @@ Sources, both verified live on 2026-11-07:
       Weekly 2.06/35. CommandCode's own public API has NO usage route (all 404),
       so 9router is not a convenience here — it is the only path.
 
-  Copilot — GitHub's internal Copilot endpoint, with the gh token Hermes
-      already holds in .env (COPILOT_GITHUB_TOKEN, a gho_ user token).
-      GET https://api.github.com/copilot_internal/user
-      -> quota_snapshots: {chat, completions, premium_interactions}, each with
-         credits_used / unlimited / percent_remaining, plus quota_reset_date.
-
-      IMPORTANT, and the reason this is worth having: Copilot Business reports
-      `unlimited: true` and `entitlement: 0` for premium_interactions while
-      crediting `credits_used` against it. The published Business allowance is
-      300 premium requests/user/month, so `unlimited` is a lie in practice —
-      the honest reading is credits_used vs the documented plan allowance. We
-      therefore report BOTH: what GitHub says (unlimited) and what it counts
-      (credits_used), and only alert on the count.
+  Copilot — REMOVED 2026-12-01. The org disabled the seat, so the GitHub
+      copilot_internal/user endpoint now reports plan=individual /
+      sku=no_access and there is no quota to read. See the collect_copilot
+      tombstone below for how to revive it.
 
 Exit codes: 0 always. Quota collection must never break a cron chain.
 """
@@ -57,12 +48,7 @@ CONTAINER = os.getenv("QUOTA_CONTAINER", "9router")
 BASE = os.getenv("QUOTA_9ROUTER", "http://127.0.0.1:20128")
 
 # Published monthly allowances, used to turn a bare counter into a percentage.
-# Copilot Business = 1,900 GitHub AI credits per user per month (NOT the legacy
-# 300 "premium requests" figure, which is dead as of usage-based billing).
-# 1 AI credit = $0.01 USD. CommandCode values come from its own API, so they are
-# not hardcoded here.
-COPILOT_PREMIUM_ALLOWANCE = int(os.getenv("COPILOT_PREMIUM_ALLOWANCE", "1900"))
-
+# CommandCode values come from its own API, so nothing is hardcoded here.
 
 def _env_value(name: str) -> str | None:
     """Read one key from Hermes's .env without shelling out (no secret on argv)."""
@@ -184,67 +170,17 @@ def collect_opencode_go() -> dict:
     return _collect_9router_provider("opencode-go")
 
 
-# ── Copilot ──────────────────────────────────────────────────────────────
-def collect_copilot() -> dict:
-    token = _env_value("COPILOT_GITHUB_TOKEN")
-    if not token:
-        return {"source": "github", "ok": False, "error": "COPILOT_GITHUB_TOKEN not set"}
-    req = urllib.request.Request(
-        "https://api.github.com/copilot_internal/user",
-        headers={
-            "Authorization": f"token {token}",
-            # GitHub 403s this endpoint without a Copilot-looking UA/editor pair.
-            "User-Agent": "GithubCopilot/1.250.0",
-            "Accept": "application/json",
-            "Editor-Version": "vscode/1.99.0",
-            "Editor-Plugin-Version": "copilot/1.250.0",
-            "Copilot-Integration-Id": "vscode-chat",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            data = json.loads(resp.read().decode())
-    except urllib.error.HTTPError as exc:
-        return {"source": "github", "ok": False, "error": f"HTTP {exc.code}"}
-    except Exception as exc:
-        return {"source": "github", "ok": False, "error": type(exc).__name__}
-
-    snaps = data.get("quota_snapshots") or {}
-    pm = snaps.get("premium_interactions") or {}
-    used = pm.get("credits_used")
-    allowance = COPILOT_PREMIUM_ALLOWANCE
-    pct = round(100.0 * used / allowance, 1) if isinstance(used, (int, float)) and allowance else None
-    return {
-        "source": "github",
-        "ok": True,
-        "plan": data.get("copilot_plan"),
-        "sku": data.get("access_type_sku"),
-        "reset_date": data.get("quota_reset_date"),
-        "credits": {
-            # `credits_used` on the premium_interactions snapshot IS the GitHub AI
-            # Credits figure under usage-based billing (1 credit = $0.01). The
-            # quota_id name is a legacy label; `token_based_billing: true` and
-            # the docs are what settle it.
-            "used": used,
-            "allowance_per_seat": allowance,
-            "percent_of_seat_allowance": pct,
-            "implied_usd": round(used * 0.01, 2) if isinstance(used, (int, float)) else None,
-            # Do NOT report this against a hard cap. Business credits are POOLED
-            # across the whole org, so one seat's 1,900 is its contribution to
-            # the pool, not that user's ceiling. The API exposes no pool total
-            # (org copilot/billing needs an admin-scoped token we do not hold),
-            # so we report per-seat contribution usage and say so plainly.
-            "pool_note": "Business credits are pooled org-wide; this is one seat's "
-                         "consumption against its 1,900/mo contribution, not a cap.",
-            "github_reports": {k: pm.get(k) for k in
-                               ("unlimited", "percent_remaining", "entitlement",
-                                "token_based_billing", "overage_permitted")},
-        },
-        "snapshots": {k: {"credits_used": (v or {}).get("credits_used"),
-                          "unlimited": (v or {}).get("unlimited"),
-                          "percent_remaining": (v or {}).get("percent_remaining")}
-                      for k, v in snaps.items()},
-    }
+# ── Copilot: REMOVED 2026-12-01 ──────────────────────────────────────────
+# The org disabled the seat (github probe returned copilot_plan=individual,
+# access_type_sku=no_access), so there is no quota left to read and every
+# Hermes route that pointed here moved to 9router/hermes-agent. Deleting the
+# collector rather than leaving it in the "unreadable" state is deliberate:
+# a permanently-failing provider block would make the watchdog alert every
+# tick, which is the noise this script exists to remove.
+#
+# To revive: restore collect_copilot(), add "copilot" back to the doc in
+# main(), to _breaches(), to _digest(), and to _REQUIRED_SECTIONS in
+# render_report.py (git log -- hosts/smolpanda/quota/quota_snapshot.py).
 
 
 def _breaches(doc: dict) -> list[str]:
@@ -280,28 +216,6 @@ def _breaches(doc: dict) -> list[str]:
                     f"({pct:.0f}%), resets {q.get('resetAt', '?')}")
     else:
         findings.append(f"CommandCode quota unreadable: {cc.get('error', 'unknown')}")
-
-    cp = doc.get("copilot") or {}
-    if cp.get("ok"):
-        cr = cp.get("credits") or {}
-        pct = cr.get("percent_of_seat_allowance")
-        used = cr.get("used")
-        # Copilot Business credits are POOLED org-wide, and the API exposes no
-        # pool total, so there is no real threshold to cross. What is worth a
-        # message is scale: a seat consuming more than its own 1,900/mo
-        # contribution means the org pool is being drawn down by this seat
-        # alone. Report that once per day — a static credit count re-notified
-        # every 4 hours is exactly the noise this system exists to remove.
-        if isinstance(pct, (int, float)) and pct >= 100:
-            today = datetime.now(timezone.utc).date().isoformat()
-            if cp.get("_reported_on") != today:
-                findings.append(
-                    f"Copilot AI credits: {used} used (~${cr.get('implied_usd')}), beyond this "
-                    f"seat's {cr.get('allowance_per_seat')}/mo contribution — drawing on the "
-                    f"shared org pool. Resets {cp.get('reset_date', '?')}")
-            cp["_reported_on"] = today
-    else:
-        findings.append(f"Copilot quota unreadable: {cp.get('error', 'unknown')}")
 
     og = doc.get("opencode_go") or {}
     if og.get("ok"):
@@ -340,10 +254,10 @@ def _finding_key(finding: str, day: str | None = None) -> str:
     "message" every run and defeat de-dup entirely. Strip quantities, dates and
     times, keep the label and the shape.
 
-    ``day`` scopes the key to a UTC date. Callers that have their own
-    once-a-day rule (Copilot's pooled-credit note) pass it so de-dup cannot
-    silence them past day one — without the day in the key, a finding whose
-    numbers are stripped is byte-identical forever after its first send.
+    ``day`` scopes the key to a UTC date. A caller that has its own
+    once-a-day rule passes it so de-dup cannot silence it past day one —
+    without the day in the key, a finding whose numbers are stripped is
+    byte-identical forever after its first send.
     """
     import re
     s = re.sub(r"\d+(?:\.\d+)?%", "<pct>", finding)
@@ -425,24 +339,6 @@ def _digest(doc: dict) -> str:
     elif og:
         lines.append(f"\n**OpenCode Go** — unreadable: {og.get('error', 'unknown')}")
 
-    cp = doc.get("copilot") or {}
-    if cp.get("ok"):
-        cr = cp.get("credits") or {}
-        used = cr.get("used")
-        allow = cr.get("allowance_per_seat")
-        pct = cr.get("percent_of_seat_allowance")
-        if isinstance(pct, (int, float)):
-            bar = "█" * int(round(pct / 10)) + "░" * (10 - int(round(pct / 10)))
-            left = allow - used
-            lines.append(f"\n**GitHub Copilot (business)** — credits")
-            lines.append(f"`{bar}` {used} of {allow} credits "
-                         f"({pct:.0f}% used, {left} left ~${left * 0.01:.2f})"
-                         f" · resets {cp.get('reset_date', '?')}")
-            # Pooling caveat is load-bearing: without it the 1,900 reads as a cap.
-            lines.append("_Pooled org-wide, so this is one seat's contribution, not a ceiling._")
-    else:
-        lines.append(f"\n**GitHub Copilot** — unreadable: {cp.get('error', 'unknown')}")
-
     # Anything over a threshold still gets called out at the bottom.
     warn = _breaches(doc)
     if warn:
@@ -458,7 +354,6 @@ def main() -> int:
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "commandcode": collect_commandcode(),
         "opencode_go": collect_opencode_go(),
-        "copilot": collect_copilot(),
     }
 
     if "--digest" in sys.argv:
@@ -468,9 +363,6 @@ def main() -> int:
             prev = json.loads(OUT.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             pass
-        if isinstance(prev.get("copilot"), dict) and isinstance(doc.get("copilot"), dict):
-            if prev["copilot"].get("_reported_on"):
-                doc["copilot"]["_reported_on"] = prev["copilot"]["_reported_on"]
         text = _digest(doc)
         _persist(doc)
         print(text)
@@ -489,11 +381,8 @@ def main() -> int:
             prev = json.loads(OUT.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             pass
-        if isinstance(prev.get("copilot"), dict) and isinstance(doc.get("copilot"), dict):
-            if prev["copilot"].get("_reported_on"):
-                doc["copilot"]["_reported_on"] = prev["copilot"]["_reported_on"]
 
-        findings = _breaches(doc)  # may stamp _reported_on on doc["copilot"]
+        findings = _breaches(doc)
 
         # Deliver only findings that are NEW since the last run. A CRITICAL that
         # stays true must not re-notify every tick — that is the noise this
@@ -508,7 +397,7 @@ def main() -> int:
             seen = {}
         fresh = []
         for f in findings:
-            k = _finding_key(f, day=today if "Copilot" in f else None)
+            k = _finding_key(f)
             if k not in seen:
                 fresh.append(f)
                 seen[k] = today
