@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Pre-commit gate for a PUBLIC repo. Blocks the two failure modes that already
+# cost a history rewrite:
+#
+#   1. committing personal data at all
+#   2. a commit MESSAGE that describes personal data, or is long enough to
+#      accidentally include it ("use brief comments, not a whole essay")
+#
+# Bypass deliberately with: git commit --no-verify
+# That is the point: the gate should be something you consciously step over,
+# never something you forget existed.
+
+set -uo pipefail
+
+fail() { printf '\n\x1b[31mBLOCKED\x1b[0m %s\n\n' "$1" >&2; exit 1; }
+
+# ── 1. visibility. A leak's severity depends entirely on this. ──────────────
+VIS="$(gh repo view --json visibility --jq .visibility 2>/dev/null || echo unknown)"
+if [ "$VIS" = "public" ]; then
+  printf '\x1b[33mnote\x1b[0m repo is PUBLIC — staging personal data here is a disclosure\n'
+fi
+
+# ── 2. staged files that must never ship ────────────────────────────────────
+# Path-based: personal context, journals, models of a person, local runtime data.
+FORBIDDEN_PATH='(^|/)(context|personal|journal|journals|private)/|me\.ya?ml|me-digest\.md|horizon\.json|\.env$|\.private$|\.local$'
+# The gate's own source and docs necessarily contain the patterns it blocks.
+EXEMPT='^scripts/hooks/'
+STAGED="$(git diff --cached --name-only --diff-filter=ACM)"
+if [ -n "$STAGED" ] && printf '%s\n' "$STAGED" | grep -qE "$FORBIDDEN_PATH"; then
+  printf '%s\n' "$STAGED" | grep -E "$FORBIDDEN_PATH" | sed 's/^/  /' >&2
+  fail "personal/runtime paths staged. These belong under \$HERMES_HOME, not in git.
+       Unstage: git restore --staged <file>"
+fi
+
+# ── 3. personal data inside the staged CONTENT ──────────────────────────────
+# Narrow on purpose: salary figures, certification/medical/family specifics, and
+# the model vocabulary. Broad patterns here would cry wolf and get the hook muted.
+CONTENT_RE='(salary|gaji|take-home)[^.]{0,40}([0-9]+[.,]?[0-9]*\s*(M|juta|jt|IDR|Rp))'
+CONTENT_RE+='|([0-9]+[.,]?[0-9]*\s*(M|juta|jt)\s*(IDR|Rp)?[^.]{0,20}(salary|gaji|per month|monthly))'
+CONTENT_RE+='|\bMB-?[0-9]{3}\b[^.]{0,30}(expire|renew|retake)'
+CONTENT_RE+='|birthday|bday'
+CONTENT_RE+='|(behaviour|behavior) rules|personal model|psychological model'
+CONTENT_RE+='|career setback (the|my) job|a silent period for weeks'
+CONTENT_RE+='|(diagnos|medicat|therapy|therapist|antidepress)'
+
+if [ -n "$STAGED" ]; then
+  HITS="$(printf '%s\n' "$STAGED" | while IFS= read -r f; do
+            [ -f "$f" ] || continue
+            printf '%s' "$f" | grep -qE "$EXEMPT" && continue
+            # skip binaries
+            grep -Iq . "$f" 2>/dev/null || continue
+            grep -nEi "$CONTENT_RE" "$f" 2>/dev/null | sed "s|^|  $f:|"
+          done)"
+  if [ -n "$HITS" ]; then
+    printf '%s\n' "$HITS" >&2
+    fail "personal data found in staged content. See the lines above."
+  fi
+fi
+
+# ── 4. the commit MESSAGE. Brief, and free of disclosure. ───────────────────
+MSG_FILE="${1:-}"
+if [ -n "$MSG_FILE" ] && [ -f "$MSG_FILE" ]; then
+  # strip comment lines git puts in
+  BODY="$(grep -vE '^#' "$MSG_FILE" | sed '/^$/d')"
+  LINES="$(printf '%s\n' "$BODY" | wc -l | tr -d ' ')"
+  SUBJECT="$(printf '%s\n' "$BODY" | head -1)"
+
+  case "$SUBJECT" in
+    '#'*|'') fail "empty commit message." ;;
+  esac
+  [ "${#SUBJECT}" -le 72 ] || fail "subject is ${#SUBJECT} chars, cap is 72."
+
+  # House style measured from his own history: 8-17 body lines. With the subject
+  # and one blank that is <= 19 total. Essays are how leaks get written.
+  if [ "$LINES" -gt 19 ]; then
+    fail "message is $LINES lines. His house style is 8-17 body lines, brief enough
+       that nothing personal slips in. Cut it — the diff documents the change."
+  fi
+
+  if printf '%s' "$BODY" | grep -qEi \
+      'MB-?[0-9]{3}|birthday|bday|salary|gaji|\bIDR\b|me\.ya?ml|me-digest|horizon\.json|personal model|behaviour rules|psychological model|career setback|a silent period|assessor|Edeline|Ghazi|Moza'; then
+    printf '%s\n' "$BODY" | grep -nEi \
+      'MB-?[0-9]{3}|birthday|bday|salary|gaji|\bIDR\b|me\.ya?ml|me-digest|horizon\.json|personal model|behaviour rules|psychological model|career setback|a silent period|assessor|Edeline|Ghazi|Moza' | sed 's/^/  /' >&2
+    fail "commit message names personal data. Describe the mechanism, not the person."
+  fi
+
+  # First person and diary narration: the shape that preceded the leak.
+  if printf '%s' "$BODY" | grep -qE '\bI (used|was|had|found|noticed|checked|ignored|missed)\b'; then
+    fail "message narrates the author ('I used', 'I noticed'). A commit is a fact
+       about the code, not a diary. State the mechanism instead."
+  fi
+fi
+
+exit 0
