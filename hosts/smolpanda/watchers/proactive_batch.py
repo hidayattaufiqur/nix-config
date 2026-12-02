@@ -42,7 +42,9 @@ STATE_DIR = WATCHERS_DIR / "state"
 PYTHON = os.environ.get("WATCHERS_PYTHON") or "/run/current-system/sw/bin/python3"
 PORT = os.environ.get("HERMES_WEBHOOK_PORT", "8644")
 SECRET_FILE = WATCHERS_DIR / "webhook-secret"
-CHECKERS = ("check_deadlines.py", "check_gcal.py", "check_radar.py")
+# check_horizon is last: it is the only lane that sees dated things
+# (birthdays, certification expiries) the other lanes are blind to by design.
+CHECKERS = ("check_deadlines.py", "check_gcal.py", "check_radar.py", "check_horizon.py")
 ROUTES = {"notifications": "proactive-notify", "digest": "proactive-digest"}
 
 

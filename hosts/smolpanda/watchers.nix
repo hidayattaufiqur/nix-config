@@ -238,6 +238,7 @@ in
     install -o ${role.user} -g users -m 0660 -D ${./watchers/check_gcal.py} "$dest/check_gcal.py"
     install -o ${role.user} -g users -m 0660 -D ${./watchers/check_radar.py} "$dest/check_radar.py"
     install -o ${role.user} -g users -m 0660 -D ${./watchers/check_briefing.py} "$dest/check_briefing.py"
+    install -o ${role.user} -g users -m 0660 -D ${./watchers/check_horizon.py} "$dest/check_horizon.py"
     install -o ${role.user} -g users -m 0660 -D ${./watchers/proactive_batch.py} "$dest/proactive_batch.py"
     install -o ${role.user} -g users -m 0660 -D ${./watchers/brief_run.py} "$dest/brief_run.py"
 
@@ -245,6 +246,14 @@ in
     # something on day one; jobs.d stays the runtime place for per-request watches.
     fdest="${feedDir}"
     mkdir -p "$fdest"
+    # Curated hard deadlines. Installed only when absent: this file gets edited
+    # in place at runtime, and a rebuild must not overwrite a newer local entry.
+    hctx="/var/lib/hermes/.hermes/context"
+    mkdir -p "$hctx"
+    if [ ! -e "$hctx/horizon.json" ]; then
+      install -o ${role.user} -g users -m 0660 -D ${./watchers/horizon.json} "$hctx/horizon.json"
+    fi
+
     # Prune feeds removed from the flake: activation only ever installs, so a
     # renamed or deleted feed would otherwise keep reporting from a stale file.
     for f in "$fdest"/*.json; do

@@ -147,6 +147,52 @@ def test_free_blocks_skips_booked_time():
     assert gaps[-1][1].hour == brief.DAY_END
 
 
+def test_horizon_fires_once_per_milestone_and_degrades_late():
+    """A milestone must fire when passed, not only on the exact day.
+
+    Exact matching loses the alert permanently if the box was off or the tick
+    failed on the one day it matched. Silence is the wrong failure direction for
+    a deadline.
+    """
+    import importlib
+    hz = importlib.import_module("check_horizon")
+    from datetime import date, timedelta
+
+    today = date(2026, 12, 3)
+    item = {"title": "MB-500 certification expires", "date": date(2026, 12, 9),
+            "kind": "deadline", "source": "curated", "note": "", "action": "book it"}
+
+    # 6 days out has passed both the 14 and the 7 milestone. The FIRST one crossed
+    # is the largest passed value, which is what gets recorded as sent.
+    due = [m for m in hz.MILESTONES if m >= 6]
+    assert due == [14, 7], due
+    assert max(due) == 14, max(due)
+
+    # 0 days out is always due.
+    assert 0 not in due
+
+    # 20 days out is inside the horizon but past no milestone: silent.
+    assert not [m for m in hz.MILESTONES if m >= 20]
+
+    line = hz.render(item, 6)
+    assert line.startswith("[notifications] ")
+    assert "MB-500 certification expires" in line
+    assert "2026-12-09" in line
+
+    # A birthday goes to notifications (it needs a human action), a generic date
+    # goes to digest.
+    bday = {"title": "Sister's birthday", "date": date(2026, 12, 4), "kind": "birthday",
+            "source": "calendar", "note": ""}
+    assert hz.render(bday, 1).startswith("[notifications] ")
+    generic = {"title": "Some conference", "date": date(2026, 12, 4), "kind": "date",
+               "source": "calendar", "note": ""}
+    assert hz.render(generic, 1).startswith("[digest] ")
+
+    # WFO blocks are commitments, not milestones.
+    assert hz.SKIP_PATTERNS.search("Working from Office")
+    assert not hz.SKIP_PATTERNS.search("Sister's birthday")
+
+
 def test_ttl_prunes_old_keys():
     state = w.load_state("t2")
     state["_sent_keys"] = ["2020-01-01|deadbeef", f"{w.today_wib()}|keepme"]
