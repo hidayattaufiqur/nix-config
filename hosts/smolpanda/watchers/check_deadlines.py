@@ -31,6 +31,20 @@ BURN_RATIO = float(os.environ.get("MD_BURN_WARN_RATIO", "0.80"))
 # At 15h (the twice-daily setting) the threshold could never fire on the 13.7h
 # gap it was supposed to guard, so a real failure looked identical to normal.
 MAX_ODS_AGE_H = float(os.environ.get("MAX_ODS_AGE_HOURS", "3.0"))
+# The sync runs hourly 08:00-20:00 WIB, so overnight the age of the last snapshot is
+# expected to grow. Comparing age to the wall clock made a healthy box alert every
+# night at 22:00. Grace is the longest normal gap plus slack: 12h from 20:00 to
+# 08:00, plus the 3h failure threshold.
+ODS_SYNC_HOURS = range(8, 21)
+ODS_NIGHT_GRACE_H = float(os.environ.get("ODS_NIGHT_GRACE_HOURS", "15.0"))
+
+
+def _ods_threshold_h(now_utc):
+    """Allowed age before a stale snapshot means a broken sync."""
+    local = now_utc.astimezone(WIB)
+    if local.hour in ODS_SYNC_HOURS:
+        return MAX_ODS_AGE_H
+    return max(MAX_ODS_AGE_H, ODS_NIGHT_GRACE_H)
 # How often a finding that persists may repeat. Deadlines are per-day: T-24h,
 # T-3h and overdue are each a one-shot per calendar day, which is the useful
 # cadence. A standing condition — burn over budget, an overdue task that has
@@ -295,14 +309,14 @@ def main():
         try:
             synced = datetime.fromisoformat(fresh[0].strip()).replace(tzinfo=timezone.utc)
             age_h = (datetime.now(timezone.utc) - synced).total_seconds() / 3600.0
-            if age_h > MAX_ODS_AGE_H:
+            if age_h > _ods_threshold_h(datetime.now(timezone.utc)):
                 key = make_key("ods stale", period)
                 if not already_sent(state, key):
                     mark_sent(state, key)
                     emit("notifications",
-                         f"ODS is {age_h:.1f}h old (notion-ods-sync.timer should swap 06:00 "
-                         f"and 19:45 WIB). Deadline/burn alerts use stale data — "
-                         f"check: systemctl --user status notion-ods-sync.service")
+                         f"ODS is {age_h:.1f}h old and the sync runs hourly 08:00-20:00 WIB, "
+                         f"so this one is broken rather than overnight. Deadline and burn alerts "
+                         f"are using stale data. Check: systemctl --user status notion-ods-sync.service")
         except Exception:
             upstream_down(state, period, "the ODS sync timestamp")
 

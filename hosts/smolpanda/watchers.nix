@@ -47,6 +47,9 @@ let
 
         --- COPY CONTRACT (authoritative, from the proactive-copy skill) ---
         ${builtins.readFile ./watchers/proactive-copy/SKILL.md}
+
+        --- WHO YOU ARE TALKING TO (from me.yaml) ---
+        ${builtins.readFile ./watchers/me-digest.md}
       '';
       skills = [ "proactive-wire" ];
       deliver = "discord";
@@ -95,6 +98,18 @@ let
         the opening sentence, never alone on its own line. Follow the
         proactive-copy skill for voice. Put burn findings under their own short
         heading, not under "Not in the facts".
+
+        --- WHO YOU ARE TALKING TO (the full model, from me.yaml) ---
+        ${builtins.readFile ./watchers/me-digest.md}
+
+        For the brief specifically, three rules carry the most weight:
+        - Lead with what is already done or already within reach, never with the
+          gap. Three of his journal entries begin with waking and scrolling, and
+          morning is the fragile window.
+        - Never motivate with criticism or discipline talk. In his own record the
+          harsh voice precedes inaction.
+        - One small next step as the closing line, not a plan. He diagnoses his
+          own patterns faster than he acts; more analysis is the failure mode.
       '';
       skills = [ "proactive-wire" "proactive-copy" ];
       deliver = "discord";
@@ -117,6 +132,9 @@ let
 
         --- COPY CONTRACT (authoritative, from the proactive-copy skill) ---
         ${builtins.readFile ./watchers/proactive-copy/SKILL.md}
+
+        --- WHO YOU ARE TALKING TO (from me.yaml) ---
+        ${builtins.readFile ./watchers/me-digest.md}
       '';
       skills = [ "proactive-wire" ];
       deliver = "discord";

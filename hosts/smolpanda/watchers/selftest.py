@@ -193,6 +193,29 @@ def test_horizon_fires_once_per_milestone_and_degrades_late():
     assert not hz.SKIP_PATTERNS.search("Sister's birthday")
 
 
+def test_ods_age_threshold_knows_the_sync_schedule():
+    """Overnight the snapshot is legitimately old; only work hours can prove a break.
+
+    The sync runs hourly 08:00-20:00 WIB. With a flat 3h threshold a healthy box
+    alerted every night around 22:00, which is the alert fatigue that gets a lane
+    muted.
+    """
+    import importlib
+    from datetime import datetime, timezone
+    cd = importlib.import_module("check_deadlines")
+
+    def thr(h):
+        return cd._ods_threshold_h(datetime(2026, 12, 3, h, 5, tzinfo=cd.WIB).astimezone(timezone.utc))
+
+    # Overnight: 12h gap is normal, so the threshold must exceed it.
+    for h in (0, 4, 7, 21, 23):
+        assert thr(h) > 12, (h, thr(h))
+
+    # Work hours: 3h with an hourly sync is unambiguous.
+    for h in (8, 13, 20):
+        assert thr(h) == cd.MAX_ODS_AGE_H, (h, thr(h))
+
+
 def test_ttl_prunes_old_keys():
     state = w.load_state("t2")
     state["_sent_keys"] = ["2020-01-01|deadbeef", f"{w.today_wib()}|keepme"]
