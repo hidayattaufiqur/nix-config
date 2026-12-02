@@ -42,6 +42,8 @@ STATE_DIR = WATCHERS_DIR / "state"
 PYTHON = os.environ.get("WATCHERS_PYTHON") or "/run/current-system/sw/bin/python3"
 PORT = os.environ.get("HERMES_WEBHOOK_PORT", "8644")
 SECRET_FILE = WATCHERS_DIR / "webhook-secret"
+# Personal data lives outside the repo (which is public) at $HERMES_HOME/context.
+HERMES_HOME = Path(os.environ.get("HERMES_HOME", "/var/lib/hermes/.hermes"))
 # check_horizon is last: it is the only lane that sees dated things
 # (birthdays, certification expiries) the other lanes are blind to by design.
 CHECKERS = ("check_deadlines.py", "check_gcal.py", "check_radar.py", "check_horizon.py")
@@ -178,13 +180,28 @@ def main():
             block.append(f"after:  {ex['after']}")
         voice_context = "\n".join(block) + "\n\n"
 
+    # Who he is. Lives at ~/.hermes/context/me-digest.md, NOT in the flake: it is
+    # personal data, the repo is public, and a horizon or model edit must not need
+    # a commit and a switch. Absent or unreadable is not fatal — the copy contract
+    # still produces correct output, just less tailored.
+    model_context = ""
+    model_file = HERMES_HOME / "context" / "me-digest.md"
+    try:
+        model_context = model_file.read_text(encoding="utf-8").strip()
+        if model_context:
+            head = "[WHO YOU ARE TALKING TO — from his own model. Style and "
+            head += "judgement reference, NOT findings. Do not deliver any of it.]\n"
+            model_context = head + model_context + "\n\n"
+    except OSError:
+        log(f"proactive-batch: no model at {model_file}, delivering without it")
+
     failed_lines = []
     for channel, lines in buckets.items():
         route = ROUTES.get(channel)
         if not route:
             log(f"proactive-batch: unknown channel {channel!r}, folded into notifications")
             route = ROUTES["notifications"]
-        payload = (voice_context if examples else "") + "\n".join(lines)
+        payload = model_context + (voice_context if examples else "") + "\n".join(lines)
         ok, detail = post(route, payload, secret)
         log(f"proactive-batch: {channel} -> {route}: {'ok' if ok else 'FAILED'} ({detail})")
         if not ok:

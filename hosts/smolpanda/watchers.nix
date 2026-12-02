@@ -47,9 +47,9 @@ let
 
         --- COPY CONTRACT (authoritative, from the proactive-copy skill) ---
         ${builtins.readFile ./watchers/proactive-copy/SKILL.md}
-
-        --- WHO YOU ARE TALKING TO (from me.yaml) ---
-        ${builtins.readFile ./watchers/me-digest.md}
+        (Who he is arrives at the top of the batch at runtime from
+        $HERMES_HOME/context/me-digest.md. It is not inlined here: the repo is
+        public and personal data must not be committed.)
       '';
       skills = [ "proactive-wire" ];
       deliver = "discord";
@@ -98,18 +98,6 @@ let
         the opening sentence, never alone on its own line. Follow the
         proactive-copy skill for voice. Put burn findings under their own short
         heading, not under "Not in the facts".
-
-        --- WHO YOU ARE TALKING TO (the full model, from me.yaml) ---
-        ${builtins.readFile ./watchers/me-digest.md}
-
-        For the brief specifically, three rules carry the most weight:
-        - Lead with what is already done or already within reach, never with the
-          gap. Three of his journal entries begin with waking and scrolling, and
-          morning is the fragile window.
-        - Never motivate with criticism or discipline talk. In his own record the
-          harsh voice precedes inaction.
-        - One small next step as the closing line, not a plan. He diagnoses his
-          own patterns faster than he acts; more analysis is the failure mode.
       '';
       skills = [ "proactive-wire" "proactive-copy" ];
       deliver = "discord";
@@ -132,9 +120,9 @@ let
 
         --- COPY CONTRACT (authoritative, from the proactive-copy skill) ---
         ${builtins.readFile ./watchers/proactive-copy/SKILL.md}
-
-        --- WHO YOU ARE TALKING TO (from me.yaml) ---
-        ${builtins.readFile ./watchers/me-digest.md}
+        (Who he is arrives at the top of the batch at runtime from
+        $HERMES_HOME/context/me-digest.md. It is not inlined here: the repo is
+        public and personal data must not be committed.)
       '';
       skills = [ "proactive-wire" ];
       deliver = "discord";
@@ -260,18 +248,16 @@ in
     install -o ${role.user} -g users -m 0660 -D ${./watchers/proactive_batch.py} "$dest/proactive_batch.py"
     install -o ${role.user} -g users -m 0660 -D ${./watchers/brief_run.py} "$dest/brief_run.py"
 
+    # Personal context (his model, curated deadlines) lives here. The flake creates
+    # the directory and nothing else: the repo is public, so no personal data is
+    # ever shipped from it.
+    ctxdir="/var/lib/hermes/.hermes/context"
+    install -d -o ${role.user} -g users -m 0750 "$ctxdir"
+
     # Default interest feeds. Shipped with the flake so a fresh host reports
     # something on day one; jobs.d stays the runtime place for per-request watches.
     fdest="${feedDir}"
     mkdir -p "$fdest"
-    # Curated hard deadlines. Installed only when absent: this file gets edited
-    # in place at runtime, and a rebuild must not overwrite a newer local entry.
-    hctx="/var/lib/hermes/.hermes/context"
-    mkdir -p "$hctx"
-    if [ ! -e "$hctx/horizon.json" ]; then
-      install -o ${role.user} -g users -m 0660 -D ${./watchers/horizon.json} "$hctx/horizon.json"
-    fi
-
     # Prune feeds removed from the flake: activation only ever installs, so a
     # renamed or deleted feed would otherwise keep reporting from a stale file.
     for f in "$fdest"/*.json; do

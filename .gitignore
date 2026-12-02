@@ -19,3 +19,10 @@ vendor/hermes-agent/
 !flake.nix
 !flake.lock
 !configuration.nix
+
+# Personal context must never be committed: this repo is public, and the model of
+# him plus curated deadlines are private. They live at $HERMES_HOME/context and are
+# injected at runtime by proactive_batch.py.
+hosts/smolpanda/watchers/me-digest.md
+hosts/smolpanda/watchers/horizon.json
+hosts/smolpanda/watchers/me.yaml
