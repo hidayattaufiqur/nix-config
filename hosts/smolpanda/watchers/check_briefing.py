@@ -68,33 +68,67 @@ def _token_usable():
     return bool(data.get("refresh_token"))
 
 
+def _selected_calendars():
+    """Every calendar the account has selected, minus public holiday feeds.
+
+    Reading only "primary" was the reason the 06:30 brief never showed a 09:30
+    meeting: the work calendar is a subscribed import, not primary. Falls back to
+    ["primary"] so a broken calendarList never blanks the schedule.
+    """
+    gws = "/run/current-system/sw/bin/gws"
+    if os.path.exists(gws):
+        env = dict(os.environ)
+        env.setdefault("GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE", TOKEN)
+        try:
+            out = subprocess.run([gws, "calendar", "calendarList", "list",
+                                  "--params", '{"maxResults":60}'],
+                                 capture_output=True, text=True, timeout=60, env=env)
+            items = json.loads(out.stdout).get("items", []) if out.returncode == 0 else []
+        except Exception:
+            items = []
+        ids = [c["id"] for c in items
+               if c.get("selected") and c.get("id") and "holiday@group" not in c["id"]]
+        if ids:
+            return ids
+    return ["primary"]
+
+
 def fetch_events(start_iso, end_iso):
-    """List of dicts, or None when the calendar cannot be read."""
+    """Merged events from every selected calendar, or None if none readable."""
     if not _token_usable() or not os.path.exists(GOOGLE_API):
         return None
     env = dict(os.environ)
     env["HERMES_HOME"] = HERMES_HOME
-    try:
-        out = subprocess.run(
-            [PY, GOOGLE_API, "calendar", "list",
-             "--start", start_iso, "--end", end_iso, "--max", "60"],
-            capture_output=True, text=True, timeout=90, env=env,
-        )
-    except Exception:
+
+    doc = []
+    any_ok = False
+    for cal in _selected_calendars():
+        try:
+            out = subprocess.run(
+                [PY, GOOGLE_API, "calendar", "list", "--calendar", cal,
+                 "--start", start_iso, "--end", end_iso, "--max", "60"],
+                capture_output=True, text=True, timeout=90, env=env,
+            )
+        except Exception:
+            continue
+        if out.returncode != 0:
+            continue
+        try:
+            part = json.loads(out.stdout)
+        except Exception:
+            continue
+        any_ok = True
+        if isinstance(part, dict):
+            for key in ("items", "events", "data", "result"):
+                if isinstance(part.get(key), list):
+                    part = part[key]
+                    break
+            else:
+                part = []
+        doc.extend(part if isinstance(part, list) else [])
+    if not any_ok:
         return None
-    if out.returncode != 0:
-        return None
-    try:
-        doc = json.loads(out.stdout)
-    except Exception:
-        return None
-    if isinstance(doc, dict):
-        for key in ("items", "events", "data", "result"):
-            if isinstance(doc.get(key), list):
-                doc = doc[key]
-                break
-        else:
-            return None
+
     events = []
     for item in doc if isinstance(doc, list) else []:
         if not isinstance(item, dict):

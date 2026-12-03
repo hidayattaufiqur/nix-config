@@ -65,7 +65,37 @@ a monitoring system quoting its own log.
 - **State, do not nag.** "still Do Today" is an observation. "you forgot to"
   and "please make sure" are a scolding.
 
-### Formatting is required, not optional
+### Shape: one line per finding, never a paragraph
+
+Asked for directly (2026-12-03), with a screenshot of the offending digest:
+
+> *"in the digest, could i at least get bulleted points instead of one paragraph like this?"*
+
+What shipped was one long line carrying three findings, the percentages, the
+estimates in mandays, the hours, and the advice. Every fact was correct and it was
+still unreadable on a phone, because it read as prose.
+
+**The rule being missed: one finding per line.** Not one finding per message. The
+batching rule (several findings go in ONE message, one line each) had been
+over-applied into "one long sentence".
+
+```
+wrong   PRD_014 153%, PRD_015 98%, GAP-021 302% with nothing open, mark Done fix estimate
+
+right   - **GAP-021** Laporan Operasional Mesin Grinding **302%**, *nothing open*
+        - **PRD_014** All List Output Production Control System **153%**, *nothing open*
+        - **PRD_015** All List Remainder **98%**, *nothing open*
+        first two: *mark Done and fix the estimate*.
+```
+
+- **Three or more similar findings is a bullet list**, one per line, each starting
+  with `- `. Two findings can stay as two lines.
+- **Never compress several findings into one sentence joined by commas** to save
+  space. The cap is per line, so more lines is the correct move.
+- A single finding is still one prose line. Do not bullet a single item.
+- A short header line before a bullet group is fine: `burn overruns:`.
+
+## Formatting is required, not optional
 
 Discord markdown, applied inside the line. Plain text is the failure mode: a
 wall of grey words he has to parse. Use:
