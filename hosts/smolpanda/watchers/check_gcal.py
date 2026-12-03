@@ -74,13 +74,57 @@ def _run(cmd):
     return out.stdout
 
 
+# Reading only "primary" silently hid every meeting imported from Outlook.
+# GCAL_CALENDARS is a comma list; empty means "every calendar the account has
+# selected", resolved once at runtime. Override only when narrowing on purpose.
+GCAL_CALENDARS = tuple(
+    c.strip() for c in os.environ.get("GCAL_CALENDARS", "").split(",") if c.strip()
+)
+
+
+def _selected_calendars():
+    """Calendar ids to read. Falls back to ["primary"] if the list is unreadable."""
+    if GCAL_CALENDARS:
+        return list(GCAL_CALENDARS)
+    # google_api.py has no calendarList subcommand; gws does, and it is on PATH.
+    gws = "/run/current-system/sw/bin/gws"
+    if os.path.exists(gws):
+        env = dict(os.environ)
+        env.setdefault("GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE", TOKEN)
+        try:
+            out = subprocess.run([gws, "calendar", "calendarList", "list",
+                                  "--params", '{"maxResults":60}'],
+                                 capture_output=True, text=True, timeout=60, env=env)
+            items = json.loads(out.stdout).get("items", []) if out.returncode == 0 else []
+        except Exception:
+            items = []
+        ids = [c["id"] for c in items
+               if c.get("selected") and c.get("id")
+               and "holiday@group" not in c["id"]]
+        if ids:
+            return ids
+    return ["primary"]
+
+
 def fetch_events(start, end):
-    """Return list of dicts with id/summary/start, or None when unavailable."""
+    """Return merged events from every selected calendar, or None if none readable."""
     if not os.path.exists(GOOGLE_API):
         return None
-    raw = _run([PY, GOOGLE_API, "calendar", "list",
-                "--start", start, "--end", end, "--max", "25"])
-    return _parse(raw)
+    merged, any_ok = [], False
+    for cal in _selected_calendars():
+        raw = _run([PY, GOOGLE_API, "calendar", "list",
+                    "--calendar", cal, "--start", start, "--end", end, "--max", "25"])
+        events = _parse(raw)
+        if events is None:
+            continue
+        any_ok = True
+        for e in events:
+            e["calendar"] = cal
+            merged.append(e)
+    if not any_ok:
+        return None
+    merged.sort(key=lambda e: e.get("start") or "")
+    return merged
 
 
 def _parse(raw):
