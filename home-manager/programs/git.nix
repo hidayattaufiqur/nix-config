@@ -19,10 +19,19 @@
   # personal information regex cannot see (names in attributes, addresses in
   # comments, family circumstances in prose).
   #
+  # Three rungs, cheapest first: regex shapes, then the jev classifier, then an
+  # agent only for what the classifier cannot decide.
+  #
   # Lives in nix-config so it survives rebuilds and a fresh clone of the host;
   # the alternative -- hand-placed .git/hooks files -- is what got lost before.
   home.file.".config/git/hooks/commit-msg" = {
     source = ../git-hooks/commit-msg;
+    executable = true;
+  };
+  # The classifier. Reads no secrets of its own: the hook pulls the two jev keys
+  # from the gateway's env file, which is 0640 and owned by this user.
+  home.file.".config/git/hooks/jev-score.py" = {
+    source = ../git-hooks/jev-score.py;
     executable = true;
   };
 }

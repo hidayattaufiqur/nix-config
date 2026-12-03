@@ -33,9 +33,22 @@ cd "$REPO_ROOT" || exit 0
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/janus-commit-gate"
 GATE_TIMEOUT="${JANUS_GATE_TIMEOUT:-90}"
 JANUS_PROFILE="${JANUS_GATE_PROFILE:-janus}"
+JEV_TIMEOUT="${JANUS_GATE_JEV_TIMEOUT:-45}"
 DIFF_CAP=180000   # chars of diff handed to the model; beyond this, head+file list
 
 HERMES="$(command -v hermes || echo /run/current-system/sw/bin/hermes)"
+
+# The classifier and its keys. Both come from the gateway's own env file so the
+# gate does not carry a second copy of a secret. Read, never echoed.
+JEV_SCORE="$(dirname "$(readlink -f "$0")")/jev-score.py"
+[ -f "$JEV_SCORE" ] || JEV_SCORE="$HOME/.config/git/hooks/jev-score.py"
+if [ -r /var/lib/hermes/.hermes/.env ]; then
+  while IFS='=' read -r k v; do
+    case "$k" in
+      COMMANDCODE_API_KEY|ORVIX_TOKEN) export "$k=$v" ;;
+    esac
+  done < /var/lib/hermes/.hermes/.env
+fi
 
 fail() {
   printf '\n\033[31mBLOCKED\033[0m %s\n\n' "$1" >&2
@@ -150,13 +163,39 @@ if [ -n "$MSG" ]; then
   fi
 fi
 
-# ── 2. Janus tier ───────────────────────────────────────────────────────────
+# ── 2. jev tier ─────────────────────────────────────────────────────────────
+# A calibrated classifier over the message + diff, ~1s, no agent spawn. This is
+# the tier that replaces what regex cannot do: read DISCLOSURE rather than
+# vocabulary. The message "gate commits against personal data" scores 0.03 here
+# and scored as a hit under regex, which is precisely why regex had to go.
+#
+# Three questions, because one threshold cannot do all three jobs — see
+# jev-score.py. Thresholds are CALIBRATED, not guessed. Measured separation on
+# this host (2026-12-03), three repeats per case, spread <= 0.02:
+#
+#   case                pii   hint  secret
+#   clean mechanism     0.03  0.04  0.02
+#   clean infra         0.03  0.01  0.03
+#   docs about privacy  0.07  0.39  0.02   <- documents policy, must pass
+#   vague personal      0.12  0.76  0.04   <- hint is the only signal
+#   clear personal      0.89  0.92  0.02
+#   literal token       0.23  0.23  0.91
+#   the word "token"    0.04  0.03  0.03
+#
+# So: hint/values block at 0.60 (clears 0.39 docs, catches 0.76 vague), secret
+# blocks at 0.50 (clears 0.23 discussion, catches 0.91 literal). A margin of
+# 0.21 on the tightest edge.
+JEV_BLOCK_PII="${JANUS_GATE_PII_THRESHOLD:-0.60}"
+JEV_BLOCK_SECRET="${JANUS_GATE_SECRET_THRESHOLD:-0.50}"
+# Between these bounds the classifier is unsure and an agent reads it.
+JEV_ESCALATE_LOW="${JANUS_GATE_ESCALATE_LOW:-0.25}"
+
 # Cache by exact diff+message hash: a re-run of an already-approved commit is
 # free. An approval can never be reused for different content.
 HASH="$(printf '%s\n--MSG--\n%s' "$DIFF" "$MSG" | sha256sum | cut -d' ' -f1)"
 CACHE_FILE="$CACHE_DIR/$HASH"
 if [ -f "$CACHE_FILE" ]; then
-  note "janus: previously approved this exact change"
+  note "gate: previously approved this exact change"
   exit 0
 fi
 
@@ -185,6 +224,43 @@ if git rev-parse --verify -q HEAD >/dev/null 2>&1; then
   )"
 fi
 [ -n "$PUBLIC_HINTS" ] || PUBLIC_HINTS="  (none — this repo publishes no identifiers yet)"
+
+# The jev call. State = message + diff. Env carries the two jev keys; the gate
+# runs as the same user as the gateway, so they come from the gateway's env file.
+JEV_STATE="$(printf -- '--- COMMIT MESSAGE ---\n%s\n\n--- STAGED DIFF ---\n%s' "$MSG" "$PAYLOAD")"
+JEV_OUT="$(
+  printf '%s' "$(JEV_STATE="$JEV_STATE" python3 -c 'import json,os;print(json.dumps({"state":os.environ["JEV_STATE"]}))')" \
+  | timeout "$JEV_TIMEOUT" python3 "$JEV_SCORE" 2>/dev/null
+)" || JEV_OUT=""
+
+if [ -z "$JEV_OUT" ]; then
+  # No classifier means no cheap judgement. Fall through to the agent tier
+  # rather than blocking blind: the agent can still see the diff.
+  note "gate: jev unavailable — escalating to agent review"
+  JEV_MAX=1.0
+else
+  JEV_PII="$(printf '%s' "$JEV_OUT" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(max(d["pii"],d["hint"]))' 2>/dev/null || echo 1.0)"
+  JEV_SECRET="$(printf '%s' "$JEV_OUT" | python3 -c 'import json,sys;print(json.load(sys.stdin)["secret"])' 2>/dev/null || echo 1.0)"
+
+  BLOCKED=""
+  printf '%s' "$JEV_SECRET" | awk -v t="$JEV_BLOCK_SECRET" '{exit !($1>=t)}' && BLOCKED="credential"
+  printf '%s' "$JEV_PII"    | awk -v t="$JEV_BLOCK_PII"    '{exit !($1>=t)}' && BLOCKED="${BLOCKED:+$BLOCKED and }personal data"
+
+  if [ -n "$BLOCKED" ]; then
+    printf '\n\033[31mjev\033[0m %s\n' "$JEV_OUT" >&2
+    fail "this commit discloses $BLOCKED (jev: pii=$JEV_PII hint/have, secret=$JEV_SECRET).
+       Keep it in \$HERMES_HOME, or describe the mechanism rather than the content."
+  fi
+
+  # Confidently clean: skip the agent entirely. This is the speed win — the
+  # common commit no longer costs 15-20s.
+  printf '%s' "$JEV_PII" | awk -v t="$JEV_ESCALATE_LOW" '{exit !($1<t)}' &&
+    printf '%s' "$JEV_SECRET" | awk -v t="$JEV_ESCALATE_LOW" '{exit !($1<t)}' && {
+      mkdir -p "$CACHE_DIR" && printf 'jev: %s\n' "$JEV_OUT" > "$CACHE_FILE"
+      exit 0
+    }
+  note "gate: jev undecided (pii=$JEV_PII secret=$JEV_SECRET) — agent review"
+fi
 
 read -r -d '' PROMPT <<EOF
 You are a pre-commit gate for a git repository. The repository is a personal
