@@ -57,10 +57,11 @@ message check there never runs. That defect is why an earlier leak reached the
 public repo.
 
 Two tiers. Regex catches personal paths, salary, birthdays, medical vocabulary,
-addresses and credential shapes for free. Then the `janus` profile reads the
-staged diff and blocks what regex cannot see: a real name in a Nix attribute, a
-home district in a comment, a family circumstance in prose. ~15-20s per new
-commit; cached by diff hash so a re-run is free.
+addresses and credential shapes for free. Then `jev` classifies the message and
+diff in ~2s and blocks what regex cannot see: a name in a Nix attribute, a home
+district in a comment, a family circumstance in prose. Only when the classifier
+is genuinely undecided does the `janus` profile read it — the slow path is no
+longer the default.
 
 Janus is given an already-public baseline from `HEAD` via `git grep` and
 `git log`. It blocks *new* disclosures; it does not relitigate input paths or the
