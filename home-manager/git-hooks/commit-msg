@@ -1,0 +1,255 @@
+#!/usr/bin/env bash
+# Global commit gate for every repo this user commits to.
+#
+# Installed by home-manager to ~/.config/git/hooks/commit-msg and activated by
+# core.hooksPath in ~/.config/git/config, so it applies to every repo without
+# per-repo setup. A repo that sets its own core.hooksPath overrides it — that is
+# deliberate, and nothing in this flake does so.
+#
+# Two tiers, cheapest first:
+#
+#   1. regex   — deterministic, no tokens. Catches the shapes already known to
+#                 leak: paths, credentials, salary, birthdays, family, medical.
+#   2. Janus   — the `janus` profile reads the staged diff and the message and
+#                 judges whether it discloses a real person. Regex cannot see
+#                 "owner = \"<full name>\"" in a Nix attr, or a home address in a
+#                 comment. This tier is the reason the gate exists.
+#
+# Why commit-msg and not pre-commit: git passes the message file to commit-msg
+# and nothing to pre-commit. A pre-commit gate cannot see the message at all,
+# which is how the 2026-12-03 leak's message checks silently never ran.
+#
+# Bypass: git commit --no-verify  (bypasses both tiers, deliberately visible).
+# Silent skip for one commit: JANUS_GATE=off git commit ...
+#
+# Exit codes follow git's hook contract: 0 allow, non-zero block.
+
+set -uo pipefail
+
+MSG_FILE="${1:-}"
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
+cd "$REPO_ROOT" || exit 0
+
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/janus-commit-gate"
+GATE_TIMEOUT="${JANUS_GATE_TIMEOUT:-90}"
+JANUS_PROFILE="${JANUS_GATE_PROFILE:-janus}"
+DIFF_CAP=180000   # chars of diff handed to the model; beyond this, head+file list
+
+HERMES="$(command -v hermes || echo /run/current-system/sw/bin/hermes)"
+
+fail() {
+  printf '\n\033[31mBLOCKED\033[0m %s\n\n' "$1" >&2
+  exit 1
+}
+
+note() { printf '\033[33mnote\033[0m %s\n' "$1" >&2; }
+
+[ "${JANUS_GATE:-on}" = "off" ] && { note "JANUS_GATE=off — commit gate skipped"; exit 0; }
+
+MSG=""
+[ -n "$MSG_FILE" ] && [ -f "$MSG_FILE" ] && MSG="$(grep -vE '^#' "$MSG_FILE")"
+
+DIFF="$(git diff --cached --no-color --diff-filter=ACMR 2>/dev/null)"
+NAMES="$(git diff --cached --name-only --diff-filter=ACMR 2>/dev/null)"
+
+# Nothing staged and no message change (e.g. --amend with no edits): allow.
+[ -z "$NAMES" ] && [ -z "$MSG" ] && exit 0
+
+# ── 1. regex tier ───────────────────────────────────────────────────────────
+# Kept narrow. A gate that cries wolf gets --no-verify'd and then protects
+# nothing, so these are the classes that actually leaked, not generic secret
+# regexes that every codebase trips.
+
+FORBIDDEN_PATH='(^|/)(context|personal|journal|journals|private)/|me\.ya?ml|me-digest\.md|horizon\.json|\.env$|\.private$|\.local$|(^|/)\.ssh/|id_(rsa|ed25519)$'
+BAD_PATH_HITS="$(printf '%s\n' "$NAMES" | grep -E "$FORBIDDEN_PATH" || true)"
+if [ -n "$BAD_PATH_HITS" ]; then
+  printf '%s\n' "$BAD_PATH_HITS" | sed 's/^/  /' >&2
+  fail "personal/runtime paths staged. These belong under \$HERMES_HOME, not in git.
+       Unstage: git restore --staged <file>"
+fi
+
+# Content classes. Identity words first, then money/health/family.
+CONTENT_RE='(salary|gaji|take-home|penghasilan)[^.]{0,40}[0-9]+[.,]?[0-9]*[[:space:]]*(M|juta|jt|IDR|Rp|USD)'
+CONTENT_RE+='|[0-9]+[.,]?[0-9]*[[:space:]]*(M|juta|jt)[[:space:]]*(IDR|Rp)?[^.]{0,20}(salary|gaji|per month|monthly|base)'
+CONTENT_RE+='|\bMB-?[0-9]{3}\b[^.]{0,30}(expire|renew|retake)'
+CONTENT_RE+='|birthday|bday|date of birth|\bDOB\b'
+CONTENT_RE+='|(behaviour|behavior)[[:space:]]+rules|personal model|psychological model'
+CONTENT_RE+='|nearly lost (the|my) job|went dark for weeks'
+CONTENT_RE+='|(diagnos|medicat|therapy|therapist|antidepress|psychiatr)'
+CONTENT_RE+='|(apartment|rumah|alamat|address)[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Z][a-z]+'
+CONTENT_RE+='|hidayattaufiqur@gmail\.com'
+# Credential shapes, stated as shapes so the gate never needs a real value.
+CONTENT_RE+='|(ghp|gho|ghs)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}'
+CONTENT_RE+='|sk-[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}'
+CONTENT_RE+='|-----BEGIN [A-Z ]*PRIVATE KEY-----'
+CONTENT_RE+='|AGE-SECRET-KEY-1[A-Z0-9]{10,}'
+
+HITS="$(printf '%s\n' "$NAMES" | while IFS= read -r f; do
+          [ -f "$f" ] || continue
+          # The gate's own source enumerates the patterns it bans, so it trips
+          # itself. Exempt the hook directories rather than teaching everyone to
+          # use --no-verify: a gate that flags itself trains you to bypass it.
+          case "$f" in
+            home-manager/git-hooks/*|scripts/hooks/*|*/.config/git/hooks/*) continue ;;
+          esac
+          grep -Iq . "$f" 2>/dev/null || continue
+          grep -nEi "$CONTENT_RE" "$f" 2>/dev/null | while IFS=: read -r ln rest; do
+            # Already-public lines are not new disclosures. The git author email
+            # lives in git.nix and in every commit's From line; flagging it every
+            # time would train the --no-verify reflex the gate depends on not
+            # existing.
+            if git rev-parse --verify -q HEAD >/dev/null 2>&1; then
+              LINE="$(sed -n "${ln}p" "$f")"
+              git grep -F -q -- "$LINE" HEAD 2>/dev/null && continue
+            fi
+            printf '  %s:%s:%s\n' "$f" "$ln" "$rest"
+          done
+        done)"
+if [ -n "$HITS" ]; then
+  printf '%s\n' "$HITS" >&2
+  fail "personal data or a credential found in staged content (see above).
+       Remove it, or move it to \$HERMES_HOME. Regex tier, no model involved."
+fi
+
+# The message needs its own pattern set. Reusing CONTENT_RE blocks the phrase
+# "salary figures, birthdays, medical vocabulary" — which is how a human
+# describes the gate's mechanism, exactly the style this file asks for. So the
+# message tier matches VALUES, not category nouns: a date or a figure attached
+# to a personal noun, a named relative, a journal filename.
+MSG_RE='(salary|gaji|take-home|penghasilan)[^.]{0,40}[0-9]+[.,]?[0-9]*[[:space:]]*(M|juta|jt|IDR|Rp|USD)'
+MSG_RE+='|(birthday|bday)[^.]{0,20}[0-9]{1,4}[-/][0-9]{1,2}'
+MSG_RE+='|\bMB-?[0-9]{3}\b[^.]{0,30}(expire|renew|retake)'
+MSG_RE+='|me\.ya?ml|me-digest|horizon\.json'
+# No list of real given names here on purpose: naming the relatives to protect
+# would itself publish them. A named person in a message is the janus tier's
+# judgement call, not a regex.
+MSG_RE+='|hidayattaufiqur@gmail\.com'
+MSG_RE+='|(ghp|gho|ghs)_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|AGE-SECRET-KEY-1'
+
+if [ -n "$MSG" ] && printf '%s' "$MSG" | grep -qEi "$MSG_RE"; then
+  printf '%s\n' "$MSG" | grep -nEi "$MSG_RE" | sed 's/^/  /' >&2
+  fail "commit message names personal data. Describe the mechanism, not the person."
+fi
+
+# Message shape. Cheap, and the shape that leaked: an essay is where personal
+# detail gets written down, and first person turns a commit into a diary.
+if [ -n "$MSG" ]; then
+  LINES="$(printf '%s\n' "$MSG" | sed '/^$/d' | wc -l | tr -d ' ')"
+  SUBJECT="$(printf '%s\n' "$MSG" | sed '/^$/d' | head -1)"
+  [ "${#SUBJECT}" -le 72 ] || fail "subject is ${#SUBJECT} chars, cap is 72."
+  if [ "$LINES" -gt 19 ]; then
+    fail "message is $LINES non-blank lines. House style is 8-17 body lines —
+         short enough that nothing personal slips in. The diff documents the change."
+  fi
+  if printf '%s' "$MSG" | grep -qE '\bI (used|was|had|found|noticed|checked|ignored|missed)\b'; then
+    fail "message narrates the author ('I used', 'I noticed'). A commit is a fact
+         about the code. State the mechanism instead."
+  fi
+fi
+
+# ── 2. Janus tier ───────────────────────────────────────────────────────────
+# Cache by exact diff+message hash: a re-run of an already-approved commit is
+# free. An approval can never be reused for different content.
+HASH="$(printf '%s\n--MSG--\n%s' "$DIFF" "$MSG" | sha256sum | cut -d' ' -f1)"
+CACHE_FILE="$CACHE_DIR/$HASH"
+if [ -f "$CACHE_FILE" ]; then
+  note "janus: previously approved this exact change"
+  exit 0
+fi
+
+if [ "${#DIFF}" -gt "$DIFF_CAP" ]; then
+  PAYLOAD="$(printf '%s' "$DIFF" | head -c "$DIFF_CAP")
+
+[diff truncated at $DIFF_CAP chars; full file list:]
+$NAMES"
+else
+  PAYLOAD="$DIFF"
+fi
+
+# Already-public baseline. The gate exists to stop a NEW disclosure, not to
+# relitigate what is already committed and public. Extracted deterministically
+# from HEAD so the model is given facts, not asked to guess.
+PUBLIC_HINTS=""
+if git rev-parse --verify -q HEAD >/dev/null 2>&1; then
+  PUBLIC_HINTS="$(
+    {
+      git grep -h -o -E '/home/[a-z0-9_.-]+' HEAD 2>/dev/null
+      git grep -h -o -E 'git@github\.com:[A-Za-z0-9_.-]+' HEAD 2>/dev/null
+      git grep -h -o -E 'github\.com/[A-Za-z0-9_.-]+' HEAD 2>/dev/null
+      git log --format='%an <%ae>' 2>/dev/null | sort -u
+      git log --format='%cn <%ce>' 2>/dev/null | sort -u
+    } | sed 's/[[:space:]]*$//' | sort -u | head -25 | sed 's/^/  /'
+  )"
+fi
+[ -n "$PUBLIC_HINTS" ] || PUBLIC_HINTS="  (none — this repo publishes no identifiers yet)"
+
+read -r -d '' PROMPT <<EOF
+You are a pre-commit gate for a git repository. The repository is a personal
+infrastructure flake that is PUBLIC on GitHub, so anything committed is
+disclosed permanently.
+
+Read the staged diff and the commit message below. Decide whether they disclose
+information about a real person, or any credential.
+
+BLOCK when the change contains any of:
+  - a person's real name, handle, email, phone, address, or employer
+  - personal circumstances: salary, debt, health, family, relationships,
+    birthdays, immigration or visa status, performance reviews, opinions about
+    named colleagues
+  - a profile or model of a person: behavioural, psychological, personality,
+    journal, or diary content
+  - credentials of any kind, or a private key, or a token, or a password
+  - a local-only path that leaks a real directory structure of a personal kind
+
+ALLOW when the change is ordinary configuration or code: package lists, service
+definitions, module wiring, generic hostnames, loopback IPs and ports, public
+URLs, repository names, public upstream references.
+
+ALLOW — and this rule matters most — anything already present in the repository's
+tracked files or commit authors. This gate exists to stop a NEW disclosure, not
+to relitigate what is already public. If a path, hostname, handle, or email
+appears in the baseline below, committing another reference to it discloses
+nothing.
+
+--- ALREADY-PUBLIC BASELINE (extracted from HEAD by git grep and git log) ---
+$PUBLIC_HINTS
+
+Judgement, not keyword matching. A file named personal.nix that contains only
+generic settings is fine; a file named system.nix containing a home address is
+not.
+
+--- END BASELINE ---
+
+Reply with exactly one line and nothing else:
+  ALLOW
+or
+  BLOCK: <what is disclosed, and where>
+
+--- COMMIT MESSAGE ---
+$MSG
+
+--- STAGED DIFF ---
+$PAYLOAD
+EOF
+
+VERDICT="$(timeout "$GATE_TIMEOUT" "$HERMES" --profile "$JANUS_PROFILE" chat -Q -t "" -q "$PROMPT" 2>&1 | grep -viE '^session_id:|^$' | tail -5)"
+
+if [ -z "$VERDICT" ]; then
+  fail "janus gate produced no verdict (timeout ${GATE_TIMEOUT}s or provider error).
+       Refusing to commit unreviewed. Retry, or: JANUS_GATE=off git commit ..."
+fi
+
+if printf '%s' "$VERDICT" | grep -qiE '^[[:space:]]*ALLOW\b'; then
+  mkdir -p "$CACHE_DIR" && printf '%s\n' "$VERDICT" > "$CACHE_FILE"
+  exit 0
+fi
+
+if printf '%s' "$VERDICT" | grep -qiE '^[[:space:]]*BLOCK'; then
+  printf '\n\033[31mjanus\033[0m %s\n' "$(printf '%s' "$VERDICT" | sed -n 's/^[[:space:]]*BLOCK:[[:space:]]*//Ip' | head -5)" >&2
+  fail "janus blocked this commit. Keep the data in \$HERMES_HOME, or rephrase so the
+       commit describes the mechanism rather than the person."
+fi
+
+# Unparseable answer: fail closed. A gate that passes when confused is not a gate.
+printf '%s\n' "$VERDICT" >&2
+fail "janus returned an unexpected answer (above). Treating it as a block."

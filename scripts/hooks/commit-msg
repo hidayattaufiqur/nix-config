@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# nix-config's commit gate. Delegates to the single global gate so there is
+# exactly one pattern list to maintain.
+#
+# This file exists because this repo sets core.hooksPath=scripts/hooks, which
+# OVERRIDES the global ~/.config/git/hooks. Without this shim the repo that
+# caused the 2026-12-03 leak would be the one repo the gate does not cover.
+#
+# The real gate: home-manager/git-hooks/commit-msg — same repo, so a fresh
+# clone works before any rebuild.
+#
+# Bypass: git commit --no-verify
+
+exec "$(git rev-parse --show-toplevel)/home-manager/git-hooks/commit-msg" "$@"
