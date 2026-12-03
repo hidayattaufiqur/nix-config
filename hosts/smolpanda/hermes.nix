@@ -58,9 +58,13 @@ let
   # memory forever, silently.
   #
   # To add a new SOUL-steered profile, append its file here. Do not add a literal.
+  # default-SOUL.md was missing from this hash until 2026-12-03, so an edit to it
+  # never restarted the default gateway — the exact silent-stale-SOUL failure this
+  # epoch exists to prevent. It installs to both the default and pandr profiles.
   soulEpoch = builtins.substring 0 8 (builtins.hashString "sha256"
     (builtins.readFile ./atlas-SOUL.md
-     + builtins.readFile ./dossier-SOUL.md));
+     + builtins.readFile ./dossier-SOUL.md
+     + builtins.readFile ./default-SOUL.md));
 
   # researchSourcesEpoch: hash of the rsrc SKILL.md, for the same reason as
   # soulEpoch above. Adding a PACKAGE bumps no epoch, so without this a switch

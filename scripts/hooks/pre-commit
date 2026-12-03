@@ -35,13 +35,14 @@ fi
 # ── 3. personal data inside the staged CONTENT ──────────────────────────────
 # Narrow on purpose: salary figures, certification/medical/family specifics, and
 # the model vocabulary. Broad patterns here would cry wolf and get the hook muted.
+# Values, not category nouns: a bare `diagnos` matches "two defects diagnosed".
 CONTENT_RE='(salary|gaji|take-home)[^.]{0,40}([0-9]+[.,]?[0-9]*\s*(M|juta|jt|IDR|Rp))'
 CONTENT_RE+='|([0-9]+[.,]?[0-9]*\s*(M|juta|jt)\s*(IDR|Rp)?[^.]{0,20}(salary|gaji|per month|monthly))'
 CONTENT_RE+='|\bMB-?[0-9]{3}\b[^.]{0,30}(expire|renew|retake)'
-CONTENT_RE+='|birthday|bday'
+CONTENT_RE+='|(birthday|bday|date of birth|DOB)[^.]{0,25}[0-9]{1,4}[-/][0-9]{1,2}'
 CONTENT_RE+='|(behaviour|behavior) rules|personal model|psychological model'
 CONTENT_RE+='|nearly lost (the|my) job|went dark for weeks'
-CONTENT_RE+='|(diagnos|medicat|therapy|therapist|antidepress)'
+CONTENT_RE+='|(prescrib|dosage|mg daily|therapy session|therapist|antidepress|psychiatr|diagnosis of|medical condition|sick leave|mental health)'
 
 if [ -n "$STAGED" ]; then
   HITS="$(printf '%s\n' "$STAGED" | while IFS= read -r f; do
@@ -78,9 +79,9 @@ if [ -n "$MSG_FILE" ] && [ -f "$MSG_FILE" ]; then
   fi
 
   if printf '%s' "$BODY" | grep -qEi \
-      'MB-?[0-9]{3}|birthday|bday|salary|gaji|\bIDR\b|me\.ya?ml|me-digest|horizon\.json|personal model|behaviour rules|psychological model|nearly lost|went dark|assessor|Edeline|Ghazi|Moza'; then
+      'MB-?[0-9]{3}|(birthday|bday)[^\n]{0,20}[0-9]{1,4}-[0-9]{1,2}|salary [0-9]|gaji [0-9]|\bIDR [0-9]|me\.ya?ml|me-digest|horizon\.json|personal model|behaviour rules|psychological model|nearly lost|went dark'; then
     printf '%s\n' "$BODY" | grep -nEi \
-      'MB-?[0-9]{3}|birthday|bday|salary|gaji|\bIDR\b|me\.ya?ml|me-digest|horizon\.json|personal model|behaviour rules|psychological model|nearly lost|went dark|assessor|Edeline|Ghazi|Moza' | sed 's/^/  /' >&2
+      'MB-?[0-9]{3}|(birthday|bday)[^\n]{0,20}[0-9]{1,4}-[0-9]{1,2}|salary [0-9]|gaji [0-9]|\bIDR [0-9]|me\.ya?ml|me-digest|horizon\.json|personal model|behaviour rules|psychological model|nearly lost|went dark' | sed 's/^/  /' >&2
     fail "commit message names personal data. Describe the mechanism, not the person."
   fi
 

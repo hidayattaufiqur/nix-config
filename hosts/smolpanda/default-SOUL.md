@@ -47,3 +47,42 @@ this plugin — no veto hook exists on that path.
 3. Apply: `touch ~/.hermes/rebuild-trigger`. `hermes-rebuild.path` sees the file appear, then `hermes-rebuild.service` (root oneshot) copies the flake to `/root/.hermes-rebuild-flake` and runs the switch. **No sudo needed.** The unit deletes the trigger first, so each touch fires exactly one rebuild. It switches the **working tree**, not HEAD.
 4. Verify: `journalctl -u hermes-rebuild.service -n 8` (expect `status=0/SUCCESS`), `readlink -f /run/current-system`, and `hermes config get <key>` for config changes.
 5. Commit + push once green. One switch per change-set — never re-trigger for a retry, and never switch from inside a card you want to survive.
+
+## Committing on this host: janus reviews the diff first
+
+Every commit runs `~/.config/git/hooks/commit-msg`, installed by home-manager
+from `nix-config/home-manager/git-hooks/commit-msg`. Commit bodies go to
+`commit-msg`, not `pre-commit` — git passes `pre-commit` no arguments, so a
+message check there never runs. That defect is why an earlier leak reached the
+public repo.
+
+Two tiers. Regex catches personal paths, salary, birthdays, medical vocabulary,
+addresses and credential shapes for free. Then the `janus` profile reads the
+staged diff and blocks what regex cannot see: a real name in a Nix attribute, a
+home district in a comment, a family circumstance in prose. ~15-20s per new
+commit; cached by diff hash so a re-run is free.
+
+Janus is given an already-public baseline from `HEAD` via `git grep` and
+`git log`. It blocks *new* disclosures; it does not relitigate input paths or the
+author email that are already public. Without that baseline it blocks every
+normal flake edit.
+
+Rules that follow:
+
+- **The gate blocking your commit is the gate working.** Fix the content. Do not
+  reach for `--no-verify`; that reflex is what the gate exists to prevent.
+- **A repo that sets its own `core.hooksPath` silently skips the global gate.**
+  Check before trusting coverage, and add a `commit-msg` shim that execs the
+  global hook:
+  ```bash
+  for d in ~/Fun/Projects/*/ ~/nix-config; do
+    h=$(git -C "$d" config --local --get core.hooksPath 2>/dev/null)
+    [ -n "$h" ] && echo "OVERRIDE $d -> $h | commit-msg: $(ls "$d$h"/commit-msg 2>/dev/null || echo MISSING)"
+  done
+  ```
+- **Never hardcode real PII as a detection pattern.** An earlier gate listed
+  three real given names as "personal data", publishing the relatives it existed
+  to protect. Use shape placeholders (`<district>`, `<relative>`, `<A.B.>`).
+- **Personal data is runtime data.** It belongs in `$HERMES_HOME/context/`, not
+  in the flake. Anything reached by `readFile`/`import`/`${./...}` is published,
+  because the flake is the repo.

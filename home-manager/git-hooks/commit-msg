@@ -68,14 +68,17 @@ if [ -n "$BAD_PATH_HITS" ]; then
        Unstage: git restore --staged <file>"
 fi
 
-# Content classes. Identity words first, then money/health/family.
+# Content classes, stated as VALUES rather than category nouns. A bare
+# `diagnos` matches "two defects diagnosed" in an ordinary engineering comment,
+# and a bare `birthday` matches documentation about this gate. Blocking the word
+# trains the bypass reflex; blocking the value does not.
 CONTENT_RE='(salary|gaji|take-home|penghasilan)[^.]{0,40}[0-9]+[.,]?[0-9]*[[:space:]]*(M|juta|jt|IDR|Rp|USD)'
 CONTENT_RE+='|[0-9]+[.,]?[0-9]*[[:space:]]*(M|juta|jt)[[:space:]]*(IDR|Rp)?[^.]{0,20}(salary|gaji|per month|monthly|base)'
 CONTENT_RE+='|\bMB-?[0-9]{3}\b[^.]{0,30}(expire|renew|retake)'
-CONTENT_RE+='|birthday|bday|date of birth|\bDOB\b'
+CONTENT_RE+='|(birthday|bday|date of birth|DOB)[^.]{0,25}[0-9]{1,4}[-/][0-9]{1,2}'
 CONTENT_RE+='|(behaviour|behavior)[[:space:]]+rules|personal model|psychological model'
 CONTENT_RE+='|nearly lost (the|my) job|went dark for weeks'
-CONTENT_RE+='|(diagnos|medicat|therapy|therapist|antidepress|psychiatr)'
+CONTENT_RE+='|(prescrib|dosage|mg daily|therapy session|therapist|antidepress|psychiatr|diagnosis of|medical condition|sick leave|mental health)'
 CONTENT_RE+='|(apartment|rumah|alamat|address)[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Z][a-z]+'
 CONTENT_RE+='|hidayattaufiqur@gmail\.com'
 # Credential shapes, stated as shapes so the gate never needs a real value.
