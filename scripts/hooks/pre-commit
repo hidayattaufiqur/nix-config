@@ -23,8 +23,8 @@ fi
 # ── 2. staged files that must never ship ────────────────────────────────────
 # Path-based: personal context, journals, models of a person, local runtime data.
 FORBIDDEN_PATH='(^|/)(context|personal|journal|journals|private)/|me\.ya?ml|me-digest\.md|horizon\.json|\.env$|\.private$|\.local$'
-# The gate's own source and docs necessarily contain the patterns it blocks.
-EXEMPT='^scripts/hooks/'
+# The gate's own source necessarily contains the patterns it blocks.
+EXEMPT='^scripts/hooks/|^home-manager/git-hooks/'
 STAGED="$(git diff --cached --name-only --diff-filter=ACM)"
 if [ -n "$STAGED" ] && printf '%s\n' "$STAGED" | grep -qE "$FORBIDDEN_PATH"; then
   printf '%s\n' "$STAGED" | grep -E "$FORBIDDEN_PATH" | sed 's/^/  /' >&2
