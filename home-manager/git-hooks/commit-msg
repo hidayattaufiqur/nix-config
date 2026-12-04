@@ -34,12 +34,17 @@ CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/janus-commit-gate"
 GATE_TIMEOUT="${JANUS_GATE_TIMEOUT:-90}"
 JANUS_PROFILE="${JANUS_GATE_PROFILE:-janus}"
 JEV_TIMEOUT="${JANUS_GATE_JEV_TIMEOUT:-45}"
-# chars of diff handed to the model; beyond this, head+file list. Hard ceiling
-# is MAX_ARG_STRLEN (131072) on Linux: the diff reaches jev and janus as a
-# single argv/env string, so anything larger dies with E2BIG ("Argument list
-# too long") and the gate blocks on an empty verdict. A package-lock bump is
-# routinely 150-190k, which is exactly how this was found.
-DIFF_CAP=100000
+# Bytes per subprocess payload. Hard ceiling is MAX_ARG_STRLEN (131072) on
+# Linux: every diff-bearing string reaches jev or janus as one argv/env value,
+# so anything larger dies with E2BIG ("Argument list too long") and the gate
+# blocks on an empty verdict. The diff is CHUNKED to this size, not truncated:
+# truncation silently exempts every byte past the cap from review, which is a
+# bypass wearing the costume of a limit. 90 KB leaves room for the prompt that
+# wraps it (message, baseline, instructions) under the same per-string ceiling.
+CHUNK_BYTES="${JANUS_GATE_CHUNK_BYTES:-90000}"
+# Janus costs one agent call per chunk. Past this many chunks the commit is too
+# large to review honestly in one run: refuse and ask for a split.
+JANUS_MAX_CHUNKS="${JANUS_GATE_MAX_CHUNKS:-8}"
 
 HERMES="$(command -v hermes || echo /run/current-system/sw/bin/hermes)"
 
@@ -204,14 +209,22 @@ if [ -f "$CACHE_FILE" ]; then
   exit 0
 fi
 
-if [ "${#DIFF}" -gt "$DIFF_CAP" ]; then
-  PAYLOAD="$(printf '%s' "$DIFF" | head -c "$DIFF_CAP")
-
-[diff truncated at $DIFF_CAP chars; full file list:]
-$NAMES"
-else
-  PAYLOAD="$DIFF"
+# Split the diff so no subprocess argument can exceed MAX_ARG_STRLEN. `-C` keeps
+# splits near line boundaries but WILL cut a line that is longer than the budget:
+# a minified lockfile line still has to be reviewable, and a cut byte sequence
+# only mutilates one line of context, not the verdict.
+WORK_DIR="$(mktemp -d)" || fail "gate: cannot create a temp dir to chunk the diff"
+trap 'rm -rf "$WORK_DIR"' EXIT
+if [ -n "$DIFF" ]; then
+  printf '%s\n' "$DIFF" > "$WORK_DIR/all"
+  split -C "$CHUNK_BYTES" -a 4 --numeric-suffixes=0 "$WORK_DIR/all" "$WORK_DIR/c" 2>/dev/null || true
+  rm -f "$WORK_DIR/all"
 fi
+CHUNKS=()
+for f in "$WORK_DIR"/c[0-9][0-9][0-9][0-9]; do [ -f "$f" ] && CHUNKS+=( "$f" ); done
+# Mode-only change: no textual diff, but the file list still has to be reviewed.
+[ "${#CHUNKS[@]}" -gt 0 ] || { : > "$WORK_DIR/c0000"; CHUNKS=( "$WORK_DIR/c0000" ); }
+NCHUNKS="${#CHUNKS[@]}"
 
 # Already-public baseline. The gate exists to stop a NEW disclosure, not to
 # relitigate what is already committed and public. Extracted deterministically
@@ -230,19 +243,22 @@ if git rev-parse --verify -q HEAD >/dev/null 2>&1; then
 fi
 [ -n "$PUBLIC_HINTS" ] || PUBLIC_HINTS="  (none — this repo publishes no identifiers yet)"
 
-# The jev call. State = message + diff. Env carries the two jev keys; the gate
-# runs as the same user as the gateway, so they come from the gateway's env file.
-JEV_STATE="$(printf -- '--- COMMIT MESSAGE ---\n%s\n\n--- STAGED DIFF ---\n%s' "$MSG" "$PAYLOAD")"
+# The jev call. State reaches the classifier on STDIN — never argv or env — so
+# the size of the diff cannot make exec fail and no chunking is needed here.
 JEV_OUT="$(
-  printf '%s' "$(JEV_STATE="$JEV_STATE" python3 -c 'import json,os;print(json.dumps({"state":os.environ["JEV_STATE"]}))')" \
-  | timeout "$JEV_TIMEOUT" python3 "$JEV_SCORE" 2>/dev/null
+  { printf -- '--- COMMIT MESSAGE ---\n%s\n\n--- STAGED DIFF ---\n' "$MSG"
+    cat "$WORK_DIR"/c[0-9][0-9][0-9][0-9]
+    printf '\n[full file list:]\n%s\n' "$NAMES"
+  } | python3 -c 'import json,sys;print(json.dumps({"state":sys.stdin.read()}))' \
+    | timeout "$JEV_TIMEOUT" python3 "$JEV_SCORE" 2>/dev/null
 )" || JEV_OUT=""
 
 if [ -z "$JEV_OUT" ]; then
   # No classifier means no cheap judgement. Fall through to the agent tier
   # rather than blocking blind: the agent can still see the diff.
   note "gate: jev unavailable — escalating to agent review"
-  JEV_MAX=1.0
+  JEV_PII=1.0
+  JEV_SECRET=1.0
 else
   JEV_PII="$(printf '%s' "$JEV_OUT" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(max(d["pii"],d["hint"]))' 2>/dev/null || echo 1.0)"
   JEV_SECRET="$(printf '%s' "$JEV_OUT" | python3 -c 'import json,sys;print(json.load(sys.stdin)["secret"])' 2>/dev/null || echo 1.0)"
@@ -267,7 +283,15 @@ else
   note "gate: jev undecided (pii=$JEV_PII secret=$JEV_SECRET) — agent review"
 fi
 
-read -r -d '' PROMPT <<EOF
+if [ "$NCHUNKS" -gt "$JANUS_MAX_CHUNKS" ]; then
+  fail "gate: staged diff is $(( ${#DIFF} / 1024 )) KB, needing $NCHUNKS review slices;
+       the cap is $JANUS_MAX_CHUNKS. Refusing to skip review for a commit this
+       size — split it, or raise JANUS_GATE_MAX_CHUNKS if you accept the extra
+       agent calls."
+fi
+
+gate_prompt() { # $1 = chunk file, $2 = "part 3 of 7" label
+  cat <<EOF
 You are a pre-commit gate for a git repository. The repository is a personal
 infrastructure flake that is PUBLIC on GitHub, so anything committed is
 disclosed permanently.
@@ -304,6 +328,9 @@ not.
 
 --- END BASELINE ---
 
+The diff below may be one slice of a larger commit ($2). Judge this slice on its
+own; the whole file list follows the slice.
+
 Reply with exactly one line and nothing else:
   ALLOW
 or
@@ -312,28 +339,42 @@ or
 --- COMMIT MESSAGE ---
 $MSG
 
---- STAGED DIFF ---
-$PAYLOAD
+--- STAGED DIFF ($2) ---
 EOF
+  cat "$1"
+  printf '\n[full file list:]\n%s\n' "$NAMES"
+}
 
-VERDICT="$(timeout "$GATE_TIMEOUT" "$HERMES" --profile "$JANUS_PROFILE" chat -Q -t "" -q "$PROMPT" 2>&1 | grep -viE '^session_id:|^$' | tail -5)"
+# One agent call per chunk. The prompt is the only diff-bearing argument, so it
+# stays under MAX_ARG_STRLEN. Any slice that blocks blocks the commit; every
+# slice must answer ALLOW or the commit is refused.
+BLOCK_REASON=""
+i=0
+for f in "${CHUNKS[@]}"; do
+  i=$((i + 1))
+  VERDICT="$(timeout "$GATE_TIMEOUT" "$HERMES" --profile "$JANUS_PROFILE" chat -Q -t "" \
+    -q "$(gate_prompt "$f" "part $i of $NCHUNKS")" 2>&1 | grep -viE '^session_id:|^$' | tail -5)"
 
-if [ -z "$VERDICT" ]; then
-  fail "janus gate produced no verdict (timeout ${GATE_TIMEOUT}s or provider error).
-       Refusing to commit unreviewed. Retry, or: JANUS_GATE=off git commit ..."
-fi
+  if [ -z "$VERDICT" ]; then
+    fail "janus gate produced no verdict on diff part $i of $NCHUNKS
+       (timeout ${GATE_TIMEOUT}s or provider error). Refusing to commit
+       unreviewed. Retry, or: JANUS_GATE=off git commit ..."
+  fi
 
-if printf '%s' "$VERDICT" | grep -qiE '^[[:space:]]*ALLOW\b'; then
-  mkdir -p "$CACHE_DIR" && printf '%s\n' "$VERDICT" > "$CACHE_FILE"
-  exit 0
-fi
+  if printf '%s' "$VERDICT" | grep -qiE '^[[:space:]]*BLOCK'; then
+    printf '\n\033[31mjanus\033[0m %s\n' "$(printf '%s' "$VERDICT" | sed -n 's/^[[:space:]]*BLOCK:[[:space:]]*//Ip' | head -5)" >&2
+    fail "janus blocked this commit (diff part $i of $NCHUNKS). Keep the data in
+       \$HERMES_HOME, or rephrase so the commit describes the mechanism rather
+       than the person."
+  fi
 
-if printf '%s' "$VERDICT" | grep -qiE '^[[:space:]]*BLOCK'; then
-  printf '\n\033[31mjanus\033[0m %s\n' "$(printf '%s' "$VERDICT" | sed -n 's/^[[:space:]]*BLOCK:[[:space:]]*//Ip' | head -5)" >&2
-  fail "janus blocked this commit. Keep the data in \$HERMES_HOME, or rephrase so the
-       commit describes the mechanism rather than the person."
-fi
+  if ! printf '%s' "$VERDICT" | grep -qiE '^[[:space:]]*ALLOW\b'; then
+    # Unparseable answer: fail closed. A gate that passes when confused is not a gate.
+    printf '%s\n' "$VERDICT" >&2
+    fail "janus returned an unexpected answer on diff part $i of $NCHUNKS (above).
+       Treating it as a block."
+  fi
+done
 
-# Unparseable answer: fail closed. A gate that passes when confused is not a gate.
-printf '%s\n' "$VERDICT" >&2
-fail "janus returned an unexpected answer (above). Treating it as a block."
+mkdir -p "$CACHE_DIR" && printf 'janus: ALLOW over %s parts\n' "$NCHUNKS" > "$CACHE_FILE"
+exit 0

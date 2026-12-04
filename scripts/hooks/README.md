@@ -37,6 +37,26 @@ Verdicts are cached in `~/.cache/janus-commit-gate/<sha256 of diff+message>`, so
 re-running the same commit is free and an approval can never be reused for
 different content.
 
+## Large diffs
+
+Linux caps a single argv/env string at `MAX_ARG_STRLEN` (131072 bytes). The diff
+used to reach both tiers as one argv/env value, so a ~128 KB staged diff died
+with `Argument list too long` and the gate reported it as a janus failure. The
+first fix pinned `DIFF_CAP` under that ceiling — which stopped the crash by
+**not reviewing** everything past the cap. A bulk import crosses 100 KB by
+accident, so that was a bypass, not a limit.
+
+Now:
+
+- **jev** reads the whole diff on **stdin**. No ceiling, one call.
+- **janus** gets the diff in `JANUS_GATE_CHUNK_BYTES` (90 KB) slices, one agent
+  call each, all of which must answer `ALLOW`. `split -C` cuts a single
+  over-long line rather than refusing to review it.
+- Past `JANUS_GATE_MAX_CHUNKS` slices (8, i.e. ~720 KB) the gate **refuses and
+  says so** — never silently skips the tail.
+
+Both knobs are env-overridable for a one-off big commit.
+
 ## Bypass
 
 ```bash
@@ -45,11 +65,23 @@ JANUS_GATE=off git commit ...     # same, and prints that it skipped
 ```
 
 Unparseable model output fails **closed** — a gate that passes when confused is
-not a gate.
+not a gate. A diff too large to chunk also fails **closed**, with an explicit
+size message, so the next reader diagnoses a size problem rather than a janus one.
 
 ## Test before trusting
 
-Every branch was exercised against the real leak shapes and a clean control:
+`scripts/hooks/selftest-size.sh` covers the size path offline (stubbed `hermes`,
+no tokens): a 600 KB diff is reviewed in 7 calls with no `Argument list too
+long`, the tail is reached, a bad fixture in the *last* slice still blocks, and a
+single 200 KB line is reviewed rather than rejected. `selftest.sh` covers the
+regex patterns.
+
+```bash
+bash scripts/hooks/selftest.sh
+bash scripts/hooks/selftest-size.sh
+```
+
+Every branch was also exercised against the real leak shapes and a clean control:
 
 ```bash
 T=$(mktemp -d); cd "$T"; git init -q
