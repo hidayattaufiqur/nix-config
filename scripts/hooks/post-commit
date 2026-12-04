@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Same reason as the commit-msg shim next door: this repo sets
+# core.hooksPath=scripts/hooks, which OVERRIDES ~/.config/git/hooks — so without
+# this file a --no-verify commit in nix-config is the one place the bypass notice
+# never fires, and nix-config is where every gate edit is made.
+#
+# The marker it reads is written by the same real hook the commit-msg shim runs.
+
+exec "$(git rev-parse --show-toplevel)/home-manager/git-hooks/post-commit" "$@"

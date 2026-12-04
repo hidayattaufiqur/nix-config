@@ -1,11 +1,24 @@
 #!/usr/bin/env bash
 # Pattern self-check. Kept in the tree so a pattern edit is verified, not assumed.
 # Run: bash scripts/hooks/selftest.sh
+#
+# The hook splits its patterns four ways on purpose:
+#
+#   CRED_RE / MSG_CRED_RE         a secret — BLOCKS in every repo, private or not
+#   PERSONAL_RE / MSG_PERSONAL_RE personal data — blocks under `public`, warns
+#                                 under `private` (see gate-repos.conf)
+#
+# So "catches a credential" and "catches personal data" are separate assertions:
+# if they collapse into one regex again, the private policy would have to let
+# secrets through to let the harness repo commit, and that is a real leak.
 set -uo pipefail
 
 HOOK="$(dirname "$0")/../../home-manager/git-hooks/commit-msg"
-eval "$(grep -E '^CONTENT_RE' "$HOOK")"
-eval "$(grep -E '^MSG_RE' "$HOOK")"
+for v in CRED_RE PERSONAL_RE MSG_CRED_RE MSG_PERSONAL_RE; do
+  lines="$(grep -E "^$v\+?=" "$HOOK")"
+  [ -n "$lines" ] || { echo "FAIL no $v in $HOOK"; exit 1; }
+  eval "$lines"
+done
 
 fail=0
 check() { # $1=regex $2=expect(catch|clean) $3=string
@@ -17,30 +30,41 @@ check() { # $1=regex $2=expect(catch|clean) $3=string
   fi
 }
 
-echo "== CONTENT_RE: must CATCH real values =="
-check "$CONTENT_RE" catch 'base salary 6.6M IDR per month'
-check "$CONTENT_RE" catch 'birthday 1998-04-12'
-check "$CONTENT_RE" catch 'prescribed sertraline, therapist weekly'
-check "$CONTENT_RE" catch 'address: Jalan Kebon'
-check "$CONTENT_RE" catch 'k = "hidayattaufiqur@gmail.com"'
-check "$CONTENT_RE" catch 'MB-500 expires 2026-12-09'
-check "$CONTENT_RE" catch 'ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaa'
-check "$CONTENT_RE" catch 'AGE-SECRET-KEY-1QQQQQQQQQQ'
+echo "== CRED_RE: must CATCH every secret shape =="
+check "$CRED_RE" catch 'ghp_16CharsAndMoreABCDEFGHIJ0123456789'
+check "$CRED_RE" catch 'AGE-SECRET-KEY-1QQQQQQQQQQ'
+check "$CRED_RE" catch '-----BEGIN OPENSSH PRIVATE KEY-----'
+check "$CRED_RE" catch 'sk-abcdefghijklmnopqrstuvwx'
 
-echo "== CONTENT_RE: must stay CLEAN on ordinary engineering prose =="
-check "$CONTENT_RE" clean '# installs. Two defects this pins down (diagnosed 2026-11-30):'
-check "$CONTENT_RE" clean '# the gate blocks birthdays and salary figures by shape'
-check "$CONTENT_RE" clean '# separate message patterns for the therapy of it'
-check "$CONTENT_RE" clean 'services.openssh.enable = true;'
+echo "== CRED_RE: must NOT claim personal data (it blocks in private repos) =="
+check "$CRED_RE" clean 'base salary 6.6M IDR per month'
+check "$CRED_RE" clean 'MB-500 expires 2026-12-09'
 
-echo "== MSG_RE: must CATCH =="
-check "$MSG_RE" catch 'chore: base salary 6.6M'
-check "$MSG_RE" catch 'chore: birthday 12-04'
-check "$MSG_RE" catch 'chore: touch me.yaml'
+echo "== PERSONAL_RE: must CATCH real values =="
+check "$PERSONAL_RE" catch 'base salary 6.6M IDR per month'
+check "$PERSONAL_RE" catch 'birthday 1998-04-12'
+check "$PERSONAL_RE" catch 'prescribed sertraline, therapist weekly'
+check "$PERSONAL_RE" catch 'address: Jalan Kebon'
+check "$PERSONAL_RE" catch 'k = "hidayattaufiqur@gmail.com"'
+check "$PERSONAL_RE" catch 'MB-500 expires 2026-12-09'
 
-echo "== MSG_RE: must stay CLEAN (describes mechanism, the house style) =="
-check "$MSG_RE" clean 'feat(git): gate commits against personal data and essay messages'
-check "$MSG_RE" clean 'docs(soul): record the commit gate in the always-loaded slot'
+echo "== PERSONAL_RE: must stay CLEAN on ordinary engineering prose =="
+check "$PERSONAL_RE" clean '# installs. Two defects this pins down (diagnosed 2026-11-30):'
+check "$PERSONAL_RE" clean '# the gate blocks birthdays and salary figures by shape'
+check "$PERSONAL_RE" clean '# separate message patterns for the therapy of it'
+check "$PERSONAL_RE" clean 'services.openssh.enable = true;'
+
+echo "== MSG_CRED_RE: must CATCH =="
+check "$MSG_CRED_RE" catch 'chore: rotate ghp_16CharsAndMoreABCDEFGHIJ0123456789'
+
+echo "== MSG_PERSONAL_RE: must CATCH =="
+check "$MSG_PERSONAL_RE" catch 'chore: base salary 6.6M'
+check "$MSG_PERSONAL_RE" catch 'chore: birthday 12-04'
+check "$MSG_PERSONAL_RE" catch 'chore: touch me.yaml'
+
+echo "== MSG_PERSONAL_RE: must stay CLEAN (describes mechanism, the house style) =="
+check "$MSG_PERSONAL_RE" clean 'feat(git): gate commits against personal data and essay messages'
+check "$MSG_PERSONAL_RE" clean 'docs(soul): record the commit gate in the always-loaded slot'
 
 echo
 [ "$fail" -eq 0 ] && echo "ALL PASS" || { echo "FAILURES ABOVE"; exit 1; }

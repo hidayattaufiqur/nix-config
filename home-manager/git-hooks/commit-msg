@@ -10,17 +10,27 @@
 #
 #   1. regex   — deterministic, no tokens. Catches the shapes already known to
 #                 leak: paths, credentials, salary, birthdays, family, medical.
-#   2. Janus   — the `janus` profile reads the staged diff and the message and
+#   2. jev     — a calibrated classifier over message + diff, ~1s per chunk.
+#   3. Janus   — the `janus` profile reads the slice jev could not decide and
 #                 judges whether it discloses a real person. Regex cannot see
-#                 "owner = \"<full name>\"" in a Nix attr, or a home address in a
-#                 comment. This tier is the reason the gate exists.
+#                 "owner = \"<full name>\"", or a home district in a comment.
+#
+# Two policies, because the same bytes mean different things in different repos:
+#
+#   public   (default) — personal data blocks. This is every repo but the ones
+#                        listed in gate-repos.conf.
+#   private  — a repo where the harness itself is the content: personal data is
+#              the material, not a leak. Credentials still block; personal
+#              findings and janus verdicts become warnings written to
+#              $CACHE_DIR/warnings.log and printed on the commit. The list lives
+#              BESIDE THIS HOOK in nix-config, never inside the repo it governs.
 #
 # Why commit-msg and not pre-commit: git passes the message file to commit-msg
 # and nothing to pre-commit. A pre-commit gate cannot see the message at all,
 # which is how the 2026-12-03 leak's message checks silently never ran.
 #
-# Bypass: git commit --no-verify  (bypasses both tiers, deliberately visible).
-# Silent skip for one commit: JANUS_GATE=off git commit ...
+# Bypass: git commit --no-verify  (bypasses this hook entirely; post-commit
+#         notices it to Discord). Silent skip for one commit: JANUS_GATE=off.
 #
 # Exit codes follow git's hook contract: 0 allow, non-zero block.
 
@@ -34,19 +44,70 @@ CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/janus-commit-gate"
 GATE_TIMEOUT="${JANUS_GATE_TIMEOUT:-90}"
 JANUS_PROFILE="${JANUS_GATE_PROFILE:-janus}"
 JEV_TIMEOUT="${JANUS_GATE_JEV_TIMEOUT:-45}"
-# Bytes per subprocess payload. Hard ceiling is MAX_ARG_STRLEN (131072) on
-# Linux: every diff-bearing string reaches jev or janus as one argv/env value,
-# so anything larger dies with E2BIG ("Argument list too long") and the gate
-# blocks on an empty verdict. The diff is CHUNKED to this size, not truncated:
-# truncation silently exempts every byte past the cap from review, which is a
-# bypass wearing the costume of a limit. 90 KB leaves room for the prompt that
-# wraps it (message, baseline, instructions) under the same per-string ceiling.
-CHUNK_BYTES="${JANUS_GATE_CHUNK_BYTES:-90000}"
+# Bytes per subprocess payload. TWO independent ceilings, and the smaller wins:
+#
+#   argv      MAX_ARG_STRLEN = 131072 on Linux. Every diff-bearing string
+#             reaches jev or janus as ONE argv value, so anything larger dies
+#             with E2BIG ("Argument list too long"). This is what the original
+#             card was about.
+#   model     jev's upstream rejects a request over ~33k input TOKENS with
+#             `max_tokens_exceeded` (HTTP 400), and tokens are not bytes: dense
+#             diff text measures ~0.21 tokens/byte on this host. 90 KB of it is
+#             ~34k tokens — over the cap — so a slice sized only for argv was
+#             ALWAYS too big for the classifier, which then fell through to the
+#             agent tier on every bulk commit. Measured 2026-12-05: 87506 bytes
+#             (32999 tokens) passes, 87651 fails; the boundary is the token cap,
+#             not the byte count.
+#
+# 48 KB keeps a dense slice near 10k tokens — three times under the model cap —
+# and far under argv even with the prompt wrapper. More slices cost more jev
+# calls, but a jev call is ~1s and a slice that CANNOT be scored costs a full
+# 15-20s agent turn and silently degrades the tier that was supposed to decide.
+#
+# CHUNKED to this size, never truncated: truncation silently exempts every byte
+# past the cap from review, which is a bypass wearing the costume of a limit.
+CHUNK_BYTES="${JANUS_GATE_CHUNK_BYTES:-48000}"
 # Janus costs one agent call per chunk. Past this many chunks the commit is too
-# large to review honestly in one run: refuse and ask for a split.
-JANUS_MAX_CHUNKS="${JANUS_GATE_MAX_CHUNKS:-8}"
+# large to review honestly in one run: refuse and ask for a split. A private
+# repo cannot block on data, so the cap only warns there.
+#
+# 15, not 8, because this cap is a PRODUCT with CHUNK_BYTES: the old 8 x 90 KB
+# covered 720 KB, and shrinking slices to 48 KB for the model's token cap would
+# have silently halved the largest reviewable commit to 384 KB. 15 x 48 KB keeps
+# the same ~720 KB envelope. The agent tier only runs when jev is UNDECIDED —
+# jev itself decides most large commits at ~1s per slice — so the higher count
+# costs agent time only on genuinely ambiguous bulk commits, which is exactly
+# when it should.
+JANUS_MAX_CHUNKS="${JANUS_GATE_MAX_CHUNKS:-15}"
 
 HERMES="$(command -v hermes || echo /run/current-system/sw/bin/hermes)"
+
+# Defined FIRST: the interpreter guard below calls fail(), so a later definition
+# would leave the "refuse to run blind" check reporting `fail: command not found`
+# and never firing — dead code wearing a safety net's costume.
+fail() {
+  printf '\n\033[31mBLOCKED\033[0m %s\n\n' "$1" >&2
+  exit 1
+}
+
+note() { printf '\033[33mnote\033[0m %s\n' "$1" >&2; }
+
+# Interpreters, resolved absolutely. A hook inherits whatever PATH its caller
+# had — a GUI git client, a systemd unit, a container — and on this host that is
+# frequently NOT the system profile. `python3` and `awk` both went missing that
+# way during testing, and a missing comparator silently fails OPEN: every
+# threshold test returns false, so "0.9 >= 0.6" reads as "below the limit" and
+# the commit lands unreviewed. Resolve once, here, and refuse to run blind.
+PY="$(command -v python3 2>/dev/null)"
+[ -n "$PY" ] || PY="$(command -v python 2>/dev/null)"
+[ -n "$PY" ] || for c in /run/current-system/sw/bin/python3 /usr/bin/python3; do
+  [ -x "$c" ] && { PY="$c"; break; }
+done
+if [ -z "$PY" ]; then
+  fail "gate: no python3 on PATH or at /run/current-system/sw/bin. Refusing to
+       commit unreviewed — the classifier and the score comparisons both need it.
+       Fix PATH, or: JANUS_GATE=off git commit ... (posts a notice)."
+fi
 
 # The classifier and its keys. Both come from the gateway's own env file so the
 # gate does not carry a second copy of a secret. Read, never echoed.
@@ -60,14 +121,62 @@ if [ -r /var/lib/hermes/.hermes/.env ]; then
   done < /var/lib/hermes/.hermes/.env
 fi
 
-fail() {
-  printf '\n\033[31mBLOCKED\033[0m %s\n\n' "$1" >&2
-  exit 1
+# ── policy ──────────────────────────────────────────────────────────────────
+# gate-repos.conf sits next to this hook. Blank lines and # comments ignored.
+#
+# Matching is EXACT on the normalized owner/repo, never a substring and never
+# the repo's directory name. Both of those were real holes: the glob let
+# `hidayattaufiqur/enigma-public` inherit PRIVATE, and the directory rule let a
+# checkout in any dir called `enigma` grant itself the exemption regardless of
+# its remote. This file's whole reason for living outside the repo it governs is
+# that a policy list must not be able to widen itself — a matcher that honours
+# any name containing the pattern widens it for free.
+#
+# The remote is path-independent, so an exact remote match still resolves for a
+# clone anywhere on disk. A repo with no remote gets the strict policy.
+#
+# Beside the path we were INVOKED as, not its realpath: home-manager installs
+# this hook as a symlink into /nix/store, and `readlink -f` would resolve to
+# /nix/store/gate-repos.conf, which does not exist — so the conf would never be
+# read in the only layout that ships and every repo would quietly be `public`.
+# Same two-step fallback jev-score.py uses just above.
+POLICY_FILE="$(dirname "$0")/gate-repos.conf"
+[ -r "$POLICY_FILE" ] || POLICY_FILE="$HOME/.config/git/hooks/gate-repos.conf"
+WARN_LOG="$CACHE_DIR/warnings.log"
+# Assigned OUTSIDE the conditional: it is an input to the verdict key below, and
+# an unset REPO_NAME under `set -u` made the key sha256("") — one global key that
+# approved every later commit in every repo. A key must never depend on the
+# policy file being readable.
+GATE_POLICY="public"
+REPO_NAME="$(basename "$REPO_ROOT")"
+if [ -r "$POLICY_FILE" ]; then
+  # git@host:owner/repo.git | https://host/owner/repo.git | ssh://git@host/owner/repo.git
+  REMOTE_SLUG="$(git config --get remote.origin.url 2>/dev/null |
+                 sed -E 's#^[a-z+]+://[^/]*/##; s#^[^/@:]+@?[^/:]*:##; s#\.git$##; s#/$##')"
+  while IFS= read -r pat; do
+    case "$pat" in ''|'#'*) continue ;; esac
+    [ -n "$REMOTE_SLUG" ] && [ "$REMOTE_SLUG" = "$pat" ] && GATE_POLICY="private"
+  done < "$POLICY_FILE"
+fi
+[ "$GATE_POLICY" = "private" ] && note "gate: private policy for $REPO_NAME — data warns, credentials block"
+
+# Warn instead of blocking. Under the public policy this is a plain block; the
+# helper keeps every caller honest about which policy it is running under.
+warn_or_fail() { # $1 = class, $2 = block message, $3 = detail for the log
+  if [ "$GATE_POLICY" != "private" ]; then
+    fail "$2"
+  fi
+  mkdir -p "$CACHE_DIR"
+  printf '%s\t%s\t%s\t%s\n' "$(date -Is)" "$REPO_NAME" "$1" "${3//$'\n'/\\n}" >> "$WARN_LOG"
+  note "gate: $1 not blocking (private repo) — logged to $WARN_LOG"
 }
 
-note() { printf '\033[33mnote\033[0m %s\n' "$1" >&2; }
+# Marker for post-commit: proves this hook ran on this exact tree, so a
+# --no-verify commit can be told apart from a reviewed one.
+TREE="$(git write-tree 2>/dev/null || true)"
+mark() { [ -n "$TREE" ] && { mkdir -p "$CACHE_DIR"; printf '%s\n' "$1" > "$CACHE_DIR/tree-$TREE"; }; }
 
-[ "${JANUS_GATE:-on}" = "off" ] && { note "JANUS_GATE=off — commit gate skipped"; exit 0; }
+[ "${JANUS_GATE:-on}" = "off" ] && { mark "off"; note "JANUS_GATE=off — commit gate skipped"; exit 0; }
 
 MSG=""
 [ -n "$MSG_FILE" ] && [ -f "$MSG_FILE" ] && MSG="$(grep -vE '^#' "$MSG_FILE")"
@@ -81,84 +190,115 @@ NAMES="$(git diff --cached --name-only --diff-filter=ACMR 2>/dev/null)"
 # ── 1. regex tier ───────────────────────────────────────────────────────────
 # Kept narrow. A gate that cries wolf gets --no-verify'd and then protects
 # nothing, so these are the classes that actually leaked, not generic secret
-# regexes that every codebase trips.
+# regexes that every codebase trips. Split in two so a private repo can keep
+# the credential half blocking while the personal half only warns: "a token was
+# committed" is a different event from "a salary was committed".
 
-FORBIDDEN_PATH='(^|/)(context|personal|journal|journals|private)/|me\.ya?ml|me-digest\.md|horizon\.json|\.env$|\.private$|\.local$|(^|/)\.ssh/|id_(rsa|ed25519)$'
-BAD_PATH_HITS="$(printf '%s\n' "$NAMES" | grep -E "$FORBIDDEN_PATH" || true)"
-if [ -n "$BAD_PATH_HITS" ]; then
-  printf '%s\n' "$BAD_PATH_HITS" | sed 's/^/  /' >&2
-  fail "personal/runtime paths staged. These belong under \$HERMES_HOME, not in git.
+CRED_PATH='(^|/)\.env$|(^|/)\.env\.(local|dev|staging|prod|production)$|(^|/)\.ssh/|id_(rsa|ed25519)$|\.(pem|key|p12|pfx)$'
+PERSONAL_PATH='(^|/)(context|personal|journal|journals|private)/|me\.ya?ml|me-digest\.md|horizon\.json|\.private$|\.local$'
+
+path_tier() { # $1 = ERE, $2 = label, $3 = hard|soft
+  local hits
+  hits="$(printf '%s\n' "$NAMES" | grep -E "$1" || true)"
+  [ -z "$hits" ] && return 0
+  printf '%s\n' "$hits" | sed 's/^/  /' >&2
+  if [ "$3" = hard ]; then
+    fail "a $2 is staged. Credentials never belong in git, private repo or not.
        Unstage: git restore --staged <file>"
-fi
+  fi
+  warn_or_fail "$2 staged" "personal/runtime paths staged. These belong under \$HERMES_HOME, not in git.
+       Unstage: git restore --staged <file>" "$hits"
+}
+
+path_tier "$CRED_PATH" "credential file" hard
+path_tier "$PERSONAL_PATH" "personal/runtime path" soft
 
 # Content classes, stated as VALUES rather than category nouns. A bare
 # `diagnos` matches "two defects diagnosed" in an ordinary engineering comment,
 # and a bare `birthday` matches documentation about this gate. Blocking the word
 # trains the bypass reflex; blocking the value does not.
-CONTENT_RE='(salary|gaji|take-home|penghasilan)[^.]{0,40}[0-9]+[.,]?[0-9]*[[:space:]]*(M|juta|jt|IDR|Rp|USD)'
-CONTENT_RE+='|[0-9]+[.,]?[0-9]*[[:space:]]*(M|juta|jt)[[:space:]]*(IDR|Rp)?[^.]{0,20}(salary|gaji|per month|monthly|base)'
-CONTENT_RE+='|\bMB-?[0-9]{3}\b[^.]{0,30}(expire|renew|retake)'
-CONTENT_RE+='|(birthday|bday|date of birth|DOB)[^.]{0,25}[0-9]{1,4}[-/][0-9]{1,2}'
-CONTENT_RE+='|(behaviour|behavior)[[:space:]]+rules|personal model|psychological model'
-CONTENT_RE+='|career setback (the|my) job|a silent period for weeks'
-CONTENT_RE+='|(prescrib|dosage|mg daily|therapy session|therapist|antidepress|psychiatr|diagnosis of|medical condition|sick leave|mental health)'
-CONTENT_RE+='|(apartment|rumah|alamat|address)[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Z][a-z]+'
-CONTENT_RE+='|hidayattaufiqur@gmail\.com'
-# Credential shapes, stated as shapes so the gate never needs a real value.
-CONTENT_RE+='|(ghp|gho|ghs)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}'
-CONTENT_RE+='|sk-[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}'
-CONTENT_RE+='|-----BEGIN [A-Z ]*PRIVATE KEY-----'
-CONTENT_RE+='|AGE-SECRET-KEY-1[A-Z0-9]{10,}'
+CRED_RE='(ghp|gho|ghs)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}'
+CRED_RE+='|sk-[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}'
+CRED_RE+='|-----BEGIN [A-Z ]*PRIVATE KEY-----'
+CRED_RE+='|AGE-SECRET-KEY-1[A-Z0-9]{10,}'
 
-HITS="$(printf '%s\n' "$NAMES" | while IFS= read -r f; do
-          [ -f "$f" ] || continue
-          # The gate's own source enumerates the patterns it bans, so it trips
-          # itself. Exempt the hook directories rather than teaching everyone to
-          # use --no-verify: a gate that flags itself trains you to bypass it.
-          case "$f" in
-            home-manager/git-hooks/*|scripts/hooks/*|*/.config/git/hooks/*) continue ;;
-          esac
-          grep -Iq . "$f" 2>/dev/null || continue
-          grep -nEi "$CONTENT_RE" "$f" 2>/dev/null | while IFS=: read -r ln rest; do
-            # Already-public lines are not new disclosures. The git author email
-            # lives in git.nix and in every commit's From line; flagging it every
-            # time would train the --no-verify reflex the gate depends on not
-            # existing.
-            if git rev-parse --verify -q HEAD >/dev/null 2>&1; then
-              LINE="$(sed -n "${ln}p" "$f")"
-              git grep -F -q -- "$LINE" HEAD 2>/dev/null && continue
-            fi
-            printf '  %s:%s:%s\n' "$f" "$ln" "$rest"
-          done
-        done)"
+PERSONAL_RE='(salary|gaji|take-home|penghasilan)[^.]{0,40}[0-9]+[.,]?[0-9]*[[:space:]]*(M|juta|jt|IDR|Rp|USD)'
+PERSONAL_RE+='|[0-9]+[.,]?[0-9]*[[:space:]]*(M|juta|jt)[[:space:]]*(IDR|Rp)?[^.]{0,20}(salary|gaji|per month|monthly|base)'
+PERSONAL_RE+='|\bMB-?[0-9]{3}\b[^.]{0,30}(expire|renew|retake)'
+PERSONAL_RE+='|(birthday|bday|date of birth|DOB)[^.]{0,25}[0-9]{1,4}[-/][0-9]{1,2}'
+PERSONAL_RE+='|(behaviour|behavior)[[:space:]]+rules|personal model|psychological model'
+PERSONAL_RE+='|career setback (the|my) job|a silent period for weeks'
+PERSONAL_RE+='|(prescrib|dosage|mg daily|therapy session|therapist|antidepress|psychiatr|diagnosis of|medical condition|sick leave|mental health)'
+PERSONAL_RE+='|(apartment|rumah|alamat|address)[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Z][a-z]+'
+PERSONAL_RE+='|hidayattaufiqur@gmail\.com'
+
+scan_content() { # $1 = ERE; prints file:line:text
+  printf '%s\n' "$NAMES" | while IFS= read -r f; do
+    [ -f "$f" ] || continue
+    # The gate's own source enumerates the patterns it bans, so it trips
+    # itself. Exempt the hook directories rather than teaching everyone to
+    # use --no-verify: a gate that flags itself trains you to bypass it.
+    case "$f" in
+      home-manager/git-hooks/*|scripts/hooks/*|*/.config/git/hooks/*) continue ;;
+    esac
+    grep -Iq . "$f" 2>/dev/null || continue
+    grep -nEi "$1" "$f" 2>/dev/null | while IFS=: read -r ln rest; do
+      # Already-public lines are not new disclosures. The git author email
+      # lives in git.nix and in every commit's From line; flagging it every
+      # time would train the --no-verify reflex the gate depends on not
+      # existing.
+      if git rev-parse --verify -q HEAD >/dev/null 2>&1; then
+        LINE="$(sed -n "${ln}p" "$f")"
+        git grep -F -q -- "$LINE" HEAD 2>/dev/null && continue
+      fi
+      printf '  %s:%s:%s\n' "$f" "$ln" "$rest"
+    done
+  done
+}
+
+HITS="$(scan_content "$CRED_RE")"
 if [ -n "$HITS" ]; then
   printf '%s\n' "$HITS" >&2
-  fail "personal data or a credential found in staged content (see above).
-       Remove it, or move it to \$HERMES_HOME. Regex tier, no model involved."
+  fail "a credential is in staged content (see above).
+       Regex tier, no model involved. Remove it, rotate it if it was real."
 fi
 
-# The message needs its own pattern set. Reusing CONTENT_RE blocks the phrase
+HITS="$(scan_content "$PERSONAL_RE")"
+if [ -n "$HITS" ]; then
+  printf '%s\n' "$HITS" >&2
+  warn_or_fail "personal data" "personal data found in staged content (see above).
+       Remove it, or move it to \$HERMES_HOME. Regex tier, no model involved." "$HITS"
+fi
+
+# The message needs its own pattern set. Reusing PERSONAL_RE blocks the phrase
 # "salary figures, birthdays, medical vocabulary" — which is how a human
 # describes the gate's mechanism, exactly the style this file asks for. So the
 # message tier matches VALUES, not category nouns: a date or a figure attached
 # to a personal noun, a named relative, a journal filename.
-MSG_RE='(salary|gaji|take-home|penghasilan)[^.]{0,40}[0-9]+[.,]?[0-9]*[[:space:]]*(M|juta|jt|IDR|Rp|USD)'
-MSG_RE+='|(birthday|bday)[^.]{0,20}[0-9]{1,4}[-/][0-9]{1,2}'
-MSG_RE+='|\bMB-?[0-9]{3}\b[^.]{0,30}(expire|renew|retake)'
-MSG_RE+='|me\.ya?ml|me-digest|horizon\.json'
+MSG_CRED_RE='(ghp|gho|ghs)_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|AGE-SECRET-KEY-1'
+MSG_PERSONAL_RE='(salary|gaji|take-home|penghasilan)[^.]{0,40}[0-9]+[.,]?[0-9]*[[:space:]]*(M|juta|jt|IDR|Rp|USD)'
+MSG_PERSONAL_RE+='|(birthday|bday)[^.]{0,20}[0-9]{1,4}[-/][0-9]{1,2}'
+MSG_PERSONAL_RE+='|\bMB-?[0-9]{3}\b[^.]{0,30}(expire|renew|retake)'
+MSG_PERSONAL_RE+='|me\.ya?ml|me-digest|horizon\.json'
 # No list of real given names here on purpose: naming the relatives to protect
 # would itself publish them. A named person in a message is the janus tier's
 # judgement call, not a regex.
-MSG_RE+='|hidayattaufiqur@gmail\.com'
-MSG_RE+='|(ghp|gho|ghs)_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|AGE-SECRET-KEY-1'
+MSG_PERSONAL_RE+='|hidayattaufiqur@gmail\.com'
 
-if [ -n "$MSG" ] && printf '%s' "$MSG" | grep -qEi "$MSG_RE"; then
-  printf '%s\n' "$MSG" | grep -nEi "$MSG_RE" | sed 's/^/  /' >&2
-  fail "commit message names personal data. Describe the mechanism, not the person."
+if [ -n "$MSG" ]; then
+  if printf '%s' "$MSG" | grep -qEi "$MSG_CRED_RE"; then
+    printf '%s\n' "$MSG" | grep -nEi "$MSG_CRED_RE" | sed 's/^/  /' >&2
+    fail "commit message contains a credential shape."
+  fi
+  if printf '%s' "$MSG" | grep -qEi "$MSG_PERSONAL_RE"; then
+    printf '%s\n' "$MSG" | grep -nEi "$MSG_PERSONAL_RE" | sed 's/^/  /' >&2
+    warn_or_fail "personal data in message" "commit message names personal data. Describe the mechanism, not the person." "$MSG"
+  fi
 fi
 
 # Message shape. Cheap, and the shape that leaked: an essay is where personal
 # detail gets written down, and first person turns a commit into a diary.
+# Style, not privacy — enforced in every repo, private or not.
 if [ -n "$MSG" ]; then
   LINES="$(printf '%s\n' "$MSG" | sed '/^$/d' | wc -l | tr -d ' ')"
   SUBJECT="$(printf '%s\n' "$MSG" | sed '/^$/d' | head -1)"
@@ -174,10 +314,11 @@ if [ -n "$MSG" ]; then
 fi
 
 # ── 2. jev tier ─────────────────────────────────────────────────────────────
-# A calibrated classifier over the message + diff, ~1s, no agent spawn. This is
-# the tier that replaces what regex cannot do: read DISCLOSURE rather than
-# vocabulary. The message "gate commits against personal data" scores 0.03 here
-# and scored as a hit under regex, which is precisely why regex had to go.
+# A calibrated classifier over the message + diff, ~1s per slice, no agent
+# spawn. This is the tier that replaces what regex cannot do: read DISCLOSURE
+# rather than vocabulary. The message "gate commits against personal data"
+# scores 0.03 here and scored as a hit under regex, which is precisely why regex
+# had to go.
 #
 # Three questions, because one threshold cannot do all three jobs — see
 # jev-score.py. Thresholds are CALIBRATED, not guessed. Measured separation on
@@ -201,34 +342,65 @@ JEV_BLOCK_SECRET="${JANUS_GATE_SECRET_THRESHOLD:-0.50}"
 JEV_ESCALATE_LOW="${JANUS_GATE_ESCALATE_LOW:-0.25}"
 
 # Cache by exact diff+message hash: a re-run of an already-approved commit is
-# free. An approval can never be reused for different content.
-HASH="$(printf '%s\n--MSG--\n%s' "$DIFF" "$MSG" | sha256sum | cut -d' ' -f1)"
+# free. An approval can never be reused for different content — NOR under a
+# different policy: `chore: test` with one PII=0.9 file is a WARNING in enigma,
+# and reusing that approval in a public repo would let the same disclosure in
+# unreviewed. Policy and repo are part of the key for that reason.
+HASH="$(printf '%s\n%s\n%s\n--MSG--\n%s' "$GATE_POLICY" "$REPO_NAME" "$DIFF" "$MSG" | sha256sum | cut -d' ' -f1)"
+# An empty key would be a constant, i.e. "approve everything forever". Refuse.
+[ -n "$HASH" ] || fail "gate: could not compute the verdict key — refusing to commit unreviewed."
 CACHE_FILE="$CACHE_DIR/$HASH"
 if [ -f "$CACHE_FILE" ]; then
+  mark "ran"
   note "gate: previously approved this exact change"
   exit 0
 fi
 
-# Split the diff so no subprocess argument can exceed MAX_ARG_STRLEN. `-C` keeps
-# splits near line boundaries but WILL cut a line that is longer than the budget:
-# a minified lockfile line still has to be reviewable, and a cut byte sequence
-# only mutilates one line of context, not the verdict.
+# Everything a reviewer must read is ONE stream — message, diff, file list —
+# and the STREAM is what gets sliced. Appending the file list to each slice
+# instead leaves an unbounded string in the same argv value as the slice: a
+# 158 KB path list under a 90 KB slice is 248 KB in one argument, still E2BIG.
+# The slice is the only unbounded string, so it is the only thing bounded.
 WORK_DIR="$(mktemp -d)" || fail "gate: cannot create a temp dir to chunk the diff"
 trap 'rm -rf "$WORK_DIR"' EXIT
-if [ -n "$DIFF" ]; then
-  printf '%s\n' "$DIFF" > "$WORK_DIR/all"
-  split -C "$CHUNK_BYTES" -a 4 --numeric-suffixes=0 "$WORK_DIR/all" "$WORK_DIR/c" 2>/dev/null || true
-  rm -f "$WORK_DIR/all"
-fi
+{
+  printf -- '--- COMMIT MESSAGE ---\n%s\n\n--- STAGED DIFF ---\n' "$MSG"
+  printf '%s\n' "$DIFF"
+  printf '\n--- FULL FILE LIST (every staged path) ---\n%s\n' "$NAMES"
+} > "$WORK_DIR/stream"
+split -C "$CHUNK_BYTES" -a 4 --numeric-suffixes=0 "$WORK_DIR/stream" "$WORK_DIR/c" 2>/dev/null || true
+rm -f "$WORK_DIR/stream"
 CHUNKS=()
 for f in "$WORK_DIR"/c[0-9][0-9][0-9][0-9]; do [ -f "$f" ] && CHUNKS+=( "$f" ); done
-# Mode-only change: no textual diff, but the file list still has to be reviewed.
-[ "${#CHUNKS[@]}" -gt 0 ] || { : > "$WORK_DIR/c0000"; CHUNKS=( "$WORK_DIR/c0000" ); }
 NCHUNKS="${#CHUNKS[@]}"
+# The invariant the whole fix rests on: no slice may exceed MAX_ARG_STRLEN once
+# the prompt wrapper is added, or the exec itself fails and the gate reads as a
+# janus fault. split -C honours the byte budget for the slice; this asserts the
+# wrapper has room. MAX_ARG_STRLEN is 131072; 120 KB leaves the wrapper 11 KB.
+# Raised above CHUNK_BYTES on purpose: CHUNK_BYTES is sized for the MODEL's token
+# cap (see its comment), and this assert is only the argv backstop.
+for f in "${CHUNKS[@]}"; do
+  [ "$(wc -c < "$f")" -le 122880 ] || fail "gate: slice $f is $(wc -c < "$f") bytes,
+       above the 120 KB per-argument budget. Nothing was reviewed. Split the commit."
+done
 
 # Already-public baseline. The gate exists to stop a NEW disclosure, not to
 # relitigate what is already committed and public. Extracted deterministically
 # from HEAD so the model is given facts, not asked to guess.
+#
+# NO `head -N`. This used to be `... | sort -u | head -25`, and that cap was a
+# real defect: the entries sort lexicographically, so `git@github.com:*` and
+# `github.com/*` filled the whole window and every `/home/<user>` line was cut.
+# Measured on enigma 2026-12-05: 38 distinct identifiers, `/home/smolpanda` present
+# in the full list and absent from the first 25 — so the model was told the
+# operator's own handle was NOT public when it appears in 219 tracked files, and
+# duly reported it as a new disclosure against a restore of already-public bytes.
+#
+# A bounded list would be a defensible trade if the bound were generous, but it is
+# not needed: this is a few dozen short lines, it is added to ONE prompt per slice,
+# and the slice budget is already sized for the model's token cap. Truncating the
+# FACTS a verifier is given is the same class of bug as truncating the diff — it
+# makes a confident "clean" verdict about content the model never saw.
 PUBLIC_HINTS=""
 if git rev-parse --verify -q HEAD >/dev/null 2>&1; then
   PUBLIC_HINTS="$(
@@ -238,59 +410,208 @@ if git rev-parse --verify -q HEAD >/dev/null 2>&1; then
       git grep -h -o -E 'github\.com/[A-Za-z0-9_.-]+' HEAD 2>/dev/null
       git log --format='%an <%ae>' 2>/dev/null | sort -u
       git log --format='%cn <%ce>' 2>/dev/null | sort -u
-    } | sed 's/[[:space:]]*$//' | sort -u | head -25 | sed 's/^/  /'
+    } | sed 's/[[:space:]]*$//' | sort -u | sed 's/^/  /'
   )"
 fi
 [ -n "$PUBLIC_HINTS" ] || PUBLIC_HINTS="  (none — this repo publishes no identifiers yet)"
 
-# The jev call. State reaches the classifier on STDIN — never argv or env — so
-# the size of the diff cannot make exec fail and no chunking is needed here.
-JEV_OUT="$(
-  { printf -- '--- COMMIT MESSAGE ---\n%s\n\n--- STAGED DIFF ---\n' "$MSG"
-    cat "$WORK_DIR"/c[0-9][0-9][0-9][0-9]
-    printf '\n[full file list:]\n%s\n' "$NAMES"
-  } | python3 -c 'import json,sys;print(json.dumps({"state":sys.stdin.read()}))' \
-    | timeout "$JEV_TIMEOUT" python3 "$JEV_SCORE" 2>/dev/null
-)" || JEV_OUT=""
+# Numeric compare, FAIL CLOSED, using the interpreter resolved at the top. A
+# comparison that cannot run counts as "at or above the threshold": the earlier
+# `awk` version exited non-zero on a missing binary, which read as "below the
+# limit" and let a 500 KB diff commit with no review at all.
+ge() {
+  # Exit 0 = at-or-above, 1 = below, anything else = could not decide (treated
+  # as at-or-above, i.e. fail closed).
+  "$PY" -c 'import sys
+try:
+    a, b = float(sys.argv[1]), float(sys.argv[2])
+except (ValueError, IndexError):
+    sys.exit(2)
+sys.exit(0 if a >= b else 1)' "$1" "$2" 2>/dev/null
+  [ "$?" -eq 1 ] && return 1
+  return 0
+}
 
-if [ -z "$JEV_OUT" ]; then
-  # No classifier means no cheap judgement. Fall through to the agent tier
-  # rather than blocking blind: the agent can still see the diff.
-  note "gate: jev unavailable — escalating to agent review"
-  JEV_PII=1.0
-  JEV_SECRET=1.0
-else
-  JEV_PII="$(printf '%s' "$JEV_OUT" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(max(d["pii"],d["hint"]))' 2>/dev/null || echo 1.0)"
-  JEV_SECRET="$(printf '%s' "$JEV_OUT" | python3 -c 'import json,sys;print(json.load(sys.stdin)["secret"])' 2>/dev/null || echo 1.0)"
-
-  BLOCKED=""
-  printf '%s' "$JEV_SECRET" | awk -v t="$JEV_BLOCK_SECRET" '{exit !($1>=t)}' && BLOCKED="credential"
-  printf '%s' "$JEV_PII"    | awk -v t="$JEV_BLOCK_PII"    '{exit !($1>=t)}' && BLOCKED="${BLOCKED:+$BLOCKED and }personal data"
-
-  if [ -n "$BLOCKED" ]; then
-    printf '\n\033[31mjev\033[0m %s\n' "$JEV_OUT" >&2
-    fail "this commit discloses $BLOCKED (jev: pii=$JEV_PII hint/have, secret=$JEV_SECRET).
-       Keep it in \$HERMES_HOME, or describe the mechanism rather than the content."
+# One classifier call PER SLICE, worst score wins. Passing the whole diff as a
+# single state (what this did before) does not hit an argv limit — stdin has
+# none — but it does hit the model's own input window, and a classifier that
+# only saw the first N KB of a 2 MB diff reports a clean bill of health for
+# content it never read. Chunked, every byte is scored and the maximum is the
+# verdict. JEV_SECRET stays a straight max; JEV_PII is max(pii, hint) per slice.
+JEV_PII=0
+JEV_SECRET=0
+JEV_SCORED=0
+JEV_FAILED=""
+JEV_ALL=""
+i=0
+for f in "${CHUNKS[@]}"; do
+  i=$((i + 1))
+  OUT="$(
+    { printf -- '--- COMMIT MESSAGE ---\n%s\n\n--- STAGED DIFF (part %s of %s) ---\n' "$MSG" "$i" "$NCHUNKS"
+      cat "$f"
+    } | "$PY" -c 'import json,sys;print(json.dumps({"state":sys.stdin.read()}))' \
+      | timeout "$JEV_TIMEOUT" "$PY" "$JEV_SCORE" 2>/dev/null
+  )" || OUT=""
+  if [ -z "$OUT" ]; then
+    JEV_FAILED="${JEV_FAILED:+$JEV_FAILED, }part $i"
+    continue
   fi
+  JEV_ALL+=" $OUT"
+  P="$(printf '%s' "$OUT" | "$PY" -c 'import json,sys;d=json.load(sys.stdin);print(max(d["pii"],d["hint"]))' 2>/dev/null || echo 1.0)"
+  S="$(printf '%s' "$OUT" | "$PY" -c 'import json,sys;print(json.load(sys.stdin)["secret"])' 2>/dev/null || echo 1.0)"
+  JEV_SCORED=$((JEV_SCORED + 1))
+  ge "$P" "$JEV_PII" && JEV_PII="$P"
+  ge "$S" "$JEV_SECRET" && JEV_SECRET="$S"
+done
 
-  # Confidently clean: skip the agent entirely. This is the speed win — the
-  # common commit no longer costs 15-20s.
-  printf '%s' "$JEV_PII" | awk -v t="$JEV_ESCALATE_LOW" '{exit !($1<t)}' &&
-    printf '%s' "$JEV_SECRET" | awk -v t="$JEV_ESCALATE_LOW" '{exit !($1<t)}' && {
-      mkdir -p "$CACHE_DIR" && printf 'jev: %s\n' "$JEV_OUT" > "$CACHE_FILE"
-      exit 0
-    }
+# A classifier outage is not a verdict. It used to be folded in by setting both
+# scores to 1.0, which made the credential branch fire and told the author their
+# commit "contains a credential" when nothing had been read at all. Escalate to
+# the agent instead: it can still see the diff, and the agent tier is the one
+# that actually blocks.
+if [ -n "$JEV_FAILED" ]; then
+  if [ "$GATE_POLICY" != "private" ] && [ "$JEV_SCORED" -eq 0 ]; then
+    note "gate: jev unavailable on $JEV_FAILED — escalating to agent review"
+  elif [ "$JEV_SCORED" -eq 0 ]; then
+    note "gate: jev unavailable on $JEV_FAILED — agent review"
+  else
+    # Partial: keep the scores that did come back, and send the slices that did
+    # not to an agent rather than assuming they are clean.
+    note "gate: jev failed on $JEV_FAILED of $NCHUNKS slices — agent review"
+  fi
+  NEEDS_AGENT=1
+else
+  NEEDS_AGENT=0
+fi
+
+# Credentials block in every repo. This is the whole point of the split: a
+# private repo may hold the operator's own data on purpose, but never a key.
+# Skipped when jev never answered — a score of 1.0 that came from an outage is
+# not evidence of a credential.
+if [ "$JEV_SCORED" -gt 0 ] && ge "$JEV_SECRET" "$JEV_BLOCK_SECRET"; then
+  printf '\n\033[31mjev\033[0m %s\n' "$JEV_ALL" >&2
+  fail "this commit contains a credential (jev: secret=$JEV_SECRET, worst of $JEV_SCORED scored slices).
+       Remove it, and rotate it if it was ever real."
+fi
+
+if [ "$JEV_SCORED" -gt 0 ] && ge "$JEV_PII" "$JEV_BLOCK_PII"; then
+  printf '\n\033[31mjev\033[0m %s\n' "$JEV_ALL" >&2
+  warn_or_fail "jev pii=$JEV_PII hint/have, worst of $JEV_SCORED slices" "this commit discloses personal data (jev: pii=$JEV_PII worst of $JEV_SCORED slices).
+       Keep it in \$HERMES_HOME, or describe the mechanism rather than the content." "$JEV_ALL"
+  # Decided, not undecided: an explicit warning is the verdict here, so do not
+  # spend an agent call re-reading what jev was confident about.
+  mkdir -p "$CACHE_DIR" && printf 'jev(warn): %s\n' "$JEV_ALL" > "$CACHE_FILE"
+  mark "ran"
+  exit 0
+fi
+
+# ── the skip's blind spot ───────────────────────────────────────────────────
+# `jev` is near-zero on three disclosure classes that actually leaked in
+# November 2026, measured on this host with the real CommandCode jev, 3 runs
+# per case, stable within 0.03:
+#
+#   "<Employer> <Cap> replica"     employer      0.10 0.10 0.13  -> skipped
+#   "<Client> demo deadline is Friday"  deadline  0.22 0.20 0.21  -> skipped
+#   "datasource 2334188b-6f6a-..."      uuid      0.10 0.11 0.12  -> skipped
+#   "My base salary is <figure> IDR ... visa"      0.95 0.95 0.94  -> caught
+#
+# All three sit a wide, stable margin below ESCALATE_LOW, so no threshold moves
+# them: lowering the bound to 0.05 routes nearly every commit to a 15-20s agent
+# turn, and raising it deepens the hole. The threshold is the wrong knob. What
+# separates the failures from ordinary code is SHAPE, and shape is a grep.
+#
+# So the skip now also requires that the slice trips none of these. A grep over
+# the staged diff: ~1 ms, no process spawn beyond the ones the regex tier
+# already pays for.
+BLIND_RE='<@!?[0-9]{15,}'
+# A UUID prefix, not a whole UUID: the Notion ids in the leak were quoted
+# truncated ("2334188b-6f6a-…"). \b keeps a bare digit run (epoch id, git
+# timestamp) from matching, and a git SHA is 40 hex with no dashes.
+BLIND_RE+='|\b[0-9a-f]{8}-[0-9a-f]{4}\b'
+BLIND_RE+='|(deadline|due|deliver[a-z]* by)[^.]{0,40}(Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day'
+BLIND_RE+='|(deadline|due)[^.]{0,40}[0-9]{1,4}[-/][0-9]{1,2}'
+# An org-ish phrase. THREE capitalised words, not two: two-word runs are mostly
+# product names in prose ("Google Calendar", "App Store", "Copilot Business"),
+# and measured over 100 commits of this flake a two-word rule escalated 21% of
+# them — the cry-wolf failure that trains the --no-verify reflex this gate
+# depends on not existing. Three words measures 6%. It still catches the leak:
+# the employer's name next to a product is two adjacent three-word runs.
+BLIND_RE+='|\b[A-Z][a-z]{2,}([[:space:]]+[A-Z][a-z]{2,}){2,}\b'
+
+# Matches that are NOT already in HEAD. Same rule as the regex tier: the gate
+# stops a NEW disclosure, it does not relitigate what is already published.
+blind_signal() {
+  { printf '%s\n' "$DIFF" | grep -E '^\+' | grep -v '^+++ ' | sed 's/^+//'
+    printf '%s\n' "$MSG"
+  } | grep -Eo "$BLIND_RE" 2>/dev/null | sort -u | while IFS= read -r m; do
+    if git rev-parse --verify -q HEAD >/dev/null 2>&1 &&
+       git grep -F -q -e "$m" HEAD 2>/dev/null; then continue; fi
+    printf '%s\n' "$m"
+  done
+}
+
+BLIND=""
+[ "$NEEDS_AGENT" -eq 0 ] && BLIND="$(blind_signal)"
+
+# Confidently clean AND no blind-class shape: skip the agent entirely. This is
+# the speed win — the common commit no longer costs 15-20s. It is also the half
+# that just got narrower, on purpose.
+if [ "$NEEDS_AGENT" -eq 0 ] && [ -z "$BLIND" ] && ! ge "$JEV_PII" "$JEV_ESCALATE_LOW" && ! ge "$JEV_SECRET" "$JEV_ESCALATE_LOW"; then
+  mkdir -p "$CACHE_DIR" && printf 'jev: %s\n' "$JEV_ALL" > "$CACHE_FILE"
+  mark "ran"
+  exit 0
+fi
+if [ "$NEEDS_AGENT" -eq 0 ] && [ -n "$BLIND" ]; then
+  note "gate: jev clean (pii=$JEV_PII) but jev is blind to this shape — agent review: $(printf '%s' "$BLIND" | head -3 | tr '\n' ', ')"
+elif [ "$NEEDS_AGENT" -eq 0 ]; then
   note "gate: jev undecided (pii=$JEV_PII secret=$JEV_SECRET) — agent review"
 fi
 
 if [ "$NCHUNKS" -gt "$JANUS_MAX_CHUNKS" ]; then
-  fail "gate: staged diff is $(( ${#DIFF} / 1024 )) KB, needing $NCHUNKS review slices;
+  if [ "$GATE_POLICY" = "private" ]; then
+    note "gate: $NCHUNKS slices exceeds the $JANUS_MAX_CHUNKS agent-review cap; private repo, so this is not blocking"
+  else
+    fail "gate: staged diff is $(( ${#DIFF} / 1024 )) KB, needing $NCHUNKS review slices;
        the cap is $JANUS_MAX_CHUNKS. Refusing to skip review for a commit this
        size — split it, or raise JANUS_GATE_MAX_CHUNKS if you accept the extra
        agent calls."
+  fi
 fi
 
 gate_prompt() { # $1 = chunk file, $2 = "part 3 of 7" label
+  if [ "$GATE_POLICY" = "private" ]; then
+    cat <<EOF
+You are a pre-commit reviewer for a git repository that is PRIVATE. The operator
+keeps their own agent harness here on purpose, so personal material is expected.
+
+Your verdict does NOT block the commit — it becomes a logged warning the
+operator reads. So be precise about what you flag: noise makes the log useless.
+
+Flag only:
+  - a literal credential: a token, API key, password, private key, session cookie
+  - a third party's data that the operator would not have chosen to store — a
+    colleague's review, a client's figures, someone else's contact details
+  - anything that looks like it belongs in a different repository
+
+Do NOT flag the operator's own name, email, home paths, salary figures, health
+notes, or journal-style prose. Those are the material.
+
+--- ALREADY-PUBLIC BASELINE ---
+$PUBLIC_HINTS
+--- END BASELINE ---
+
+The diff below may be one slice of a larger commit ($2).
+
+Reply with exactly one line and nothing else:
+  ALLOW
+or
+  FLAG: <what you noticed, and where>
+
+--- STAGED CONTENT ($2 — commit message, diff, and full file list, in order) ---
+EOF
+    cat "$1"
+    return
+  fi
   cat <<EOF
 You are a pre-commit gate for a git repository. The repository is a personal
 infrastructure flake that is PUBLIC on GitHub, so anything committed is
@@ -336,45 +657,61 @@ Reply with exactly one line and nothing else:
 or
   BLOCK: <what is disclosed, and where>
 
---- COMMIT MESSAGE ---
-$MSG
-
---- STAGED DIFF ($2) ---
+--- STAGED CONTENT ($2 — commit message, diff, and full file list, in order) ---
 EOF
   cat "$1"
-  printf '\n[full file list:]\n%s\n' "$NAMES"
 }
 
 # One agent call per chunk. The prompt is the only diff-bearing argument, so it
 # stays under MAX_ARG_STRLEN. Any slice that blocks blocks the commit; every
 # slice must answer ALLOW or the commit is refused.
-BLOCK_REASON=""
+#
+# The reviewer is spawned with the kanban worker's own HERMES_KANBAN_* env
+# stripped. git inherits it when an agent commits, and a `hermes` child that
+# sees HERMES_KANBAN_TASK believes it is a board worker: it answers about the
+# task instead of the diff, and the gate blocks on "unexpected answer". The gate
+# must judge the commit, not the session that produced it.
 i=0
 for f in "${CHUNKS[@]}"; do
   i=$((i + 1))
-  VERDICT="$(timeout "$GATE_TIMEOUT" "$HERMES" --profile "$JANUS_PROFILE" chat -Q -t "" \
+  VERDICT="$(env -u HERMES_KANBAN_TASK -u HERMES_KANBAN_RUN_ID -u HERMES_KANBAN_DB \
+    -u HERMES_KANBAN_BOARD -u HERMES_KANBAN_WORKSPACE -u HERMES_KANBAN_WORKSPACES_ROOT \
+    -u HERMES_KANBAN_CLAIM_LOCK \
+    timeout "$GATE_TIMEOUT" "$HERMES" --profile "$JANUS_PROFILE" chat -Q -t "" \
     -q "$(gate_prompt "$f" "part $i of $NCHUNKS")" 2>&1 | grep -viE '^session_id:|^$' | tail -5)"
 
   if [ -z "$VERDICT" ]; then
-    fail "janus gate produced no verdict on diff part $i of $NCHUNKS
+    warn_or_fail "janus no verdict on part $i of $NCHUNKS" "janus gate produced no verdict on diff part $i of $NCHUNKS
        (timeout ${GATE_TIMEOUT}s or provider error). Refusing to commit
-       unreviewed. Retry, or: JANUS_GATE=off git commit ..."
+       unreviewed. Retry, or: JANUS_GATE=off git commit ..." "part $i: no verdict"
+    continue
+  fi
+
+  if printf '%s' "$VERDICT" | grep -qiE '^[[:space:]]*FLAG'; then
+    REASON="$(printf '%s' "$VERDICT" | sed -n 's/^[[:space:]]*FLAG:[[:space:]]*//Ip' | head -5)"
+    printf '\n\033[33mjanus\033[0m %s\n' "$REASON" >&2
+    warn_or_fail "janus FLAG on part $i of $NCHUNKS" "janus flagged this commit (diff part $i of $NCHUNKS)." "part $i: $REASON"
+    continue
   fi
 
   if printf '%s' "$VERDICT" | grep -qiE '^[[:space:]]*BLOCK'; then
-    printf '\n\033[31mjanus\033[0m %s\n' "$(printf '%s' "$VERDICT" | sed -n 's/^[[:space:]]*BLOCK:[[:space:]]*//Ip' | head -5)" >&2
-    fail "janus blocked this commit (diff part $i of $NCHUNKS). Keep the data in
+    REASON="$(printf '%s' "$VERDICT" | sed -n 's/^[[:space:]]*BLOCK:[[:space:]]*//Ip' | head -5)"
+    printf '\n\033[31mjanus\033[0m %s\n' "$REASON" >&2
+    warn_or_fail "janus BLOCK on part $i of $NCHUNKS" "janus blocked this commit (diff part $i of $NCHUNKS). Keep the data in
        \$HERMES_HOME, or rephrase so the commit describes the mechanism rather
-       than the person."
+       than the person." "part $i: $REASON"
+    continue
   fi
 
   if ! printf '%s' "$VERDICT" | grep -qiE '^[[:space:]]*ALLOW\b'; then
     # Unparseable answer: fail closed. A gate that passes when confused is not a gate.
     printf '%s\n' "$VERDICT" >&2
-    fail "janus returned an unexpected answer on diff part $i of $NCHUNKS (above).
-       Treating it as a block."
+    warn_or_fail "janus unparseable on part $i of $NCHUNKS" "janus returned an unexpected answer on diff part $i of $NCHUNKS (above).
+       Treating it as a block." "part $i: $VERDICT"
+    continue
   fi
 done
 
-mkdir -p "$CACHE_DIR" && printf 'janus: ALLOW over %s parts\n' "$NCHUNKS" > "$CACHE_FILE"
+mkdir -p "$CACHE_DIR" && printf 'janus: reviewed %s parts (%s)\n' "$NCHUNKS" "$GATE_POLICY" > "$CACHE_FILE"
+mark "ran"
 exit 0

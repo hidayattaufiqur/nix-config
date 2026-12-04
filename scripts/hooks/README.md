@@ -33,9 +33,22 @@ relitigating paths and author emails that are already in the public history.
 Without that baseline it blocks every flake edit that references an existing
 `git+file:///home/...` input.
 
-Verdicts are cached in `~/.cache/janus-commit-gate/<sha256 of diff+message>`, so
+Verdicts are cached in `~/.cache/janus-commit-gate/<sha256 of policy+repo+diff+message>`, so
 re-running the same commit is free and an approval can never be reused for
-different content.
+different content — or for the same content in a repo under a stricter policy.
+
+## Per-repo policy
+
+`~/.config/git/hooks/gate-repos.conf` (from `home-manager/git-hooks/`) lists
+repos where personal data is the material rather than a leak. For those:
+credentials still block, personal findings and Janus verdicts become warnings in
+`warnings.log`. Everything else keeps blocking.
+
+Each line is an **exact** normalized `owner/repo` matched against
+`remote.origin.url`. Not a substring, and not the directory name — both were
+real holes (`enigma-public` inherited the exemption; a checkout in any folder
+called `enigma` did too). The remote is path-independent, so a clone anywhere
+still resolves; a repo with no remote gets the strict policy.
 
 ## Large diffs
 
@@ -49,11 +62,19 @@ accident, so that was a bypass, not a limit.
 Now:
 
 - **jev** reads the whole diff on **stdin**. No ceiling, one call.
-- **janus** gets the diff in `JANUS_GATE_CHUNK_BYTES` (90 KB) slices, one agent
+- **janus** gets the diff in `JANUS_GATE_CHUNK_BYTES` (48 KB) slices, one agent
   call each, all of which must answer `ALLOW`. `split -C` cuts a single
   over-long line rather than refusing to review it.
-- Past `JANUS_GATE_MAX_CHUNKS` slices (8, i.e. ~720 KB) the gate **refuses and
+- Past `JANUS_GATE_MAX_CHUNKS` slices (15, i.e. ~700 KB) the gate **refuses and
   says so** — never silently skips the tail.
+
+The slice size is derived from a **token** ceiling, not a byte one. Measured on
+this host: 87506 bytes of dense diff → HTTP 200 (32999 input tokens); 87651
+bytes → HTTP 400 `max_tokens_exceeded`. Dense diff text runs ~0.21 tokens/byte,
+so the old 90 KB slice projected to ~34k tokens, every slice was rejected, jev
+reported "unavailable" on all of them, and every bulk commit silently fell
+through to the agent tier. 48 KB is ~10k tokens — a 3× margin. Do not raise it
+without re-probing that boundary; the byte number is derived, not arbitrary.
 
 Both knobs are env-overridable for a one-off big commit.
 
@@ -71,14 +92,63 @@ size message, so the next reader diagnoses a size problem rather than a janus on
 ## Test before trusting
 
 `scripts/hooks/selftest-size.sh` covers the size path offline (stubbed `hermes`,
-no tokens): a 600 KB diff is reviewed in 7 calls with no `Argument list too
-long`, the tail is reached, a bad fixture in the *last* slice still blocks, and a
-single 200 KB line is reviewed rather than rejected. `selftest.sh` covers the
-regex patterns.
+no tokens): a 600 KB diff is reviewed with ~one call per `CHUNK_BYTES` slice and
+no `Argument list too long`, the tail is reached, a bad fixture in the *last*
+slice still blocks, and a single 200 KB line is reviewed rather than rejected.
+`selftest.sh` covers the regex patterns. `selftest-policy.sh` covers the policy
+split and every-chunk scoring, including the case a first-slice-only gate would
+wrongly pass. `replay-branch.sh` replays a real branch's commits through the real
+hook for a per-commit verdict table, without rewriting history.
+
+Both `selftest-policy.sh` and `replay-branch.sh` reproduce the **deployed**
+layout — the hook copied to a store-like path and invoked through a symlink, with
+`gate-repos.conf` beside the symlink — because the sibling layout they used to
+use hid two fail-opens: `readlink -f` turned the conf path into
+`/nix/store/gate-repos.conf`, which does not exist, so the private policy never
+activated; and `REPO_NAME` was only set inside that unreachable branch, so the
+verdict key became `sha256("")` — one global key that then approved every later
+commit in every repo. The suite now asserts a `private policy` note is actually
+emitted and that two consecutive different commits produce two distinct keys.
+Keep it in the symlink shape; a suite that tests the easy layout is worse than no
+suite, because it looks like coverage.
+
+`HOOK_SRC=<dir>` points the suite at a different copy of the hook, so the blind-
+spot cases can be shown failing against the pre-fix hook before the fix lands.
+
+## The skip has a blind spot, and it is measured
+
+`jev` scores three classes that leaked in November 2026 far below
+`JANUS_GATE_ESCALATE_LOW` (0.25), stable within 0.03 over three runs per case:
+
+| staged line | pii/hint | before |
+|---|---|---|
+| an employer name beside a product | 0.10 0.10 0.13 | skipped |
+| a client name + `deadline is <weekday>` | 0.22 0.20 0.21 | skipped |
+| `datasource 0f3c9a1e-5b2d-…` (data-source id) | 0.10 0.11 0.12 | skipped |
+| `My base salary is <figure> IDR … visa` (control) | 0.95 0.95 0.94 | caught |
+
+The margin is wide and stable, so the threshold is the wrong knob: 0.05 routes
+nearly every commit to a 15–20 s agent turn, and higher deepens the hole. The
+skip therefore now also requires that the staged diff trips **none** of four
+greps — an `<@digits>` mention, a UUID prefix, `deadline|due` + weekday/date, or
+three consecutive capitalised words. Matches already present in `HEAD` are
+ignored, the same already-public rule the rest of the gate uses.
+
+Cost, measured on this host over the last 100 commits of this repo (real
+parent as the baseline): **6% of commits escalate, 26 ms per commit average,
+120 ms worst** — versus a 15–20 s agent turn. The agent-skip still applies to
+the other 94%.
+
+Two words instead of three was tried first and escalated **21%**: prose product
+names ("Google Calendar", "App Store") are two-word runs, and a gate that cries
+wolf on one commit in five trains the `--no-verify` reflex it depends on not
+existing.
 
 ```bash
 bash scripts/hooks/selftest.sh
 bash scripts/hooks/selftest-size.sh
+bash scripts/hooks/selftest-policy.sh
+bash scripts/hooks/replay-branch.sh <repo> <base> <branch> [outdir]
 ```
 
 Every branch was also exercised against the real leak shapes and a clean control:
@@ -110,4 +180,5 @@ git commit -m "feat(ssh): enable openssh"; echo "expect 0, got $?"
 A repo that sets its own `core.hooksPath` overrides the global one — this repo
 and `fno-navigator` do. That is why `scripts/hooks/commit-msg` here is a shim
 that delegates to the global file: without it, the repo that caused the
-incident would be the one repo Janus does not review.
+incident would be the one repo Janus does not review. `scripts/hooks/post-commit`
+is the same shim for the bypass notice, for the same reason.

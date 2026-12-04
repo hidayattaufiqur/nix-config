@@ -89,9 +89,14 @@ printf '%s' "$out" | grep -q '^\[master' && ok "commit allowed" \
   || { bad "commit not allowed"; printf '%s\n' "$out" | tail -5 | sed 's/^/      /'; }
 
 n=$(ls "$TMP"/prompt.* 2>/dev/null | wc -l)
-size=$(git -C "$TMP/clean" diff --cached HEAD 2>/dev/null | wc -c); size=${size:-0}
-[ "$n" -ge 7 ] && ok "reviewed in $n agent calls, not one truncated slice" \
-  || bad "only $n reviewer calls for a ~600 KB diff — tail is unreviewed"
+# $size was captured BEFORE the commit; re-reading it here returns 0 because the
+# index is empty by now. The `-ge 7` this replaced was hardcoded partly because
+# of that, and a hardcoded floor passes just as happily when half the diff was
+# dropped. Derive from the hook's own CHUNK_BYTES: expect within one slice.
+chunk="$(grep -oE 'JANUS_GATE_CHUNK_BYTES:-[0-9]+' "$HOOK" | grep -oE '[0-9]+$')"; chunk="${chunk:-48000}"
+want=$(( size / chunk ))
+[ "$n" -ge $(( want > 1 ? want - 1 : 1 )) ] && ok "reviewed in $n agent calls for ${size}B at ${chunk}B/slice (expect ~$want)" \
+  || bad "only $n reviewer calls for ${size}B at ${chunk}B/slice (expect ~$want) — tail is unreviewed"
 
 # The tail of the diff must actually reach a reviewer, not just the head. The
 # highest-numbered fixture only appears at the end of git's diff order, so if it
@@ -120,6 +125,48 @@ out=$(run_commit "chore: one huge line")
 printf '%s' "$out" | grep -q 'Argument list too long' && bad "'Argument list too long' appeared on a long line"
 printf '%s' "$out" | grep -q '^\[master' && ok "reviewed a 200 KB single line" \
   || { bad "did not review a 200 KB single line"; printf '%s\n' "$out" | tail -5 | sed 's/^/      /'; }
+
+echo "== 500 KB diff with 1500 long paths: the file list cannot blow argv =="
+# The file list is unbounded too. Appending it to every slice put a 190 KB path
+# list in the same argv value as a 90 KB slice — still E2BIG, and the earlier
+# selftest never staged enough paths to see it.
+rm -f "$TMP"/prompt.*
+rm -rf "$TMP/paths"
+mkdir -p "$TMP/paths" && cd "$TMP/paths" || exit 1
+git init -q . && git config user.email t@example.invalid && git config user.name t
+git config core.hooksPath "$(dirname "$HOOK")"
+printf 'seed\n' > seed.txt && git add seed.txt && git commit -q --no-verify -m "seed: repo"
+deep="skills/very/deeply/nested/directory/structure/for/testing"
+mkdir -p "$deep"
+# Empty files on purpose: the fixture needs a big NAME list, not a big diff, and
+# the slice budget below the cap must still cover it.
+for i in $(seq 1 1500); do
+  : > "$deep/skill-file-with-a-long-descriptive-name-$i.md"
+done
+git add .
+names_bytes=$(git diff --cached --name-only | wc -c)
+# Capture LAST before committing: after a successful commit the index is empty.
+last_path="$(git diff --cached --name-only | tail -1)"
+out=$(run_commit "chore: bulk fixture import")
+[ "$names_bytes" -gt 131072 ] && ok "file list alone is ${names_bytes} bytes" \
+  || bad "file list too small to test: $names_bytes"
+printf '%s' "$out" | grep -q 'Argument list too long' && bad "'Argument list too long' appeared on a big file list"
+# here-string, not a pipe: `printf ... | grep -q` under pipefail dies of SIGPIPE
+# (rc=141) as soon as the output outgrows the pipe buffer, so `&& ok` never runs
+# and a PASSING hook reads as a failure. Bit this test once already.
+grep -q '^\[master' <<<"$out" && ok "allowed with a ${names_bytes}-byte file list" \
+  || { bad "did not allow a big-file-list commit"; printf '%s\n' "$out" | tail -6 | sed 's/^/      /'; }
+# And the list must still be reviewed somewhere, not silently dropped. The last
+# entry of `--name-only` is NOT the highest fixture number: git sorts paths
+# lexicographically, so name-999.md outranks name-1500.md. Assert on the actual
+# final path rather than a number, or this passes for the wrong reason.
+# Same pipefail trap as above: `cat ... | grep -q` SIGPIPEs on a big list. grep
+# takes the file list directly, so there is no pipe to break.
+if [ -z "$last_path" ] || ! grep -qF -- "$last_path" "$TMP"/prompt.* 2>/dev/null; then
+  bad "file list never reached a reviewer (last path: ${last_path:-none})"
+else
+  ok "the last path in the list reached a reviewer"
+fi
 
 echo
 [ "$fail" -eq 0 ] && echo "ALL OK" || echo "FAILURES ABOVE"

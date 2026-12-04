@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Visibility net for the commit gate.
+#
+# The gate has two doors: JANUS_GATE=off and `git commit --no-verify`. Both are
+# legitimate tools — a false positive should not cost an hour — but both are
+# silent by design, and a silent bypass is indistinguishable from a clean commit
+# in the log afterwards. That is the property this hook removes.
+#
+# Mechanism: commit-msg writes a per-tree marker when it runs (including when it
+# ran and was told to skip). This hook looks for the marker matching HEAD's tree.
+# No marker ⇒ no gate run for this exact commit ⇒ post a one-line notice.
+#
+# Markers are keyed by tree, not by HEAD sha, because post-commit runs after the
+# commit exists and the hook has no other way to prove it saw these bytes.
+#
+# Never fails the commit: a notice that breaks `git commit` would be worse than
+# the silence it replaces. Exit is always 0.
+
+set -uo pipefail
+
+CHANNEL="${GATE_NOTICE_CHANNEL:-1534949397044138045}"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/janus-commit-gate"
+
+[ "${GATE_NOTICE:-on}" = "off" ] && exit 0
+
+# Rebase and cherry-pick do not run commit-msg at all, so they would all read as
+# bypasses. They are not: the content was reviewed when its patch was made.
+GIT_DIR_NOW="$(git rev-parse --git-dir 2>/dev/null)" || exit 0
+for marker in rebase-merge rebase-apply CHERRY_PICK_HEAD REVERT_HEAD MERGE_HEAD; do
+  [ -e "$GIT_DIR_NOW/$marker" ] && exit 0
+done
+
+TREE="$(git rev-parse HEAD^{tree} 2>/dev/null)" || exit 0
+MARKER="$CACHE_DIR/tree-$TREE"
+
+REASON=""
+if [ ! -f "$MARKER" ]; then
+  REASON="--no-verify"
+elif [ "$(cat "$MARKER" 2>/dev/null)" = "off" ]; then
+  REASON="JANUS_GATE=off"
+else
+  rm -f "$MARKER"
+  exit 0
+fi
+rm -f "$MARKER"
+
+REPO="$(basename "$(git rev-parse --show-toplevel 2>/dev/null)")"
+SHA="$(git rev-parse --short HEAD 2>/dev/null)"
+SUBJECT="$(git log -1 --format=%s 2>/dev/null | cut -c1-100)"
+BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null)"
+WHO="$(git config user.name 2>/dev/null || id -un)"
+
+MSG="gate bypass — **${REPO}** \`${SHA}\` on \`${BRANCH}\` by ${WHO} via ${REASON}: ${SUBJECT}"
+
+# Backgrounded with a hard timeout: the commit must not wait on Discord, and a
+# failed notice must not undo a commit that already happened.
+( timeout 20 "$(command -v hermes || echo /run/current-system/sw/bin/hermes)" \
+    send --to "discord:$CHANNEL" --quiet "$MSG" >/dev/null 2>&1 || true ) &
+disown 2>/dev/null || true
+
+exit 0
