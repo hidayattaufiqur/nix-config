@@ -870,6 +870,14 @@ in
     install -o smolpanda -g users -m 0770 -D ${./quota/quota_digest.sh} "$dest/quota_digest.sh"
     install -o smolpanda -g users -m 0770 -D ${./quota/usage_digest.sh} "$dest/usage_digest.sh"
     install -o smolpanda -g users -m 0770 -D ${./quota/timesheet_digest.sh} "$dest/timesheet_digest.sh"
+    # Weekly card chain. These were hand-managed until 2026-12-04, which is how
+    # weekly_digest.sh ended up calling a `weekly` renderer kind that did not
+    # exist: the wrapper was editable, the renderer was not, and nothing compared
+    # them. Installing all four makes that class of drift impossible.
+    install -o smolpanda -g users -m 0660 -D ${./quota/weekly_card.py} "$dest/weekly_card.py"
+    install -o smolpanda -g users -m 0660 -D ${./quota/gcal_meetings.py} "$dest/gcal_meetings.py"
+    install -o smolpanda -g users -m 0660 -D ${./quota/weekly_work_report_ods.py} "$dest/weekly_work_report_ods.py"
+    install -o smolpanda -g users -m 0770 -D ${./quota/weekly_digest.sh} "$dest/weekly_digest.sh"
   '';
 
   # ── Default (mastermind) + pandr SOUL: one source, two installs ──────────
