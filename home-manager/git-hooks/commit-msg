@@ -34,7 +34,12 @@ CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/janus-commit-gate"
 GATE_TIMEOUT="${JANUS_GATE_TIMEOUT:-90}"
 JANUS_PROFILE="${JANUS_GATE_PROFILE:-janus}"
 JEV_TIMEOUT="${JANUS_GATE_JEV_TIMEOUT:-45}"
-DIFF_CAP=180000   # chars of diff handed to the model; beyond this, head+file list
+# chars of diff handed to the model; beyond this, head+file list. Hard ceiling
+# is MAX_ARG_STRLEN (131072) on Linux: the diff reaches jev and janus as a
+# single argv/env string, so anything larger dies with E2BIG ("Argument list
+# too long") and the gate blocks on an empty verdict. A package-lock bump is
+# routinely 150-190k, which is exactly how this was found.
+DIFF_CAP=100000
 
 HERMES="$(command -v hermes || echo /run/current-system/sw/bin/hermes)"
 
