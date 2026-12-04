@@ -67,7 +67,8 @@ STALE_DIGEST_MIN = 3
 SQL_FRESH = "select to_char(synced_at at time zone 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS') from ods.ods_meta order by id desc limit 1;"
 
 SQL_TIMELINE = """
-select t.task_key, t.name, t.status, to_char(t.timeline_date,'YYYY-MM-DD')
+select t.task_key, t.name, t.status, to_char(t.timeline_date,'YYYY-MM-DD'),
+       coalesce(to_char(t.started_at at time zone 'Asia/Jakarta','YYYY-MM-DD"T"HH24:MI'), '')
   from ods.task t
  where t.timeline_date is not null
    and t.status not in ('Completed','Discarded','Delegated')
@@ -208,7 +209,7 @@ def notion_deadlines(state, period, now, lines, stale_count):
     the channel. Older ones collapse into one digest line a day.
     """
     chat_titles = {(j.get("title") or "").strip().lower() for j in load_jobs("deadline")}
-    for task_key, name, status, date_s in rows(lines):
+    for task_key, name, status, date_s, started_s in rows(lines):
         if name.strip().lower() in chat_titles:
             continue  # Tier 1 already owns this one
         try:
@@ -216,7 +217,22 @@ def notion_deadlines(state, period, now, lines, stale_count):
         except Exception:
             continue
         hours = (due - now).total_seconds() / 3600.0
+        # A task he is provably ON RIGHT NOW is not forgotten. Two cases:
+        #   started today  -> an OVERDUE ping is noise, he has it open
+        #   started long ago and still In-Progress -> that is a real stall, keep it
+        # Status alone cannot tell them apart, which is how a 3h-into-it task got
+        # paged as overdue at 17:00.
+        active_today = False
+        if started_s:
+            try:
+                started = datetime.strptime(started_s, "%Y-%m-%dT%H:%M").replace(tzinfo=WIB)
+                active_today = started.date() == now.date()
+            except Exception:
+                active_today = False
+
         if hours <= 0:
+            if active_today:
+                continue  # being worked today; not a deadline miss
             key = make_key(f"overdue notion {task_key}", period)
             if not already_sent(state, key):
                 mark_sent(state, key)
@@ -288,10 +304,13 @@ def burn(state, period, lines):
         key = make_key("finished over budget", period)
         if not already_sent(state, key):
             mark_sent(state, key)
+            # One finding per LINE. Three projects comma-spliced into one
+            # sentence is unreadable on a phone even when every figure is right.
             emit("digest",
-                 f"{len(finished_over)} projects are over their manday estimate with no "
-                 f"open task left ({', '.join(finished_over)}) — mark them Done and fix "
-                 f"the estimate, or the burn lane keeps flagging finished work.")
+                 f"{len(finished_over)} projects are over their manday estimate "
+                 f"with no open task left\n"
+                 + "\n".join(f"- {p}" for p in finished_over)
+                 + "\n*mark Done and fix the estimate*, or the burn lane keeps flagging them.")
 
 
 def main():
