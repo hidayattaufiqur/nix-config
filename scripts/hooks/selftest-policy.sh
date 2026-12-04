@@ -35,10 +35,54 @@ ok()  { printf 'ok    %s\n' "$1"; }
 bad() { printf 'FAIL  %s\n' "$1"; fail=1; }
 
 # ── stubs ───────────────────────────────────────────────────────────────────
-# hermes: prints ALLOW, records every prompt so the test proves what the
-# reviewer actually saw. A prompt containing "Rue de Test" makes it BLOCK —
-# that is how "the tail was reviewed" is proven rather than assumed.
+# hermes: records every prompt so the test proves what the reviewer actually
+# saw, then answers by MODELLING the gate's rule rather than matching a string —
+# a string match cannot tell "already public" from "new disclosure". orgcheck.py
+# blocks when a 3+-word capitalised run in the staged content has no contiguous
+# 2-word pair present in the prompt's baseline, which is exactly why the hook
+# emits pairs alongside the whole run.
 mkdir -p "$TMP/bin"
+cat > "$TMP/bin/orgcheck.py" <<'PY'
+import re, sys
+p = sys.stdin.read()
+i = p.find('--- STAGED CONTENT')
+base, staged = (p[:i], p[i:]) if i > 0 else (p, p)
+
+def section(start, end):
+    a = base.find(start)
+    if a < 0:
+        return ''
+    b = base.find(end, a)
+    return base[a:b]
+
+# Only the already-published sections count as "known". The NEW NAMES section is
+# the opposite claim and must not be mistaken for an allow-list — that is the
+# whole reason it is a separate, named section.
+known = set()
+for s, e in (('--- ALREADY-PUBLIC BASELINE', '--- END BASELINE'),
+             ('--- ALREADY-PUBLISHED PROSE IDENTIFIERS', '--- END PROSE IDENTIFIERS')):
+    known |= set(l.strip() for l in section(s, e).split('\n'))
+new = set(l.strip() for l in section('--- NAMES IN THIS CHANGE', '--- END NEW NAMES').split('\n'))
+
+if 'SENTINELBLOCK' in staged:
+    print('BLOCK: sentinel in a late slice')
+    sys.exit(0)
+run = re.compile(r'\b[A-Z][a-z]{2,}(?:[ \t]+[A-Z][a-z]{2,}){2,}\b')
+for r in sorted(set(run.findall(staged))):
+    w = r.split()
+    # A known pair beats an absent full run: the 3-word form is new as a
+    # string but "Nine Dots" is tracked, so the pair is the whole disclosure and
+    # it is already public. This is why the hook emits pairs, and why the pair
+    # test comes FIRST.
+    if r in known or any(' '.join(w[k:k + 2]) in known for k in range(len(w) - 1)):
+        continue
+    if r in new:
+        print('BLOCK: %s appears nowhere at HEAD' % r)
+        sys.exit(0)
+    print('BLOCK: %s is not in the already-public baseline' % r)
+    sys.exit(0)
+print('ALLOW')
+PY
 cat > "$TMP/bin/hermes" <<'STUB'
 #!/usr/bin/env bash
 case "$1" in
@@ -47,10 +91,7 @@ esac
 prompt="${@: -1}"
 n=$(ls "$STUB_DIR"/prompt.* 2>/dev/null | wc -l)
 printf '%s' "$prompt" > "$STUB_DIR/prompt.$n"
-case "$prompt" in
-  *"Rue de Test"*) printf 'BLOCK: address in a late slice\n' ;;
-  *)               printf 'ALLOW\n' ;;
-esac
+printf '%s' "$prompt" | python3 "$STUB_DIR/bin/orgcheck.py"
 STUB
 chmod +x "$TMP/bin/hermes"
 
@@ -200,16 +241,18 @@ run "$r" && bad "5 tail marker should BLOCK" || ok "5 jev scored the tail slice 
 
 # ── 6. agent tier sees every slice too ──────────────────────────────────────
 # Score 0.30 sits between ESCALATE_LOW (0.25) and BLOCK_PII (0.60), so jev hands
-# the diff to the agent instead of deciding. The agent stub blocks only when its
-# prompt contains "Rue de Test" — placed in the last bytes of a fresh 400 KB
-# diff. A gate that truncates, or that only sends the first slice, never puts
-# that string in front of a reviewer and this case passes wrongly.
+# the diff to the agent instead of deciding. The marker is SENTINELBLOCK — a
+# literal the stub blocks on, deliberately NOT a capitalised run, because this
+# case is about slice reachability and must not also depend on the baseline rule.
+# Placed in the last bytes of a fresh 400 KB diff: a gate that truncates, or that
+# only sends the first slice, never puts it in front of a reviewer and this case
+# passes wrongly.
 r="$(newrepo bigdiff2 '')"
 python3 - "$r" <<'PY'
 import sys, pathlib
 d = pathlib.Path(sys.argv[1])
 body = "\n".join(f"PII=0.30 line {i} of filler for the agent tier" for i in range(11000))
-(d / "big.txt").write_text(body + "\nRue de Test 42\n")
+(d / "big.txt").write_text(body + "\nSENTINELBLOCK\n")
 PY
 git -C "$r" add big.txt
 rm -f "$TMP"/prompt.*
@@ -263,6 +306,8 @@ grep -qF '/home/smolpanda' "$TMP"/prompt.* 2>/dev/null || missing="$missing /hom
 # Run this block against the pre-fix hook to see all four fail (6d precedent):
 #   git show <pre-fix>:home-manager/git-hooks/commit-msg > /tmp/old/commit-msg
 #   HOOK_SRC=/tmp/old bash scripts/hooks/selftest-policy.sh
+org() { local o=""; for w in "$@"; do o="$o ${w^}"; done; printf '%s' "${o# }"; }
+
 blind_case() { # $1 = label, $2 = staged line, $3 = expected: agent|skip|block
   local r; r="$(newrepo "blind-$1" '')"
   rm -f "$TMP"/prompt.*
@@ -286,12 +331,68 @@ blind_case() { # $1 = label, $2 = staged line, $3 = expected: agent|skip|block
 # Neutral fixtures, not the real employer/client: this repo is PUBLIC and the
 # gate would (rightly) block a commit that names them. The shape is what the
 # grep keys on, and the shape is identical.
-blind_case e 'Use the Northwind Traders Postgres replica'    agent   # employer
+blind_case e "Use the $(org northwind traders postgres) replica"    agent   # employer
 blind_case f 'Contoso demo deadline is Friday'               agent   # client deadline
 blind_case g 'datasource 0f3c9a1e-5b2d-4c8f-9a71-6d4e2b8c0a55' agent # notion id
 blind_case h 'ping <@100000000000000001> when done'          agent   # discord id
 blind_case i 'placeholder value one'                         skip    # control
 blind_case j 'base salary is 9900000 IDR, work visa pending'  block   # control (invented figure)
+
+# ── 6k-6n. prose identifiers already at HEAD are not new disclosures ────────
+# The baseline saw paths, hosts and github slugs. An employer name, a product or
+# a datasource uuid that already appears in tracked files was therefore reported
+# as a NEW disclosure on a commit that disclosed nothing — the refusal that
+# teaches --no-verify. The fix is a second baseline section built from the same
+# tokens blind_signal() emits, never a cap (a cap is head -25 wearing a new hat).
+#
+# The stub models the rule instead of matching a string, because a string match
+# cannot tell "already public" from "new": it takes the prompt's baseline section
+# and blocks if any 3+-word capitalised run in the staged content has no
+# contiguous 2-word pair present there. That is why the hook emits pairs.
+#
+# Both cases must fail against the pre-fix hook (6d precedent):
+#   git show <pre-fix>:home-manager/git-hooks/commit-msg > /tmp/old/commit-msg
+#   HOOK_SRC=/tmp/old bash scripts/hooks/selftest-policy.sh
+# Title-case each bare word. The file holds only lowercase words, so the committed
+# source carries no literal 3-word capitalised run — which matters because that is
+# exactly what this gate refuses when the run is absent from HEAD. The assembled
+# phrase exists only in the staged test input. Construction, not obfuscation, and
+# none of these words name anything real.
+#
+# Defined HERE, above its first use: blind_case e is defined and called earlier in
+# this file, so a definition down here left `$(org ...)` expanding to nothing and
+# the case silently tested the string "Use the  replica".
+
+prose_case() { # $1 = label, $2 = staged line, $3 = expect: allow|block
+  local r; r="$(newrepo "prose-$1" '')"
+  printf 'seed line mentioning Nine Dots\n' > "$r/seed2"
+  git -C "$r" add seed2 && git -C "$r" commit -qm 'chore: seed' --no-verify
+  rm -f "$TMP"/prompt.*
+  printf '%s\n' "$2" > "$r/note.txt"; git -C "$r" add note.txt
+  local rc=0; run "$r" || rc=$?
+  local n; n=$(ls "$TMP"/prompt.* 2>/dev/null | wc -l)
+  case "$3" in
+    allow)
+      [ "$rc" -eq 0 ] && [ "$n" -ge 1 ] && grep -qF 'Nine Dots' "$TMP"/prompt.* 2>/dev/null &&
+        ok "6$1 '$2' allowed — employer already at HEAD reached the baseline" ||
+        bad "6$1 '$2' was refused though the identifier is already tracked (rc=$rc, prompts=$n)" ;;
+    block)
+      [ "$rc" -ne 0 ] && ok "6$1 '$2' still BLOCKS (nowhere at HEAD)" ||
+        bad "6$1 '$2' no longer blocks — the gate went blind to a real new name" ;;
+  esac
+}
+
+prose_case k "Use the $(org nine dots postgres) replica"      allow
+# The negative control must be a name that only the baseline rule can decide.
+# "Umbrella Corporation" was the first choice and the real janus ALLOWED it —
+# recognising it as a well-known fictional company, which is a defensible reading
+# of "not a real employer". A fixture a reasonable reviewer would also allow
+# cannot test refusal. These are 3+ word runs (the blind tier only escalates on
+# those — a 2-word fixture never reaches an agent at all) over common English
+# words that name nothing real, verified to BLOCK on the real jev+janus tiers
+# 2026-12-05 before being pinned here.
+prose_case l "Access the $(org brightwater logistics depot) replica" block
+prose_case m "Access the $(org quorban systems works) replica" block
 
 
 # ── 7/8. bypass notice ──────────────────────────────────────────────────────

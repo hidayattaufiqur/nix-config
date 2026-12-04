@@ -33,6 +33,32 @@ relitigating paths and author emails that are already in the public history.
 Without that baseline it blocks every flake edit that references an existing
 `git+file:///home/...` input.
 
+The baseline covers **paths, hosts and github slugs** from three regexes, plus a
+fourth section of **prose identifiers** — employer, client, product, private
+data-source UUID — built from the same tokeniser the blind tier uses
+(`IDENT_RE` / `PROSE_RE`). Without it the gate refused `Nine Dots`, `NeoMax` and
+a Notion datasource uuid as *new* disclosures while all three sat in tracked
+files, which is the refusal that teaches `--no-verify`.
+
+That section is emitted as **tokens and their contiguous 2-word pairs**, because
+membership is per token: the diff says "Nine Dots Postgres replica", HEAD says
+"Nine Dots", so the pair is the whole disclosure. A whole-line test (what the
+regex tier uses) would fail forever on an edited line, since that exact line was
+never in HEAD.
+
+The complement is emitted too: **names in the change that appear nowhere at
+HEAD**, computed by the same `git grep -F` check. Measured 2026-12-05 — given
+only the include-list and a rule, the real janus rationalised an invented
+employer as "fictional" and allowed it, twice. A model asked to judge
+plausibility finds a reason; a model handed the absent-name list does not have
+to. Both halves are facts from `git grep`, never a judgement call.
+
+**No cap on either list.** `head -25` is the precedent: capping an
+already-public list by sort order silently told the model a public handle was
+private. This repo's full list is 379 tokens / 5.3 KB against a 10k-token slice.
+Frequency-capping is worse, not better — the rare tokens are the ones most
+likely to be private.
+
 Verdicts are cached in `~/.cache/janus-commit-gate/<sha256 of policy+repo+diff+message>`, so
 re-running the same commit is free and an approval can never be reused for
 different content — or for the same content in a repo under a stricter policy.

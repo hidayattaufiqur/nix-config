@@ -384,6 +384,22 @@ for f in "${CHUNKS[@]}"; do
        above the 120 KB per-argument budget. Nothing was reviewed. Split the commit."
 done
 
+# Added lines, minus the gate's own sources. The gate enumerates the names and
+# shapes it bans, so its test fixtures trip it — the regex tier exempts the hook
+# directories for exactly this reason. Here the unit is a FILE, so the exemption
+# has to be applied by file: a diff is parsed per file, and hunks under an
+# exempt path are dropped before their lines are ever tokenised.
+added_lines() {
+  printf '%s\n' "$DIFF" | awk '
+    /^diff --git / {
+      keep = ($0 !~ /\/(home-manager\/git-hooks|scripts\/hooks)\/[^ ]*$/ &&
+              $0 !~ /\/\.config\/git\/hooks\//)
+      next
+    }
+    keep && /^\+/ && !/^\+\+\+ / { sub(/^\+/, ""); print }
+  '
+}
+
 # Already-public baseline. The gate exists to stop a NEW disclosure, not to
 # relitigate what is already committed and public. Extracted deterministically
 # from HEAD so the model is given facts, not asked to guess.
@@ -414,6 +430,81 @@ if git rev-parse --verify -q HEAD >/dev/null 2>&1; then
   )"
 fi
 [ -n "$PUBLIC_HINTS" ] || PUBLIC_HINTS="  (none — this repo publishes no identifiers yet)"
+
+# Prose identifiers — the employer, the client, the product name, the private
+# data-source UUID. The three greps above see paths, hosts and github slugs; they
+# do not see prose, so an already-committed "Nine Dots" or "NeoMax" was reported
+# as a NEW disclosure against a commit that disclosed nothing. Measured
+# 2026-12-05: Nine Dots appears in 5 tracked files, NeoMax in 2, a Notion
+# datasource uuid in 1 — all three refused by the agent tier as new.
+#
+# Coverage is per token, not per line, because a line is too big a unit: an
+# edited line was never in HEAD, so the whole-line test the regex tier uses would
+# let every prose identifier on that line look new forever. Each token is instead
+# its own `git grep -F` question — the exact check blind_signal() already runs.
+#
+# Why not a cap: this repo has 379 such tokens, rendered 6100 bytes (measured
+# 2026-12-05; an earlier draft of this comment said 5342 / "0.5 KB", which was
+# wrong by an order of magnitude — the sort -u, the pair expansion and the
+# two-space indent all add up). The whole point of the baseline is that the
+# verifier is never told a fact is new when it is not, so a cap here reintroduces
+# head -25 by another name, and frequency-capping reintroduces it worse — rare
+# tokens are exactly the ones most likely to be private.
+#
+# 6 KB per slice against a 48 KB slice budget is a 12% overhead, and it repeats
+# in EVERY slice (631 KB over a 106-slice commit). That is the price of not
+# lying to the verifier, and it does not breach the model's ~33k-token cap:
+# 48 KB of dense diff (~10k tokens) + 6 KB of baseline (~2k tokens) is ~12k,
+# still a third of the ceiling.
+PROSE_RE='\b[A-Z][a-z]{2,}([[:space:]]+[A-Z][a-z]{2,})+\b|\b[A-Z][a-z]+[A-Z][A-Za-z]*\b|\b[0-9a-f]{8}-[0-9a-f]{4}\b'
+PUBLIC_PROSE=""
+if git rev-parse --verify -q HEAD >/dev/null 2>&1; then
+  # A 3+-word run is emitted whole AND as its contiguous 2-word pairs: the diff
+  # says "Nine Dots Postgres replica", HEAD says "Nine Dots", and only the pair
+  # is already public. Pairs are evidence, not triggers — as a trigger they
+  # escalated 35% of commits (measured over this repo's last 100), because
+  # "Google Calendar" and "App Store" are two-word product names.
+  PUBLIC_PROSE="$(git grep -h -o -E "$PROSE_RE" HEAD 2>/dev/null |
+    while IFS= read -r _t; do
+      printf '%s\n' "$_t"
+      case "$_t" in
+        *' '*) set -- $_t
+               while [ "$#" -ge 2 ]; do printf '%s %s\n' "$1" "$2"; shift; done ;;
+      esac
+    done | sort -u | sed 's/^/  /')"
+fi
+[ -n "$PUBLIC_PROSE" ] || PUBLIC_PROSE="  (none — this repo has no prose identifiers yet)"
+
+# The complement: organisation-shaped names in the STAGED change that appear
+# nowhere at HEAD. Computed here, in the same pass, so the verifier is handed a
+# fact instead of being asked to reason about it. Measured 2026-12-05: given only
+# the baseline and a rule, the real janus tier rationalised an absent name as
+# "fictional" and allowed it — twice, on two different invented names. A model
+# asked to judge plausibility will find a reason; a model shown the list does not
+# have to. This is the half of the question the include-list cannot answer.
+NEW_PROSE="  (none — every capitalised name here is already tracked)"
+if [ -n "$DIFF$MSG" ]; then
+  # Same tokeniser, same already-public test as blind_signal(): tokens from the
+  # staged additions and the message, kept only if absent from HEAD.
+  NEW_PROSE="$({ added_lines
+               printf '%s\n' "$MSG"
+             } | grep -Eo "$PROSE_RE" 2>/dev/null | sort -u |
+    while IFS= read -r _t; do
+      if git rev-parse --verify -q HEAD >/dev/null 2>&1 &&
+         git grep -F -q -e "$_t" HEAD 2>/dev/null; then continue; fi
+      printf '  %s\n' "$_t"
+      case "$_t" in
+        *' '*) set -- $_t
+               while [ "$#" -ge 3 ]; do
+                 _p="$1 $2 $3"
+                 git rev-parse --verify -q HEAD >/dev/null 2>&1 &&
+                   git grep -F -q -e "$_p" HEAD 2>/dev/null || printf '  %s\n' "$_p"
+                 shift
+               done ;;
+      esac
+    done | sort -u)"
+fi
+[ -n "$NEW_PROSE" ] || NEW_PROSE="  (none — every capitalised name here is already tracked)"
 
 # Numeric compare, FAIL CLOSED, using the interpreter resolved at the top. A
 # comparison that cannot run counts as "at or above the threshold": the earlier
@@ -520,9 +611,15 @@ fi
 # turn, and raising it deepens the hole. The threshold is the wrong knob. What
 # separates the failures from ordinary code is SHAPE, and shape is a grep.
 #
-# So the skip now also requires that the slice trips none of these. A grep over
-# the staged diff: ~1 ms, no process spawn beyond the ones the regex tier
-# already pays for.
+#
+# What the three classes share is SHAPE, and shape is a grep. A grep over the
+# staged diff: ~1 ms, no process spawn beyond the ones the regex tier already
+# pays for.
+#
+# IDENT_RE is the one tokeniser. It is used three times and must stay one
+# definition: the blind grep below, the already-published check that follows it,
+# and the prose-identifier list handed to the agent.
+IDENT_RE='\b[A-Z][a-z]{2,}([[:space:]]+[A-Z][a-z]{2,}){2,}\b'
 BLIND_RE='<@!?[0-9]{15,}'
 # A UUID prefix, not a whole UUID: the Notion ids in the leak were quoted
 # truncated ("2334188b-6f6a-…"). \b keeps a bare digit run (epoch id, git
@@ -536,7 +633,11 @@ BLIND_RE+='|(deadline|due)[^.]{0,40}[0-9]{1,4}[-/][0-9]{1,2}'
 # them — the cry-wolf failure that trains the --no-verify reflex this gate
 # depends on not existing. Three words measures 6%. It still catches the leak:
 # the employer's name next to a product is two adjacent three-word runs.
-BLIND_RE+='|\b[A-Z][a-z]{2,}([[:space:]]+[A-Z][a-z]{2,}){2,}\b'
+# The three-word run is IDENT_RE, the same tokeniser the already-published check
+# uses just below — one definition, so the grep that decides a token is
+# "blind-worthy" and the grep that decides it is "already public" cannot drift to
+# different tokens.
+BLIND_RE+="|$IDENT_RE"
 
 # Matches that are NOT already in HEAD. Same rule as the regex tier: the gate
 # stops a NEW disclosure, it does not relitigate what is already published.
@@ -600,6 +701,15 @@ notes, or journal-style prose. Those are the material.
 $PUBLIC_HINTS
 --- END BASELINE ---
 
+--- ALREADY-PUBLISHED PROSE IDENTIFIERS ---
+Each of these already appears in a tracked file at HEAD, so naming one again
+discloses nothing new: do not FLAG on a name, employer, product or id listed
+here just because it reads like a real organisation. Flag it only if the change
+attaches NEW information to it — a figure, a deadline, a person, a relationship.
+
+$PUBLIC_PROSE
+--- END PROSE IDENTIFIERS ---
+
 The diff below may be one slice of a larger commit ($2).
 
 Reply with exactly one line and nothing else:
@@ -642,12 +752,30 @@ nothing.
 
 --- ALREADY-PUBLIC BASELINE (extracted from HEAD by git grep and git log) ---
 $PUBLIC_HINTS
+--- END BASELINE ---
+--- ALREADY-PUBLISHED PROSE IDENTIFIERS ---
+Each of these already appears in a tracked file at HEAD, so naming one again
+discloses nothing new: do not BLOCK on a name, employer, product or id listed
+here just because it reads like a real organisation. BLOCK it only if the change
+attaches NEW information to it — a figure, a deadline, a person, a relationship.
+
+$PUBLIC_PROSE
+--- END PROSE IDENTIFIERS ---
+
+--- NAMES IN THIS CHANGE THAT APPEAR NOWHERE AT HEAD ---
+Computed by git grep, not a judgement: each line below is absent from every
+tracked file. The test for an organisation-shaped name is membership, not
+plausibility — do not reason about whether it looks real or fictional, because a
+model asked that question twice rationalised an invented employer as "fictional"
+and allowed it. If a name here is not obviously public software (a package, a
+service, a well-known upstream project), BLOCK it and say so.
+
+$NEW_PROSE
+--- END NEW NAMES ---
 
 Judgement, not keyword matching. A file named personal.nix that contains only
 generic settings is fine; a file named system.nix containing a home address is
 not.
-
---- END BASELINE ---
 
 The diff below may be one slice of a larger commit ($2). Judge this slice on its
 own; the whole file list follows the slice.
