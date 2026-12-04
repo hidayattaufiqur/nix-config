@@ -390,14 +390,26 @@ done
 # has to be applied by file: a diff is parsed per file, and hunks under an
 # exempt path are dropped before their lines are ever tokenised.
 added_lines() {
-  printf '%s\n' "$DIFF" | awk '
-    /^diff --git / {
-      keep = ($0 !~ /\/(home-manager\/git-hooks|scripts\/hooks)\/[^ ]*$/ &&
-              $0 !~ /\/\.config\/git\/hooks\//)
-      next
-    }
-    keep && /^\+/ && !/^\+\+\+ / { sub(/^\+/, ""); print }
-  '
+  # Same fail-closed rule as ge(): the hook inherits an arbitrary PATH, and `awk`
+  # is absent from this host's agent PATH. A missing awk made this function emit
+  # NOTHING while returning 0, so the own-sources exemption below silently stopped
+  # working and the gate reported its own test fixtures as new disclosures. A
+  # filter that fails open on a missing binary is the same class of bug as the
+  # comparator that let a 500 KB diff through. python3 is resolved absolutely at
+  # the top; refuse to run without it rather than review the wrong text.
+  [ -n "$PY" ] || fail "gate: no python3 to parse the diff (see PY resolution above)"
+  printf '%s\n' "$DIFF" | "$PY" -c '
+import re, sys
+own = re.compile(r"/(home-manager/git-hooks|scripts/hooks)/[^ ]*$|/\.config/git/hooks/")
+keep = False
+for line in sys.stdin:
+    line = line.rstrip("\n")
+    if line.startswith("diff --git "):
+        keep = not own.search(line)
+        continue
+    if keep and line.startswith("+") and not line.startswith("+++ "):
+        print(line[1:])
+'
 }
 
 # Already-public baseline. The gate exists to stop a NEW disclosure, not to
