@@ -13,9 +13,12 @@ Tiers (highest precedence first):
 Usage: check_deadlines.py [--check]   (--check is the only mode; default too)
 """
 
+import json
 import os
 import subprocess
+import pathlib
 import shutil
+import urllib.request
 import sys
 from datetime import datetime, timedelta, timezone
 
@@ -76,6 +79,82 @@ select t.task_key, t.name, t.status, to_char(t.timeline_date,'YYYY-MM-DD'),
  order by t.timeline_date
  limit 50;
 """.format(window=OVERDUE_ALERT_WINDOW_H // 24)
+
+HERMES_HOME = os.environ.get("HERMES_HOME", "/var/lib/hermes/.hermes")
+
+NOTION_DS_TASKS = "fd88b4e2-bb79-4944-91e3-0fd88473bbff"
+NOTION_VERSION = "2025-09-03"
+
+
+def _notion_token():
+    """The watcher unit has no NOTION_TOKEN in its environment, so read .env."""
+    tok = os.environ.get("NOTION_TOKEN", "").strip()
+    if tok:
+        return tok
+    for line in (pathlib.Path(HERMES_HOME) / ".env").read_text().splitlines():
+        line = line.strip()
+        if line.startswith("NOTION_TOKEN=") and not line.startswith("#"):
+            return line.split("=", 1)[1].strip().strip('"').strip("'")
+    return ""
+
+
+def timeline_live():
+    """Open tasks with a Timeline Date, straight from Notion.
+
+    The ODS is an hourly snapshot, so a task completed at 17:15 still reads open
+    at 17:20. This returns the same pipe-joined rows SQL_TIMELINE does, so the
+    lane logic is shared. Returns None when Notion cannot be reached, and the
+    caller falls back to the ODS.
+    """
+    tok = _notion_token()
+    if not tok:
+        return None
+    body = {"page_size": 100, "filter": {"and": [
+        {"property": "Status", "status": {"does_not_equal": "Completed"}},
+        {"property": "Timeline Date", "date": {"is_not_empty": True}},
+    ]}}
+    out, cursor = [], None
+    for _ in range(5):                      # 500 open+dated tasks is plenty
+        if cursor:
+            body["start_cursor"] = cursor
+        try:
+            req = urllib.request.Request(
+                f"https://api.notion.com/v1/data_sources/{NOTION_DS_TASKS}/query",
+                data=json.dumps(body).encode(),
+                headers={"Authorization": f"Bearer {tok}",
+                         "Notion-Version": NOTION_VERSION,
+                         "Content-Type": "application/json"}, method="POST")
+            doc = json.load(urllib.request.urlopen(req, timeout=20))
+        except Exception as exc:
+            # Fall back to the ODS, but say why on stderr. A silent None here once
+            # hid a missing import for several runs.
+            print(f"check_deadlines: live Notion failed ({type(exc).__name__}: "
+                  f"{str(exc)[:120]}), using the ODS snapshot", file=sys.stderr)
+            return None
+        for r in doc.get("results", []):
+            pr = r.get("properties", {})
+            name = "".join(t.get("plain_text", "") for t in
+                           (pr.get("Name", {}).get("title") or [])) or "(untitled)"
+            st = (pr.get("Status", {}).get("status") or {}).get("name", "")
+            td = (pr.get("Timeline Date", {}).get("date") or {}).get("start", "")[:10]
+            stt = (pr.get("Start Time", {}).get("date") or {}).get("start", "")[:16]
+            if not td or st in DEAD_STATUSES:
+                continue
+            # Same window the SQL applies. Without it the live path resurfaces
+            # months-old backlog that the ODS query deliberately bounds out.
+            try:
+                age = (datetime.now(WIB).date()
+                       - datetime.strptime(td, "%Y-%m-%d").date()).days
+            except Exception:
+                continue
+            if age > OVERDUE_ALERT_WINDOW_H // 24 or age < -2:
+                continue
+            out.append(f"{r.get('id','')}|{name.replace('|', '/')}|{st}|{td}|{stt}")
+        if not doc.get("has_more"):
+            break
+        cursor = doc.get("next_cursor")
+    return out
+
 
 SQL_STALE_COUNT = """
 select count(*)
@@ -339,7 +418,13 @@ def main():
         except Exception:
             upstream_down(state, period, "the ODS sync timestamp")
 
-        timeline = query(SQL_TIMELINE)
+        # Live first: an hourly snapshot cannot see a task completed minutes ago.
+        # If Notion is unreachable the ODS still answers, so a live outage degrades
+        # to the old behaviour instead of a dark lane.
+        live_rows = timeline_live()
+        timeline = live_rows if live_rows is not None else query(SQL_TIMELINE)
+        if live_rows is not None:
+            fresh = ""  # snapshot age is not a fact about live data
         if timeline is None:
             upstream_down(state, period, "ods.task")
         else:
