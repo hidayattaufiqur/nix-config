@@ -384,22 +384,6 @@ def test_spool_resent_after_failed_delivery():
     assert not os.path.exists(spool), "spool must clear once delivered"
 
 
-if __name__ == "__main__":
-    failures = 0
-    for name, fn in sorted(globals().items()):
-        if not name.startswith("test_") or not callable(fn):
-            continue
-        try:
-            fn()
-            print(f"ok   {name}")
-        except AssertionError as exc:
-            failures += 1
-            print(f"FAIL {name}: {exc}")
-        except Exception as exc:  # noqa: BLE001
-            failures += 1
-            print(f"ERR  {name}: {type(exc).__name__}: {exc}")
-    print(f"\n{'PASS' if not failures else f'{failures} FAILURE(S)'}")
-    sys.exit(1 if failures else 0)
 
 
 def test_overdue_skips_a_task_started_today():
@@ -433,3 +417,75 @@ def test_overdue_skips_a_task_started_today():
     finally:
         cd.emit = real_emit
         w.STATE_DIR, w.EXAMPLES_FILE = saved
+
+
+def test_live_timeline_matches_the_ods_contract():
+    """The live Notion path must produce the same 5 fields the SQL does, filter
+    dead statuses, and honour the same 45-day window. Getting this wrong once
+    surfaced 69 backlog tasks as overdue.
+    """
+    import importlib
+    cd = importlib.import_module("check_deadlines")
+
+    # a synthetic page, shaped like the Notion API response
+    def page(name, status, timeline, started=""):
+        return {"id": "pg-1", "properties": {
+            "Name": {"title": [{"plain_text": name}]},
+            "Status": {"status": {"name": status}},
+            "Timeline Date": {"date": {"start": timeline} if timeline else None},
+            "Start Time": {"date": {"start": started} if started else None},
+        }}
+
+    real = cd.urllib.request.urlopen
+    real_tok = cd._notion_token
+
+    def fake_open(req, timeout=None):
+        body = json.loads(req.data.decode())
+        assert "Status" in str(body), "the live query must exclude Completed server-side"
+        pages = [
+            page("open today", "Do Today", "2026-12-04", "2026-12-04T09:00"),
+            page("dead one", "Discarded", "2026-12-04"),
+            page("delegated", "Delegated", "2026-12-04"),
+            page("ancient", "Do Later", "2026-08-28"),
+            page("no date", "Do Later", None),
+            page("a|pipe|name", "Do Later", "2026-12-04"),
+        ]
+        class R:
+            def read(self_inner): return json.dumps({"results": pages, "has_more": False}).encode()
+            def __enter__(self_inner): return self_inner
+            def __exit__(self_inner, *a): return False
+        return R()
+
+    cd.urllib.request.urlopen = fake_open
+    cd._notion_token = lambda: "fake-token"
+    try:
+        rows = cd.timeline_live()
+        assert rows is not None, "a successful call must not fall back"
+        names = [r.split("|")[1] for r in rows]
+        assert "dead one" not in names, f"Discarded leaked through: {names}"
+        assert "delegated" not in names, f"Delegated leaked through: {names}"
+        assert "ancient" not in names, f"45-day window not applied: {names}"
+        assert "no date" not in names
+        assert "open today" in names
+        for r in rows:
+            assert len(r.split("|")) == 5, f"field count broke: {r}"
+    finally:
+        cd.urllib.request.urlopen = real
+        cd._notion_token = real_tok
+
+if __name__ == "__main__":
+    failures = 0
+    for name, fn in sorted(globals().items()):
+        if not name.startswith("test_") or not callable(fn):
+            continue
+        try:
+            fn()
+            print(f"ok   {name}")
+        except AssertionError as exc:
+            failures += 1
+            print(f"FAIL {name}: {exc}")
+        except Exception as exc:  # noqa: BLE001
+            failures += 1
+            print(f"ERR  {name}: {type(exc).__name__}: {exc}")
+    print(f"\n{'PASS' if not failures else f'{failures} FAILURE(S)'}")
+    sys.exit(1 if failures else 0)
