@@ -391,6 +391,13 @@ prose_case k "Use the $(org nine dots postgres) replica"      allow
 # those — a 2-word fixture never reaches an agent at all) over common English
 # words that name nothing real, verified to BLOCK on the real jev+janus tiers
 # 2026-12-05 before being pinned here.
+# Regression for the exclude-list half. NEW_PROSE lists names "absent from HEAD",
+# and it tested the whole 3-word run. "Nine Dots Postgres" is absent while "Nine
+# Dots" is tracked, so the run was listed as NEW and janus refused a commit that
+# disclosed nothing — the include-list fixed one path and the exclude-list
+# reintroduced it on the other. This case is the one that caught it: it passed 6k
+# and still failed against the real tiers, which is why the stub is not enough.
+prose_case n "Use the $(org nine dots postgres) replica"    allow
 prose_case l "Access the $(org brightwater logistics depot) replica" block
 prose_case m "Access the $(org quorban systems works) replica" block
 

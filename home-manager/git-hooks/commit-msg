@@ -504,16 +504,25 @@ if [ -n "$DIFF$MSG" ]; then
     while IFS= read -r _t; do
       if git rev-parse --verify -q HEAD >/dev/null 2>&1 &&
          git grep -F -q -e "$_t" HEAD 2>/dev/null; then continue; fi
-      printf '  %s\n' "$_t"
+      # A 3+-word run whose PREFIX is already tracked is not a new name — it is a
+      # known name plus a common noun. "Nine Dots Postgres replica" produces the
+      # run "Nine Dots Postgres"; that exact string is absent from HEAD while
+      # "Nine Dots" is in 5 tracked files, so a whole-run test called it new and
+      # the verifier refused a commit that disclosed nothing. Same defect the
+      # include-list was built to fix, leaking through the exclude-list. Test the
+      # 2-word prefix (the same unit PUBLIC_PROSE emits) before calling a run new.
+      _known=0
       case "$_t" in
         *' '*) set -- $_t
-               while [ "$#" -ge 3 ]; do
-                 _p="$1 $2 $3"
-                 git rev-parse --verify -q HEAD >/dev/null 2>&1 &&
-                   git grep -F -q -e "$_p" HEAD 2>/dev/null || printf '  %s\n' "$_p"
+               while [ "$#" -ge 2 ]; do
+                 [ "$#" -ge 3 ] || break
+                 if git rev-parse --verify -q HEAD >/dev/null 2>&1 &&
+                    git grep -F -q -e "$1 $2" HEAD 2>/dev/null; then _known=1; break; fi
                  shift
                done ;;
       esac
+      [ "$_known" -eq 1 ] && continue
+      printf '  %s\n' "$_t"
     done | sort -u)"
 fi
 [ -n "$NEW_PROSE" ] || NEW_PROSE="  (none — every capitalised name here is already tracked)"
