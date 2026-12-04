@@ -159,8 +159,8 @@ def test_horizon_fires_once_per_milestone_and_degrades_late():
     from datetime import date, timedelta
 
     today = date(2026, 12, 3)
-    item = {"title": "MB-500 certification expires", "date": date(2026, 12, 9),
-            "kind": "deadline", "source": "curated", "note": "", "action": "book it"}
+    item = {"title": "sample deadline", "date": date(2026, 12, 9),
+            "kind": "deadline", "source": "curated", "note": "", "action": "do the thing"}
 
     # 6 days out has passed both the 14 and the 7 milestone. The FIRST one crossed
     # is the largest passed value, which is what gets recorded as sent.
@@ -176,12 +176,12 @@ def test_horizon_fires_once_per_milestone_and_degrades_late():
 
     line = hz.render(item, 6)
     assert line.startswith("[notifications] ")
-    assert "MB-500 certification expires" in line
+    assert "sample deadline" in line
     assert "2026-12-09" in line
 
     # A birthday goes to notifications (it needs a human action), a generic date
     # goes to digest.
-    bday = {"title": "Sister's birthday", "date": date(2026, 12, 4), "kind": "birthday",
+    bday = {"title": "sample birthday", "date": date(2026, 12, 4), "kind": "birthday",
             "source": "calendar", "note": ""}
     assert hz.render(bday, 1).startswith("[notifications] ")
     generic = {"title": "Some conference", "date": date(2026, 12, 4), "kind": "date",
@@ -251,8 +251,11 @@ def test_every_deadline_lane_runs_without_a_nameerror():
                 + __import__("datetime").timedelta(hours=12)).strftime("%Y-%m-%d")
         past = (__import__("datetime").datetime.now(w.WIB)
                 - __import__("datetime").timedelta(days=2)).strftime("%Y-%m-%d")
+        # 5 fields now: task_key|name|status|date|started_at. The last one is what
+        # tells a task being worked today from one that was forgotten.
         cd.notion_deadlines(state, period, __import__("datetime").datetime.now(w.WIB),
-                            [f"t1|task soon|Do Later|{soon}", f"t2|task late|Do Today|{past}"], 0)
+                            [f"t1|task soon|Do Later|{soon}|",
+                             f"t2|task late|Do Today|{past}|"], 0)
         cd.burn(state, period, [f"prj:x|Proj X|1.0|900|0|1|2026-11-01"])
         cd.burn(state, period, [f"prj:y|Proj Y|1.0|900|0|0|2026-11-01"])
         cd.upstream_down(state, period, "the test ODS")
@@ -397,3 +400,36 @@ if __name__ == "__main__":
             print(f"ERR  {name}: {type(exc).__name__}: {exc}")
     print(f"\n{'PASS' if not failures else f'{failures} FAILURE(S)'}")
     sys.exit(1 if failures else 0)
+
+
+def test_overdue_skips_a_task_started_today():
+    """A task he is on right now is not forgotten. Status cannot tell the two
+    apart, which is how a task 3h into its own work window got paged as overdue.
+    """
+    import importlib
+    from datetime import datetime, timedelta
+    cd = importlib.import_module("check_deadlines")
+
+    saved = w.STATE_DIR, w.EXAMPLES_FILE
+    tmp = tempfile.mkdtemp(prefix="watchers-active-")
+    w.STATE_DIR = __import__("pathlib").Path(tmp)
+    w.EXAMPLES_FILE = w.STATE_DIR / "copy-examples.jsonl"
+
+    emitted = []
+    real_emit = cd.emit
+    cd.emit = lambda channel, text: emitted.append((channel, text))
+    try:
+        now = datetime.now(w.WIB)
+        today = now.strftime("%Y-%m-%d")
+        long_ago = (now - timedelta(days=5)).strftime("%Y-%m-%dT%H:%M")
+        started_today = now.strftime("%Y-%m-%dT%H:%M")
+        cd.notion_deadlines(
+            {}, w.period_wib("week"), now,
+            [f"a|worked today|In-Progress|{today}|{started_today}",
+             f"b|stalled five days|In-Progress|{today}|{long_ago}"], 0)
+        text = " ".join(t for _, t in emitted)
+        assert "worked today" not in text, f"started-today task was paged: {text}"
+        assert "stalled five days" in text, f"a real stall was suppressed: {text}"
+    finally:
+        cd.emit = real_emit
+        w.STATE_DIR, w.EXAMPLES_FILE = saved
