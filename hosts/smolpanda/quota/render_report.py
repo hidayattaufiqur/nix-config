@@ -442,6 +442,43 @@ def html_timesheet(doc: dict) -> str:
                     f'<span>{_esc(text)}</span></div>')
     body.append('<div class="sec">' + "".join(rows) + '</div>')
 
+    # Calendar meetings (weekly card only). A meeting that never reached Notion
+    # is invisible to every hours report, so it is listed separately with its own
+    # state mark rather than folded into the total — the hours stay ODS truth.
+    mtgs = doc.get("meetings") or []
+    if mtgs:
+        mrows = []
+        for m in mtgs:
+            ok = m.get("logged")
+            sym = "[ok]" if ok else "[!]"
+            col = "#7ec87e" if ok else "#d9a441"
+            if ok:
+                tail = f'logged · {m.get("covered_by","")[:30]}'
+            else:
+                tail = "not in Notion"
+                ov = m.get("overlap_min") or 0
+                if ov:
+                    tail += f' · {ov} min of other work overlaps'
+            mrows.append(
+                '<div class="flag">'
+                f'<span style="color:{col}">{sym}</span>'
+                f'<span><b>{_esc(m.get("dow",""))} {_esc(m.get("start",""))}'
+                f'–{_esc(m.get("end",""))}</b> {_esc(m.get("summary","")[:52])}'
+                f'<span class="dim"> · {_esc(tail)}</span></span></div>')
+        unlogged = sum(1 for m in mtgs if not m.get("logged"))
+        note = (f'{len(mtgs)} meeting(s), {unlogged} not logged in Notion. '
+                'Cancelled and all-day entries excluded. Hours above count only '
+                'ODS-tracked time — a meeting is never added, only flagged.')
+        err = doc.get("meetings_error")
+        if err:
+            note = "Calendar unavailable: " + _esc(err)
+        body.append('<div class="sec"><h2>Meetings</h2>' + "".join(mrows)
+                    + f'<div class="note">{note}</div></div>')
+    elif doc.get("meetings_error"):
+        body.append('<div class="sec"><h2>Meetings</h2>'
+                    f'<div class="note">Calendar unavailable: '
+                    f'{_esc(doc["meetings_error"])}</div></div>')
+
     body.append(f'<div class="note">ODS as of {_esc(doc.get("ods_freshness","?"))} WIB · '
                 'no hours were nudged or invented</div>')
     return f"<html><head><meta charset='utf-8'><style>{CSS}{TS_CSS}</style></head><body>{''.join(body)}</body></html>"
@@ -462,6 +499,70 @@ TS_CSS = """
 /* Flag lines mimic compiler/status output: [ok] / [!] / [..] */
 .flag{display:flex;gap:9px;font-size:12.5px;color:#c8ccd4;padding:3px 0;line-height:1.5}
 .flag span:first-child{width:26px;text-align:left;flex:0 0 26px;font-weight:400}
+.dim{color:#5c6370}
+"""
+
+
+# ── consumption card ─────────────────────────────────────────────────────
+def html_consumption(doc: dict) -> str:
+    """This week's reading picks, as a card instead of a wall of text.
+
+    A list card, not a table: the value is the titles, and a table would spend
+    most of its width on tag and platform columns. Two sections because they
+    answer different questions: what is new, and what he already flagged and
+    has not got to.
+    """
+    body = [f'<div class="hd"><h1>Consumption</h1>'
+            f'<div class="sub">{_esc(doc.get("generated",""))}'
+            f' · {doc.get("scanned",0)} scanned'
+            f' · {doc.get("window_days",7)}d window</div></div>']
+
+    def section(label: str, items: list[dict], hint: str) -> None:
+        if not items:
+            return
+        body.append(f'<div class="sec"><div class="lbl" style="margin-bottom:6px">'
+                    f'{_esc(label)}</div>')
+        for it in items:
+            tags = " ".join(f'<span class="tag">{_esc(t)}</span>'
+                            for t in (it.get("tags") or [])[:2])
+            meta = " · ".join(x for x in (it.get("platform"), it.get("when")) if x)
+            # A paper title carries its whole author list. Cap it and mark the cut,
+            # and drop the author tail entirely: it wraps to two lines and makes the
+            # row impossible to scan.
+            title = it.get("title", "")
+            # Notion titles carry newlines and author lists in the same field.
+            # Take the first line, then the part before any separator.
+            title = title.split("\n")[0].strip()
+            for sep in (" | ", " — ", " - "):
+                if sep in title:
+                    title = title.split(sep)[0].strip()
+                    break
+            if len(title) > 58:
+                title = title[:57].rstrip(" ,;·") + "…"
+            body.append(
+                '<div class="item">'
+                f'<div class="it-t">{_esc(title)}</div>'
+                f'<div class="it-m">{tags}<span class="dim">{_esc(meta)}</span></div>'
+                '</div>')
+        body.append(f'<div class="note">{_esc(hint)}</div></div>')
+
+    section("new this week", doc.get("fresh") or [], "")
+    section("your backlog", doc.get("backlog") or [],
+            "flagged earlier, still unread")
+    if not (doc.get("fresh") or doc.get("backlog")):
+        body.append('<div class="sec"><div class="note">nothing new, nothing '
+                    'backlogged. add something to the table.</div></div>')
+    return f"<html><head><meta charset='utf-8'><style>{CSS}{CS_CSS}</style></head><body>{''.join(body)}</body></html>"
+
+
+CS_CSS = """
+.item{padding:7px 0;border-bottom:1px solid #1c2128}
+.item:last-of-type{border-bottom:0}
+.it-t{font-size:14px;color:#e6edf3;line-height:1.35}
+.it-m{margin-top:3px;font-size:11px;color:#7d8590}
+.tag{display:inline-block;background:#1f2a37;color:#79c0ff;border-radius:3px;
+padding:1px 5px;margin-right:4px;font-size:10px}
+.dim{color:#6e7681}
 """
 
 
@@ -662,6 +763,18 @@ def main() -> int:
         if not json_path:
             raise SystemExit("render_report: timesheet needs --json <path>")
         html = html_timesheet(json.loads(Path(json_path).read_text(encoding="utf-8")))
+    elif kind == "weekly":
+        # Same card shape as `timesheet`; the weekly collector just adds the
+        # meetings block. Two renderers for the same picture is the bug this
+        # avoids — weekly_digest.sh called `weekly` for weeks and got nothing
+        # because the kind did not exist, and the failure was silent.
+        if not json_path:
+            raise SystemExit("render_report: weekly needs --json <path>")
+        html = html_timesheet(json.loads(Path(json_path).read_text(encoding="utf-8")))
+    elif kind == "consumption":
+        if not json_path:
+            raise SystemExit("render_report: consumption needs --json <path>")
+        html = html_consumption(json.loads(Path(json_path).read_text(encoding="utf-8")))
     elif kind == "usage":
         text = sys.stdin.read()
         html = html_usage(text)

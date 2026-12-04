@@ -143,7 +143,15 @@ def collect(anchor: date) -> dict:
             "overlap": overlaps.get(d, 0.0),
         })
 
-    wtd = round(sum(d["hours"] for d in days), 2)
+    # Exact total from minutes, not the sum of per-day rounded hours: summing
+    # rounded values drifted the card to 45.39 h while the text report said
+    # 45.40 h for the same week. Two numbers for one week is worse than either.
+    exact = _psql(f"""
+        SELECT round(coalesce(sum(t.minutes),0)/60.0, 2)
+          FROM ods.task t
+         WHERE t.category_key='cat:nine_dots' AND t.minutes > 0
+           AND {day} BETWEEN '{ms}' AND '{ss}';""")
+    wtd = float(exact[0][0]) if exact and exact[0] else 0.0
     return {
         "generated_at": datetime.now(WIB).isoformat(timespec="seconds"),
         "week_start": ms,
