@@ -113,7 +113,21 @@ outputs = { self, home-manager, nixpkgs, nixpkgs-unstable, nixpkgs-6e99f2a2, dis
       };
     };
 
-    specialArgs = { inherit pkgs upkgs pinnedPkgs; } // { inherit d365fo-mcp jev-mcp gws-cli; };
+    # Traceability (card: "a deployed generation must come from a commit").
+    # `self.rev` is set only when the flake is a clean git checkout; `self.dirtyRev`
+    # appears instead when the tree has uncommitted changes. Before this, no
+    # generation could be tied to a commit: hermes-rebuild switches the WORKING TREE,
+    # so a switch made from a dirty tree produced a system whose source existed
+    # nowhere except that tree. That is also why the gate switch needed hindsight.nix
+    # reverted by hand -- there was no way to say "switch to rev X".
+    #   rev    = <sha>            clean tree
+    #   rev    = <sha>-dirty      dirty tree (still identifies the base)
+    #   rev    = unknown          not a git checkout at all
+    cfgRev =
+      if self ? rev then self.rev
+      else if self ? dirtyRev then self.dirtyRev
+      else "unknown";
+    specialArgs = { inherit pkgs upkgs pinnedPkgs cfgRev; } // { inherit d365fo-mcp jev-mcp gws-cli; };
 
     # Build sops-install-secrets using nixpkgs-unstable (has buildGo125Module).
     # The system nixpkgs (24.11) only ships up to buildGo124Module, so we

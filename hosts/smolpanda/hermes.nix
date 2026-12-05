@@ -1,6 +1,40 @@
 { config, lib, pkgs, upkgs, d365fo-mcp, ... }:
 
 let
+  # The flake checkout the rebuild unit copies and switches. Named, not repeated.
+  hermesDir = "/home/smolpanda/nix-config";
+
+  # The Hindsight endpoint, defined once. The gateway config and the post-switch
+  # verifier both read it from here, so "what the option says" and "what the check
+  # expects" cannot drift -- which is the whole point of passing it as an argument
+  # instead of having the script re-read the generated config.yaml.
+  hindsightApiUrl = "http://127.0.0.1:8888";
+
+  # Same reasoning as the URL: the bank the verifier probes is the bank the config
+  # sets, both from here, so a renamed bank moves the check with it.
+  hindsightBankId = "hermes-agent";
+
+
+  # One-line Discord notice helper. It takes a shell EXPRESSION, not a pre-quoted
+  # literal: lib.escapeShellArg would single-quote the message and the
+  # systemd-provided $SERVICE_RESULT / $EXIT_STATUS would then be posted verbatim
+  # instead of expanding. So the caller passes a double-quoted string.
+  hermesSend = "--to \"discord:${gateNoticeChannel}\" --quiet";
+
+  # What the rollback timer runs if the post-check never reports success.
+  rollbackScript = "${./rollback-to-recorded-generation.sh}";
+
+  # Discord channel for operator-facing notices (gate bypasses, dirty switches).
+  # Same channel post-commit uses; one place to look for "something was bypassed".
+  gateNoticeChannel = "1534949397044138045";
+
+  # Post-switch verification, run as root by the rebuild oneshot. Kept as a file
+  # rather than inline so it can be tested on its own -- the three defects in the
+  # first attempt (root instead of the gateway's user, a text-grep pass test, and
+  # reading the API URL from /proc environ where it never appears) were all found
+  # by running it, not by reading it.
+  postSwitch = ./hindsight-post-switch.py;
+
   # d365foEpoch: the store hash of the d365fo-mcp binary, used to derive
   # HERMES_CONFIG_EPOCH instead of hand-incrementing a counter.
   #
@@ -563,8 +597,8 @@ in
       memory.provider = "hindsight";
       memory.hindsight = {
         mode = "cloud";
-        api_url = "http://127.0.0.1:8888";
-        bank_id = "hermes-agent";
+        api_url = hindsightApiUrl;
+        bank_id = hindsightBankId;
         recall_budget = "mid";
       };
       # Kanban: dispatch inside the gateway (default), orchestrator is the
@@ -1059,13 +1093,131 @@ in
           # Snapshot the flake into a root-owned location: Nix refuses to open
           # a git repo owned by another user, so the agent's repo
           # (/home/smolpanda) must be copied before the root switch can read it.
+          # Deploys come from COMMITS. There is no dirty-tree escape hatch: the
+          # deploy path clones HEAD, so honouring a "dirty switch" would deploy the
+          # clean commit while claiming `<sha>-dirty`, and the uncommitted edits
+          # would silently not ship. A hatch that lies is worse than no hatch --
+          # iterate by committing to a branch instead.
+          #
+          # Untracked files are ignored (--untracked-files=no): they cannot reach a
+          # clone of HEAD, so they cannot affect what is deployed, and refusing over
+          # them would block a switch for a stray scratch file.
           ExecStartPre = [
             "${pkgs.coreutils}/bin/rm -f /home/smolpanda/.hermes/rebuild-trigger"
             "${pkgs.coreutils}/bin/rm -rf /root/.hermes-rebuild-flake"
-            "${pkgs.coreutils}/bin/cp -r /home/smolpanda/nix-config /root/.hermes-rebuild-flake"
+            "${pkgs.writeShellScript "refuse-dirty-tree" ''
+              set -eu
+              # The repo is an argument so this can be exercised against a scratch
+              # clone in both directions -- a guard that cannot be tested is a guard
+              # nobody knows works. The unit calls it with no argument.
+              repo="''${1:-${hermesDir}}"
+              g() { git -c safe.directory='*' -C "$repo" "$@"; }
+              dirty="$(g status --porcelain --untracked-files=no)"
+              if [ -n "$dirty" ]; then
+                echo "REFUSING to switch a dirty working tree:"
+                printf '%s\n' "$dirty" | head -20
+                echo
+                echo "A deployed generation must come from a commit, so the running"
+                echo "system can be traced to one. Commit the change (a branch is"
+                echo "fine), then re-touch the trigger. Untracked files do not block."
+                exit 1
+              fi
+              echo "tree clean at $(g rev-parse --short HEAD)"
+            ''}"
+            # Clone the rev that was just checked, rather than copying the tree and
+            # hoping it has not changed since. `cp -r` after a `git status` is a
+            # check-then-use race: a write landing between the two puts uncommitted
+            # content into a generation the guard reported as clean. Cloning HEAD
+            # and detaching onto that exact sha makes "what was checked" and "what
+            # is deployed" the same object.
+            #
+            # -c safe.directory='*' on the clone ITSELF, not only on later commands:
+            # the source repo belongs to smolpanda and this runs as root, and git
+            # refuses a repository it considers dubiously owned -- so the ownership
+            # check has to be relaxed for the process that opens the source.
+            "${pkgs.writeShellScript "clone-checked-rev" ''
+              set -eu
+              repo="''${1:-${hermesDir}}"
+              rev="$(git -c safe.directory='*' -C "$repo" rev-parse HEAD)"
+              git -c safe.directory='*' clone --quiet --no-local --no-hardlinks "$repo" /root/.hermes-rebuild-flake
+              git -c safe.directory='*' -C /root/.hermes-rebuild-flake checkout --quiet --detach "$rev"
+              deployed="$(git -c safe.directory='*' -C /root/.hermes-rebuild-flake rev-parse HEAD)"
+              [ "$deployed" = "$rev" ] || { echo "clone-checked-rev: HEAD is $deployed, expected $rev"; exit 1; }
+              echo "deploying $deployed"
+            ''}"
             "${pkgs.coreutils}/bin/chown -R root:root /root/.hermes-rebuild-flake"
+            # ARM THE ROLLBACK before the switch can change anything.
+            #
+            # This unit IS the switch path, so without this every switch is
+            # unguarded: generations 252 and 253 both ran with no automatic way
+            # back, and the 15-minute rollback the protocol requires existed only
+            # when the agent was awake to run it by hand. Recording the generation
+            # that is live right now, then arming a timer, makes "switch back" a
+            # property of the unit instead of a thing someone remembers.
+            "${pkgs.writeShellScript "arm-rollback" ''
+              set -eu
+              mkdir -p /run/hermes-rebuild
+              readlink -f /run/current-system > /run/hermes-rebuild/rollback-target
+              date +%s > /run/hermes-rebuild/armed-at
+              cat /run/hermes-rebuild/rollback-target
+              # Pinned systemd binaries, not /run/current-system/sw/bin: this step
+              # runs immediately before the switch, and that symlink is exactly what
+              # the switch repoints. Using the pinned store paths removes the race
+              # and the "command not found" that a half-switched PATH would produce.
+              ${pkgs.systemd}/bin/systemctl stop hermes-rebuild-rollback.timer 2>/dev/null || true
+              ${pkgs.systemd}/bin/systemctl reset-failed hermes-rebuild-rollback.service 2>/dev/null || true
+              ${pkgs.systemd}/bin/systemd-run --quiet --collect --on-active=15min \
+                --unit=hermes-rebuild-rollback \
+                ${rollbackScript}
+            ''}"
           ];
-          ExecStart = "${pkgs.nixos-rebuild}/bin/nixos-rebuild switch --flake /root/.hermes-rebuild-flake#smolpanda";
+          ExecStartPost = "${pkgs.python3}/bin/python3 ${postSwitch} --expect-url ${hindsightApiUrl} --expect-bank ${hindsightBankId}";
+
+          # A FAILED SWITCH MUST BE VISIBLE. ExecStartPost only runs when ExecStart
+          # succeeds, so a switch that fails to apply would otherwise leave the
+          # rollback armed and tell nobody -- the operator would find out at the
+          # reboot. ExecStopPost runs in every terminal state (including failure) and
+          # is where the unit's own result is known, so the notice can say whether the
+          # switch failed or the check failed.
+          #
+          # ExecStopPost is used rather than OnFailure because OnFailure cannot
+          # distinguish a failed switch from a failed check, and because it fires only
+          # on failure -- this fires on success too and stays silent unless something
+          # went wrong, which keeps the "healthy switch is quiet" property.
+          ExecStopPost = "${pkgs.writeShellScript "rebuild-notify" ''
+            set -u
+            # Only speak when this run was not a clean success.
+            [ "$EXIT_STATUS" = "0" ] && [ "$SERVICE_RESULT" = "success" ] && exit 0
+            "${hermesPkg}/bin/hermes" send ${hermesSend} \
+              "**hermes-rebuild FAILED** (result=$SERVICE_RESULT, exit=$EXIT_STATUS). The rollback timer is armed and will return the previous generation unless someone confirms. journalctl -u hermes-rebuild -n 50" || true
+          ''}";
+
+          # Belt and braces: if ExecStart dies before ExecStopPost can run for any
+          # reason, OnFailure still posts.
+          OnFailure = [ "hermes-rebuild-notify.service" ];
+        };
+      };
+      # Target of hermes-rebuild's OnFailure. Separate unit so a failure notice still
+      # goes out even if the main unit's own ExecStopPost could not run.
+      hermes-rebuild-notify = {
+        description = "Post a Discord notice when hermes-rebuild fails";
+        serviceConfig = {
+          Type = "oneshot";
+          User = "root";
+          ExecStart = "${hermesPkg}/bin/hermes send ${hermesSend} \"**hermes-rebuild FAILED** (OnFailure). The rollback timer is armed; journalctl -u hermes-rebuild -n 50\" || true";
+        };
+      };
+      # Operator confirmation path. The agent writes ~/.hermes/switch-confirmed only
+      # when the operator says "ok" in Discord; this root oneshot cancels the rollback
+      # timer and writes the healthy marker. Same shape as hermes-rebuild.path because
+      # there is no sudo on this host: an unprivileged "yes" can only reach a
+      # privileged decision through a file a root unit is watching.
+      hermes-switch-confirm = {
+        description = "Confirm the switched generation and cancel its rollback timer";
+        serviceConfig = {
+          Type = "oneshot";
+          User = "root";
+          ExecStart = "${./confirm-switch.sh}";
         };
       };
       # Nightly SQLite integrity check for every Hermes state.db.
@@ -1113,6 +1265,12 @@ in
   # appear and the oneshot applies the flake as root — the agent never needs
   # sudo (its unit runs NoNewPrivileges). The service deletes the trigger
   # first so each write fires exactly one rebuild.
+  systemd.paths.hermes-switch-confirm = {
+    description = "Watch for the operator's switch confirmation";
+    wantedBy = [ "multi-user.target" ];
+    pathConfig.PathExists = "/home/smolpanda/.hermes/switch-confirmed";
+  };
+
   systemd.paths.hermes-rebuild = {
     description = "Watch for the Hermes rebuild trigger file";
     wantedBy = [ "multi-user.target" ];

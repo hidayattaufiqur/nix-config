@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Roll back to the generation that was live before the last switch.
+#
+# Armed by hermes-rebuild's ExecStartPre with --on-active=15min, and cancelled only
+# when the post-switch verification has passed AND every gateway is up AND (if the
+# operator was asked) they have answered "ok".
+#
+# Why this exists: hermes-rebuild IS the switch path on this host, so before this
+# every switch was unguarded. Generations 252 and 253 both landed with no automatic
+# way back -- the "15 minute auto-rollback" in the protocol only existed when the
+# agent was awake to run it by hand, which is not a property of the system.
+#
+# It must be safe to run when the switch actually succeeded and nobody cancelled:
+# rolling back a healthy system is worse than not rolling back, so it re-checks the
+# health marker first and refuses if the post-check has since written success.
+set -uo pipefail
+
+STATE=/run/hermes-rebuild
+TARGET_FILE="$STATE/rollback-target"
+HEALTHY="$STATE/healthy"
+LOG=/var/log/hermes-rebuild-rollback.log
+CHANNEL="${GATE_NOTICE_CHANNEL:-1534949397044138045}"
+# Absolute paths: a systemd timer gives this a minimal PATH, and the point of a
+# rollback is that it works when everything else is in an unknown state.
+HERMES=/run/current-system/sw/bin/hermes
+COREUTILS=/run/current-system/sw/bin
+# nix-env is what sets the system profile; resolve it absolutely for the same reason
+# as everything else here -- a timer gives this a minimal PATH.
+NIXENV=/run/current-system/sw/bin/nix-env
+
+say() { printf '%s %s\n' "$(/run/current-system/sw/bin/date -Is)" "$*" | tee -a "$LOG" >&2; }
+
+notify() {
+  [ -x "$HERMES" ] || return 0
+  printf '%s\n' "$1" | timeout 20 "$HERMES" send --to "discord:$CHANNEL" --quiet - \
+    >/dev/null 2>&1 || true
+}
+
+if [ -e "$HEALTHY" ]; then
+  say "post-check reported healthy since arming — refusing to roll back a working system"
+  exit 0
+fi
+
+if [ ! -s "$TARGET_FILE" ]; then
+  say "no recorded rollback target — nothing to do"
+  notify "rollback timer fired but **no target was recorded**; the switch state is unknown."
+  exit 1
+fi
+
+TARGET="$(cat "$TARGET_FILE")"
+CURRENT="$(/run/current-system/sw/bin/readlink -f /run/current-system)"
+say "rollback target $TARGET (currently $CURRENT)"
+
+if [ "$TARGET" = "$CURRENT" ]; then
+  say "already on the target generation — nothing to do"
+  exit 0
+fi
+
+# Reset the PROFILE, not just /run/current-system. switch-to-configuration rewrites
+# /run/current-system and the boot entry, but the system profile
+# (/nix/var/nix/profiles/system) is what a reboot and `nixos-rebuild --rollback`
+# resolve against. Rolling back only the runtime symlink would leave a reboot booting
+# the broken generation -- a rollback that undoes itself at the next boot is not a
+# rollback.
+say "rolling back: $CURRENT -> $TARGET"
+if ! "$NIXENV" -p /nix/var/nix/profiles/system --set "$TARGET" >>"$LOG" 2>&1; then
+  say "FAILED to set the system profile to $TARGET"
+  notify "**rollback FAILED** — could not set the system profile to \`$(basename "$TARGET")\`. A reboot would still boot the broken generation. Manual recovery needed."
+  exit 1
+fi
+say "system profile now points at $TARGET"
+
+if ! "$TARGET/bin/switch-to-configuration" switch >>"$LOG" 2>&1; then
+  say "FAILED to switch back to $TARGET — manual recovery needed"
+  notify "**rollback FAILED** — still on \`$(/run/current-system/sw/bin/basename "$CURRENT")\`, wanted \`$(/run/current-system/sw/bin/basename "$TARGET")\`. Manual recovery needed."
+  exit 1
+fi
+
+NOW="$(/run/current-system/sw/bin/readlink -f /run/current-system)"
+say "now on $NOW"
+notify "**rolled back** after a failed switch: \`$(/run/current-system/sw/bin/basename "$CURRENT")\` → \`$(/run/current-system/sw/bin/basename "$NOW")\`. Check the gateways."
+
+# Leave a trace the next run can see, and disarm the health marker so a later timer
+# cannot read a stale success from before this rollback.
+/run/current-system/sw/bin/rm -f "$HEALTHY"
+exit 0

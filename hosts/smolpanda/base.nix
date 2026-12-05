@@ -1,4 +1,4 @@
-{ pkgs, upkgs, ... }:
+{ pkgs, upkgs, cfgRev, ... }:
 
 let
   adminKeys = [
@@ -165,4 +165,16 @@ in
 
   nix.settings.experimental-features = [ "nix-command" "flakes" ];
   system.stateVersion = "25.11";
+
+  # Traceability: stamp the generation with the commit it was built from.
+  # Without this `nixos-rebuild --list-generations` shows only a timestamp and a
+  # date, so "which commit is live?" was unanswerable from the running system --
+  # the gate era proved how much that costs: the hook in /nix/store could be
+  # matched to a commit only by sha256-comparing the file against every blob in
+  # history. Read it back with:
+  #   nixos-version --configuration-revision
+  # or nix eval .#nixosConfigurations.smolpanda.config.system.configurationRevision
+  # `cfgRev` comes from flake.nix: the flake's own rev, `-dirty` when the tree has
+  # uncommitted changes, `unknown` when it is not a git checkout.
+  system.configurationRevision = cfgRev;
 }
