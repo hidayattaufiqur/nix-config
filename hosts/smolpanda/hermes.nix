@@ -1353,9 +1353,6 @@ in
   sops.templates."hermes-9router.env" = {
     content = "NINE_ROUTER_API_KEY=${config.sops.placeholder."9router-api-key"}";
   };
-  sops.secrets."hindsight-access-key" = {
-    sopsFile = ../../secrets/secrets-extra.yaml;
-  };
   # Google OAuth for the proactive calendar lane, stored as opaque single-line
   # JSON strings so nothing has to parse YAML to use them.
   #
@@ -1405,15 +1402,4 @@ in
       echo "hermes-google-oauth: $src not decrypted yet — skipping" >&2
     fi
   '';
-  sops.templates."hermes-hindsight.env" = {
-    content = ''
-      HINDSIGHT_MODE=cloud
-      HINDSIGHT_API_URL=http://127.0.0.1:8888
-      HINDSIGHT_API_KEY=${config.sops.placeholder."hindsight-access-key"}
-      HINDSIGHT_BANK_ID=hermes-agent
-      HINDSIGHT_AUTO_RECALL=true
-      HINDSIGHT_AUTO_RETAIN=true
-      HINDSIGHT_RECALL_BUDGET=mid
-    '';
-  };
 }
