@@ -251,9 +251,14 @@ def restart_and_check(unit: str, profile: str, expect_provider: bool, expect_url
     pid = unit_prop(unit, "MainPID")
     log(f"{unit} active, MainPID={pid}, since {unit_prop(unit, 'ActiveEnterTimestamp')}")
     try:
+        # Append without duplicating. The file is truncated once per switch by
+        # arm-rollback; before that it accumulated across runs, so the operator prompt
+        # listed the same units three and four times.
         STATE_RESTARTED.parent.mkdir(parents=True, exist_ok=True)
-        with STATE_RESTARTED.open("a", encoding="utf-8") as fh:
-            fh.write(unit + "\n")
+        seen = STATE_RESTARTED.read_text(encoding="utf-8").splitlines() if STATE_RESTARTED.exists() else []
+        if unit not in seen:
+            with STATE_RESTARTED.open("a", encoding="utf-8") as fh:
+                fh.write(unit + "\n")
     except OSError:
         pass
     time.sleep(SETTLE)
@@ -510,16 +515,15 @@ def cancel_timer(write_healthy_marker: bool = False, why: str = "timer cancelled
 def notify(msg: str) -> None:
     """One line to the operator channel. Best effort: never fails the switch.
 
-    Runs as ROOT, whose HOME is /root and which has no .hermes, so `hermes send` could
-    not find .env and config.yaml and died on import -- and the bare `except: pass`
-    below turned that into silence. Nothing the post-check tried to say in drill (a)
-    arrived: no FAIL, no ok prompt, no rollback notice. The env is now explicit (the
-    same profile values the recall probe uses), and a failed send is logged instead of
-    swallowed, so a broken notifier can never be invisible again.
+    HERMES_HOME is set explicitly so the profile is deterministic rather than inherited.
+    HOME is deliberately NOT overridden: root's own HOME is /root, which is correct, and
+    an earlier attempt to "fix" it here was a misdiagnosis -- the PermissionError on
+    /root/.hermes/.env that motivated it was reproduced as uid 1000, which cannot read
+    /root at all, not as root, which can. The real defect was the transport (`send ...
+    -` posts a literal hyphen), not the environment.
     """
     env = dict(os.environ)
     env.setdefault("HERMES_HOME", str(PROFILES_DIR))
-    env.setdefault("HOME", "/home/smolpanda")
     try:
         r = subprocess.run([HERMES, "send", "--to", f"discord:{NOTICE_CHANNEL}", "--quiet", msg],
                            capture_output=True, text=True, timeout=25, env=env)

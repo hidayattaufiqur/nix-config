@@ -1181,6 +1181,10 @@ in
               mkdir -p /run/hermes-rebuild
               readlink -f /run/current-system > /run/hermes-rebuild/rollback-target
               date +%s > /run/hermes-rebuild/armed-at
+              # A fresh switch starts with an empty restart list. Nothing truncated this
+              # before, and /run survives a switch, so the list grew across runs and the
+              # operator prompt named each unit two, three, then four times.
+              rm -f /run/hermes-rebuild/gateways-restarted
               cat /run/hermes-rebuild/rollback-target
               # Pinned systemd binaries, not /run/current-system/sw/bin: this step
               # runs immediately before the switch, and that symlink is exactly what
@@ -1234,9 +1238,9 @@ in
             echo "rebuild-notify: invoked (result=$SERVICE_RESULT exit=$EXIT_STATUS) at $(${pkgs.coreutils}/bin/date -Is)"
             # Only speak when this run was not a clean success.
             [ "$EXIT_STATUS" = "0" ] && [ "$SERVICE_RESULT" = "success" ] && exit 0
-            # Explicit env: this runs as root, whose HOME has no .hermes, so `hermes send`
-            # cannot find .env or config.yaml and dies on import.
-            ${pkgs.coreutils}/bin/env HOME=/home/smolpanda HERMES_HOME=/var/lib/hermes/.hermes \
+            # HERMES_HOME explicit so the profile is deterministic; HOME left alone
+            # because root's own HOME is correct and overriding it was a misdiagnosis.
+            ${pkgs.coreutils}/bin/env HERMES_HOME=/var/lib/hermes/.hermes \
               "${hermesPkg}/bin/hermes" send ${hermesSend} \
               "**hermes-rebuild FAILED** (result=$SERVICE_RESULT, exit=$EXIT_STATUS). The rollback timer is armed and will return the previous generation unless someone confirms. journalctl -u hermes-rebuild -n 50" || true
           ''}";
@@ -1257,7 +1261,7 @@ in
           ExecStart = "${pkgs.writeShellScript "rebuild-notify-onfailure" ''
             set -u
             echo "rebuild-notify-onfailure: invoked at $(${pkgs.coreutils}/bin/date -Is)"
-            ${pkgs.coreutils}/bin/env HOME=/home/smolpanda HERMES_HOME=/var/lib/hermes/.hermes \
+            ${pkgs.coreutils}/bin/env HERMES_HOME=/var/lib/hermes/.hermes \
               "${hermesPkg}/bin/hermes" send ${hermesSend} \
               "**hermes-rebuild FAILED** (OnFailure). The rollback timer is armed; journalctl -u hermes-rebuild -n 50" || true
           ''}";
