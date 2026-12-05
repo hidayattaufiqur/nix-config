@@ -1085,6 +1085,21 @@ in
         description = "Rebuild the smolpanda NixOS system from the local flake";
         wants = [ "network-online.target" ];
         after = [ "network-online.target" ];
+        # THE UNIT MUST NOT BE RESTARTED BY ITS OWN SWITCH.
+        #
+        # This unit runs `nixos-rebuild switch`, and switch-to-configuration
+        # restarts any active unit whose definition changed. When the definition
+        # changes -- as it does in the very commit that adds the rollback, the
+        # post-check and ExecStopPost -- systemd would stop this unit to restart it,
+        # killing the nixos-rebuild that is midway through applying the change. The
+        # switch would die part-applied, and the new unit that was supposed to guard
+        # it would be exactly the thing that broke it.
+        #
+        # nixos-upgrade sets both of these for the same reason; this mirrors it.
+        #   restartIfChanged = false  -> definition changes are picked up next run
+        #   X-StopOnRemoval = false   -> removing the unit does not stop a running one
+        restartIfChanged = false;
+        unitConfig.X-StopOnRemoval = false;
         serviceConfig = {
           Type = "oneshot";
           User = "root";
