@@ -932,11 +932,16 @@ for f in "${REVIEW_ORDER[@]}"; do
   fi
 
   if ! printf '%s' "$VERDICT" | grep -qiE '^[[:space:]]*ALLOW\b'; then
-    # Unparseable answer: fail closed. A gate that passes when confused is not a gate.
+    # Unparseable is not a verdict, so it fails in EVERY repo — the same rule as no
+    # verdict at all. Under the private policy this used to go through warn_or_fail
+    # and log a line, which meant a provider error page, a usage banner, a markdown
+    # fence or a truncated reply all counted as clearance: the slice was never
+    # judged, yet the commit proceeded. An answer nobody can read is not an answer.
     printf '%s\n' "$VERDICT" >&2
-    warn_or_fail "janus unparseable on part $i of $NCHUNKS" "janus returned an unexpected answer on diff part $i of $NCHUNKS (above).
-       Treating it as a block." "part $i: $VERDICT"
-    continue
+    fail "janus returned an unexpected answer on diff part $i of $NCHUNKS (above).
+       Treating it as a block: a reviewer that answered something unreadable did
+       not clear this commit. Retry, or: JANUS_GATE=off git commit ... (posts a
+       notice)."
   fi
 done
 

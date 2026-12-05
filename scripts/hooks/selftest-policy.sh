@@ -103,6 +103,11 @@ if 'CREDMARK' in staged:
     # stub answers it exactly as the real janus does when it sees a key.
     print('CREDENTIAL: an api key in a late slice')
     sys.exit(0)
+if 'GARBAGEMARK' in staged:
+    # An HTTP error page, a usage banner, a markdown fence, a truncated reply: all
+    # arrive here as text that is not a verdict. Must be refused in every repo.
+    print('<!DOCTYPE html><html><body>502 Bad Gateway</body></html>')
+    sys.exit(0)
 if 'SILENTMARK' in staged:
     # A reviewer that answered nothing. Indistinguishable from a timeout after
     # the pipe, which is the point: unverified must not be treated as clean.
@@ -479,6 +484,22 @@ PYEOF
     bad "10b refused for some other reason — check it was the credential path"
   mv "$TMP/jev-score.py.bak" "$HOOKDIR/jev-score.py"
 }
+
+# ── 14. an unreadable answer is not a verdict, in any repo.
+# Under the private policy this used to be warn_or_fail: an error page or a usage
+# banner counted as clearance for a slice nobody judged. Same rule as no verdict.
+# PII=0.30 lifts it past the speed skip so the agent is actually consulted.
+for _pol in "enigma:git@github.com:hidayattaufiqur/enigma.git" "garbage-public:"; do
+  _name="${_pol%%:*}"; _remote="${_pol#*:}"
+  r="$(newrepo "garbage-$_name" "$_remote")"
+  need_repo "$r" && {
+    fixture "$r" g.txt 'PII=0.30 GARBAGEMARK'
+    run "$r" && bad "14[$_name] unparseable reviewer answer must BLOCK" ||
+      ok "14[$_name] unparseable reviewer answer BLOCKED"
+    grep -qi 'unexpected answer' "$TMP/out" && ok "14b[$_name] refusal names the unreadable answer" ||
+      bad "14b[$_name] refused for some other reason"
+  }
+done
 
 # ── 11. CREDENTIAL is not downgraded by the private policy.
 # Under the private policy a FLAG and a BLOCK both become warnings; CREDENTIAL must
