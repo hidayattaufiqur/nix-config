@@ -150,6 +150,12 @@ in
   fonts.packages = with pkgs; [ jetbrains-mono ];
 
   # 2026-08-28: system neovim pinned to 0.12.5 (upkgs) for treesitter `main`
+  # ROLLBACK DRILL (temporary; removed by its own commit after the drill).
+  # Exists so the rollback has something observable to undo: /etc/hermes-drill must
+  # disappear when the timer fires, which proves the switch-back actually applied
+  # rather than just moving a symlink.
+  environment.etc."hermes-drill".text = "1";
+
   environment.systemPackages = (with pkgs; [
      curl
      git
