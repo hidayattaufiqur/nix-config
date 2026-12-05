@@ -1,9 +1,0 @@
-{
-  "slug": "rust_blog",
-  "type": "watch_feed",
-  "title": "Rust blog",
-  "url": "https://blog.rust-lang.org/feed.xml",
-  "keywords": [
-    "rust"
-  ]
-}
