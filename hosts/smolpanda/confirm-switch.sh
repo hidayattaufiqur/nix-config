@@ -48,6 +48,11 @@ say "operator confirmed $CURRENT (rollback target was $TARGET)"
 $COREUTILS/systemctl stop hermes-rebuild-rollback.timer || true
 $COREUTILS/systemctl reset-failed hermes-rebuild-rollback.service 2>/dev/null || true
 $COREUTILS/mkdir -p "$STATE"
-printf 'operator-ok %s\n' "$($COREUTILS/date -Is)" > "$HEALTHY"
+# The marker carries the GENERATION it confirms, not just a timestamp. A bare
+# "operator-ok <time>" cannot answer the only question the rollback asks -- "is the
+# generation that is live now the one somebody confirmed?" -- so a marker left over from
+# an earlier switch silently disarmed the next unconfirmed rollback. Format: two fields,
+# generation then timestamp. Anything unreadable is treated as NOT healthy.
+printf '%s %s\n' "$CURRENT" "$($COREUTILS/date -Is)" > "$HEALTHY"
 $COREUTILS/rm -f /home/smolpanda/.hermes/switch-needs-ok
 say "timer cancelled; healthy marker written"

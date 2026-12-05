@@ -485,8 +485,16 @@ def write_healthy(why: str) -> None:
     """Mark the current generation confirmed. Only called when the timer is cancelled."""
     try:
         HEALTHY.parent.mkdir(parents=True, exist_ok=True)
-        HEALTHY.write_text(f"{why} {time.strftime('%Y-%m-%dT%H:%M:%S')}\n", encoding="utf-8")
-        log(f"healthy marker written ({why})")
+        # Stamp the GENERATION confirmed, not just the reason: the rollback compares it
+        # against the live generation and refuses only on a match. A timestamp alone
+        # cannot tell "this generation was confirmed" from "some generation once was".
+        gen = subprocess.run(["/run/current-system/sw/bin/readlink", "-f", "/run/current-system"],
+                             capture_output=True, text=True, timeout=10).stdout.strip()
+        if not gen:
+            log("WARN could not resolve the current generation; not writing a healthy marker")
+            return
+        HEALTHY.write_text(f"{gen} {time.strftime('%Y-%m-%dT%H:%M:%S')} {why}\n", encoding="utf-8")
+        log(f"healthy marker written for {gen} ({why})")
     except OSError as e:
         log(f"WARN could not write healthy marker: {e}")
 

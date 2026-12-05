@@ -59,16 +59,33 @@ NIXENV=/run/current-system/sw/bin/nix-env
 # only situation it ever runs in.
 # Every tool the rollback needs, checked by USE rather than by name: a missing
 # binary here is the exact failure that made the 17:05 rollback a no-op.
-for tool in cat readlink date rm basename printf tee; do
+for tool in cat readlink date rm basename printf tee cut; do
   [ -x "$COREUTILS/$tool" ] || { "$COREUTILS/printf" 'rollback: MISSING %s at %s\n' "$tool" "$COREUTILS/$tool" >&2; exit 1; }
 done
 [ -x "$NIXENV" ] || { "$COREUTILS/printf" 'rollback: MISSING nix-env at %s\n' "$NIXENV" >&2; exit 1; }
 
 if [ "$DRY_RUN" = yes ]; then
-  "$COREUTILS/printf" 'rollback dry-run OK: %s tools present, interpreter works\n' 7
-  "$COREUTILS/printf" 'rollback dry-run: target file %s %s, healthy marker %s\n' \
-    "$TARGET_FILE" "$([ -s "$TARGET_FILE" ] && echo present || echo absent)" \
+  n=0
+  for tool in cat readlink date rm basename printf tee cut; do n=$((n+1)); done
+  "$COREUTILS/printf" 'rollback dry-run OK: %s tools present, interpreter works\n' "$n"
+  "$COREUTILS/printf" 'rollback dry-run: target file %s, healthy marker %s\n' \
+    "$([ -s "$TARGET_FILE" ] && echo present || echo absent)" \
     "$([ -e "$HEALTHY" ] && echo present || echo absent)"
+  # Report the decision the guard WILL make, without acting on it. This is what makes
+  # the dry-run worth running: it answers "would silence roll back?" before the timer
+  # has to find out.
+  LIVE_DRY="$("$COREUTILS/readlink" -f /run/current-system)"
+  if [ -e "$HEALTHY" ]; then
+    STAMP_DRY="$("$COREUTILS/cut" -d' ' -f1 "$HEALTHY" 2>/dev/null || true)"
+    case "$STAMP_DRY" in
+      /nix/store/*) [ "$STAMP_DRY" = "$LIVE_DRY" ] \
+        && "$COREUTILS/printf" 'rollback dry-run: healthy names the LIVE generation -> would REFUSE\n' \
+        || "$COREUTILS/printf" 'rollback dry-run: healthy names %s, live is %s -> would ROLL BACK\n' "$STAMP_DRY" "$LIVE_DRY" ;;
+      *) "$COREUTILS/printf" 'rollback dry-run: healthy not in generation format ("%s") -> would ROLL BACK\n' "${STAMP_DRY:-empty}" ;;
+    esac
+  else
+    "$COREUTILS/printf" 'rollback dry-run: no healthy marker -> would ROLL BACK\n'
+  fi
   exit 0
 fi
 
@@ -89,9 +106,31 @@ notify() {
     >>"$LOG" 2>&1 || "$COREUTILS/printf" 'notify FAILED: %s\n' "$1" >>"$LOG"
 }
 
+# Refuse ONLY if the marker names the generation that is live right now. Every other
+# case fails TOWARD rolling back:
+#   missing            -> nothing confirmed this generation
+#   old format         -> "operator-ok <time>", no generation, so it confirms nothing
+#   unreadable/garbled -> cannot establish that this generation was confirmed
+# The previous version refused on mere existence, so a marker left over from an earlier
+# switch disarmed the next unconfirmed rollback -- an unverified generation could become
+# permanent by inaction, which is the exact failure this whole mechanism exists to stop.
+LIVE="$("$COREUTILS/readlink" -f /run/current-system)"
 if [ -e "$HEALTHY" ]; then
-  say "post-check reported healthy since arming — refusing to roll back a working system"
-  exit 0
+  STAMP="$("$COREUTILS/cut" -d' ' -f1 "$HEALTHY" 2>/dev/null || true)"
+  case "$STAMP" in
+    /nix/store/*)
+      if [ "$STAMP" = "$LIVE" ]; then
+        say "healthy marker names the live generation ($STAMP) — this switch was confirmed; refusing to roll back"
+        exit 0
+      fi
+      say "healthy marker names $STAMP but live is $LIVE — a DIFFERENT switch was confirmed; rolling back"
+      ;;
+    *)
+      say "healthy marker is not in generation format (\"${STAMP:-empty}\") — treating as NOT confirmed; rolling back"
+      ;;
+  esac
+else
+  say "no healthy marker — nothing confirmed this generation; rolling back"
 fi
 
 if [ ! -s "$TARGET_FILE" ]; then
