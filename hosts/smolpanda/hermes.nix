@@ -1100,6 +1100,13 @@ in
         #   X-StopOnRemoval = false   -> removing the unit does not stop a running one
         restartIfChanged = false;
         unitConfig.X-StopOnRemoval = false;
+        # Belt and braces for a failed switch: OnFailure still posts if ExecStopPost
+        # cannot run. It is a [Unit] key -- putting it in serviceConfig makes systemd
+        # log "Unknown key 'OnFailure' in section [Service], ignoring", and because the
+        # unit then has no recognised start command it refuses to load at all
+        # ("Service has no ExecStart="). That is how the first drill attempt failed
+        # silently: the path unit could not even queue the job.
+        unitConfig.OnFailure = [ "hermes-rebuild-notify.service" ];
         serviceConfig = {
           Type = "oneshot";
           User = "root";
@@ -1186,6 +1193,7 @@ in
                 ${rollbackScript}
             ''}"
           ];
+          ExecStart = "${pkgs.nixos-rebuild}/bin/nixos-rebuild switch --flake /root/.hermes-rebuild-flake#smolpanda";
           ExecStartPost = "${pkgs.python3}/bin/python3 ${postSwitch} --expect-url ${hindsightApiUrl} --expect-bank ${hindsightBankId}";
 
           # A FAILED SWITCH MUST BE VISIBLE. ExecStartPost only runs when ExecStart
@@ -1207,9 +1215,6 @@ in
               "**hermes-rebuild FAILED** (result=$SERVICE_RESULT, exit=$EXIT_STATUS). The rollback timer is armed and will return the previous generation unless someone confirms. journalctl -u hermes-rebuild -n 50" || true
           ''}";
 
-          # Belt and braces: if ExecStart dies before ExecStopPost can run for any
-          # reason, OnFailure still posts.
-          OnFailure = [ "hermes-rebuild-notify.service" ];
         };
       };
       # Target of hermes-rebuild's OnFailure. Separate unit so a failure notice still
