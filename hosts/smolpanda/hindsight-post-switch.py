@@ -500,12 +500,25 @@ def cancel_timer(write_healthy_marker: bool = False, why: str = "timer cancelled
 
 
 def notify(msg: str) -> None:
-    """One line to the operator channel. Best effort: never fails the switch."""
+    """One line to the operator channel. Best effort: never fails the switch.
+
+    Runs as ROOT, whose HOME is /root and which has no .hermes, so `hermes send` could
+    not find .env and config.yaml and died on import -- and the bare `except: pass`
+    below turned that into silence. Nothing the post-check tried to say in drill (a)
+    arrived: no FAIL, no ok prompt, no rollback notice. The env is now explicit (the
+    same profile values the recall probe uses), and a failed send is logged instead of
+    swallowed, so a broken notifier can never be invisible again.
+    """
+    env = dict(os.environ)
+    env.setdefault("HERMES_HOME", str(PROFILES_DIR))
+    env.setdefault("HOME", "/home/smolpanda")
     try:
-        subprocess.run([HERMES, "send", "--to", f"discord:{NOTICE_CHANNEL}", "--quiet", msg],
-                       capture_output=True, text=True, timeout=25)
-    except Exception:  # noqa: BLE001
-        pass
+        r = subprocess.run([HERMES, "send", "--to", f"discord:{NOTICE_CHANNEL}", "--quiet", msg],
+                           capture_output=True, text=True, timeout=25, env=env)
+        if r.returncode != 0:
+            log(f"notify FAILED rc={r.returncode}: {(r.stderr or r.stdout).strip()[:300]}")
+    except Exception as e:  # noqa: BLE001
+        log(f"notify FAILED: {e}")
 
 
 # WITHOUT THIS the module is a library nobody calls: `python3 script.py` defines main()

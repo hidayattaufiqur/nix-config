@@ -1231,10 +1231,13 @@ in
             # trace, so "did ExecStopPost run?" could not be answered after the 16:17
             # failure -- absence of output is indistinguishable from absence of the
             # process. One line to the journal makes the hook auditable.
-            echo "rebuild-notify: invoked (result=$SERVICE_RESULT exit=$EXIT_STATUS) at $(date -Is)"
+            echo "rebuild-notify: invoked (result=$SERVICE_RESULT exit=$EXIT_STATUS) at $(${pkgs.coreutils}/bin/date -Is)"
             # Only speak when this run was not a clean success.
             [ "$EXIT_STATUS" = "0" ] && [ "$SERVICE_RESULT" = "success" ] && exit 0
-            "${hermesPkg}/bin/hermes" send ${hermesSend} \
+            # Explicit env: this runs as root, whose HOME has no .hermes, so `hermes send`
+            # cannot find .env or config.yaml and dies on import.
+            ${pkgs.coreutils}/bin/env HOME=/home/smolpanda HERMES_HOME=/var/lib/hermes/.hermes \
+              "${hermesPkg}/bin/hermes" send ${hermesSend} \
               "**hermes-rebuild FAILED** (result=$SERVICE_RESULT, exit=$EXIT_STATUS). The rollback timer is armed and will return the previous generation unless someone confirms. journalctl -u hermes-rebuild -n 50" || true
           ''}";
 
@@ -1253,8 +1256,9 @@ in
           # shell wrapper is load-bearing, not decoration.
           ExecStart = "${pkgs.writeShellScript "rebuild-notify-onfailure" ''
             set -u
-            echo "rebuild-notify-onfailure: invoked at $(date -Is)"
-            "${hermesPkg}/bin/hermes" send ${hermesSend} \
+            echo "rebuild-notify-onfailure: invoked at $(${pkgs.coreutils}/bin/date -Is)"
+            ${pkgs.coreutils}/bin/env HOME=/home/smolpanda HERMES_HOME=/var/lib/hermes/.hermes \
+              "${hermesPkg}/bin/hermes" send ${hermesSend} \
               "**hermes-rebuild FAILED** (OnFailure). The rollback timer is armed; journalctl -u hermes-rebuild -n 50" || true
           ''}";
         };

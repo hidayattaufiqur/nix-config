@@ -76,8 +76,17 @@ say() { "$COREUTILS/printf" '%s %s\n' "$("$COREUTILS/date" -Is)" "$*" | "$COREUT
 
 notify() {
   [ -x "$HERMES" ] || return 0
-  printf '%s\n' "$1" | timeout 20 "$HERMES" send --to "discord:$CHANNEL" --quiet - \
-    >/dev/null 2>&1 || true
+  # The message is a POSITIONAL argument, not stdin: `hermes send --quiet -` sends the
+  # literal string "-" (rc 0, invisible). That is why the 18:14 rollback posted nothing.
+  # No "-" and no pipe -- and the result is logged, so a failed send can never again
+  # disappear without a trace.
+  # HOME and HERMES_HOME are explicit because this runs as ROOT: root's HOME has no
+  # .hermes, so `hermes send` cannot find .env or config.yaml and dies on import. That
+  # was the second reason the 18:14 rollback posted nothing -- the first being the
+  # literal "-" this replaces.
+  "$COREUTILS/env" HOME=/home/smolpanda HERMES_HOME=/var/lib/hermes/.hermes \
+    "$COREUTILS/timeout" 25 "$HERMES" send --to "discord:$CHANNEL" --quiet "$1" \
+    >>"$LOG" 2>&1 || "$COREUTILS/printf" 'notify FAILED: %s\n' "$1" >>"$LOG"
 }
 
 if [ -e "$HEALTHY" ]; then
