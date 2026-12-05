@@ -1,4 +1,4 @@
-{ config, lib, pkgs, gws-cli, ... }:
+{ config, lib, pkgs, gws-cli, enigma, ... }:
 
 # ── Proactive watchers ───────────────────────────────────────────────────────
 # Deterministic polling, LLM triage. The checkers are plain Python that print
@@ -20,6 +20,9 @@
 let
   role = config.services.server-role;
   watchersDir = "/var/lib/hermes/watchers";
+  # Same source of truth as hermes.nix: harness content comes from enigma, never from a
+  # copy in this repo. The flake passes `enigma` in specialArgs.
+  harness = "${enigma}/hermes";
   binDir = "${watchersDir}/bin";
   feedDir = "${watchersDir}/feeds.d";
   secretFile = "${watchersDir}/webhook-secret";
@@ -46,7 +49,7 @@ let
         lines. If nothing survives the checks, reply exactly NO_REPLY.
 
         --- COPY CONTRACT (authoritative, from the proactive-copy skill) ---
-        ${builtins.readFile ./watchers/proactive-copy/SKILL.md}
+        ${builtins.readFile "${harness}/skills-nix/proactive-copy/SKILL.md"}
         (Who he is arrives at the top of the batch at runtime from
         $HERMES_HOME/context/me-digest.md. It is not inlined here: the repo is
         public and personal data must not be committed.)
@@ -119,7 +122,7 @@ let
         reply exactly NO_REPLY.
 
         --- COPY CONTRACT (authoritative, from the proactive-copy skill) ---
-        ${builtins.readFile ./watchers/proactive-copy/SKILL.md}
+        ${builtins.readFile "${harness}/skills-nix/proactive-copy/SKILL.md"}
         (Who he is arrives at the top of the batch at runtime from
         $HERMES_HOME/context/me-digest.md. It is not inlined here: the repo is
         public and personal data must not be committed.)
@@ -239,14 +242,14 @@ in
   system.activationScripts.hermes-watchers = lib.stringAfter [ "users" ] ''
     dest="${binDir}"
     mkdir -p "$dest"
-    install -o ${role.user} -g users -m 0660 -D ${./watchers/watcher_core.py} "$dest/watcher_core.py"
-    install -o ${role.user} -g users -m 0660 -D ${./watchers/check_deadlines.py} "$dest/check_deadlines.py"
-    install -o ${role.user} -g users -m 0660 -D ${./watchers/check_gcal.py} "$dest/check_gcal.py"
-    install -o ${role.user} -g users -m 0660 -D ${./watchers/check_radar.py} "$dest/check_radar.py"
-    install -o ${role.user} -g users -m 0660 -D ${./watchers/check_briefing.py} "$dest/check_briefing.py"
-    install -o ${role.user} -g users -m 0660 -D ${./watchers/check_horizon.py} "$dest/check_horizon.py"
-    install -o ${role.user} -g users -m 0660 -D ${./watchers/proactive_batch.py} "$dest/proactive_batch.py"
-    install -o ${role.user} -g users -m 0660 -D ${./watchers/brief_run.py} "$dest/brief_run.py"
+    install -o ${role.user} -g users -m 0660 -D ${harness}/scripts/nix-installed/watcher_core.py "$dest/watcher_core.py"
+    install -o ${role.user} -g users -m 0660 -D ${harness}/scripts/nix-installed/check_deadlines.py "$dest/check_deadlines.py"
+    install -o ${role.user} -g users -m 0660 -D ${harness}/scripts/nix-installed/check_gcal.py "$dest/check_gcal.py"
+    install -o ${role.user} -g users -m 0660 -D ${harness}/scripts/nix-installed/check_radar.py "$dest/check_radar.py"
+    install -o ${role.user} -g users -m 0660 -D ${harness}/scripts/nix-installed/check_briefing.py "$dest/check_briefing.py"
+    install -o ${role.user} -g users -m 0660 -D ${harness}/scripts/nix-installed/check_horizon.py "$dest/check_horizon.py"
+    install -o ${role.user} -g users -m 0660 -D ${harness}/scripts/nix-installed/proactive_batch.py "$dest/proactive_batch.py"
+    install -o ${role.user} -g users -m 0660 -D ${harness}/scripts/nix-installed/brief_run.py "$dest/brief_run.py"
 
     # Personal context (his model, curated deadlines) lives here. The flake creates
     # the directory and nothing else: the repo is public, so no personal data is
@@ -262,9 +265,9 @@ in
     # renamed or deleted feed would otherwise keep reporting from a stale file.
     for f in "$fdest"/*.json; do
       [ -e "$f" ] || continue
-      [ -e "${./watchers/feeds.d}/$(basename "$f")" ] || rm -f "$f"
+      [ -e "${harness}/feeds/$(basename "$f")" ] || rm -f "$f"
     done
-    for f in ${./watchers/feeds.d}/*.json; do
+    for f in ${harness}/feeds/*.json; do
       install -o ${role.user} -g users -m 0660 -D "$f" "$fdest/$(basename "$f")"
     done
 
@@ -273,13 +276,13 @@ in
     # longer exists — the batch would then run with no instructions at all.
     sk="/var/lib/hermes/.hermes/skills/productivity/proactive-wire"
     mkdir -p "$sk"
-    install -o ${role.user} -g users -m 0660 -D ${./watchers/proactive-wire/SKILL.md} "$sk/SKILL.md"
+    install -o ${role.user} -g users -m 0660 -D ${harness}/skills-nix/proactive-wire/SKILL.md "$sk/SKILL.md"
 
     # The voice half. Separate skill so a copy tweak never risks the triage
     # rules (and vice versa) — the route loads both on every batch.
     ck="/var/lib/hermes/.hermes/skills/productivity/proactive-copy"
     mkdir -p "$ck"
-    install -o ${role.user} -g users -m 0660 -D ${./watchers/proactive-copy/SKILL.md} "$ck/SKILL.md"
+    install -o ${role.user} -g users -m 0660 -D ${harness}/skills-nix/proactive-copy/SKILL.md "$ck/SKILL.md"
 
     # 3-line reflex in the gateway's working directory — the only path AGENTS.md
     # is discovered from here (hermes-work is not a git repo, so the merged
@@ -287,7 +290,7 @@ in
     # only write when the file is absent or already ours.
     AGENTS="${config.services.hermes-agent.workingDirectory}/AGENTS.md"
     if [ ! -e "$AGENTS" ] || ${pkgs.gnugrep}/bin/grep -q 'generated by hosts/smolpanda/watchers.nix' "$AGENTS"; then
-      install -o ${role.user} -g users -m 0660 -D ${./watchers/AGENTS-proactive.md} "$AGENTS"
+      install -o ${role.user} -g users -m 0660 -D ${harness}/instructions/AGENTS-proactive.md "$AGENTS"
     else
       echo "watchers: $AGENTS exists and is not flake-owned — leaving it alone" >&2
     fi

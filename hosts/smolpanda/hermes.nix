@@ -1,8 +1,17 @@
-{ config, lib, pkgs, upkgs, d365fo-mcp, ... }:
+{ config, lib, pkgs, upkgs, d365fo-mcp, enigma, ... }:
 
 let
   # The flake checkout the rebuild unit copies and switches. Named, not repeated.
   hermesDir = "/home/smolpanda/nix-config";
+
+  # THE HARNESS SOURCE OF TRUTH. Every file this host installs as harness content --
+  # personas, instructions, nix-owned skills, watcher scripts, feeds -- is read from the
+  # enigma flake input, not from a copy in this repo. One binding so there is one place
+  # to change if the layout moves, and so a stray `./file` reference is easy to spot.
+  #
+  # This is why the rebuild must FETCH: the input is git+ssh with a read-only key, so a
+  # switch deploys a committed, fetched revision rather than a local working copy.
+  harness = "${enigma}/hermes";
 
   # The Hindsight endpoint, defined once. The gateway config and the post-switch
   # verifier both read it from here, so "what the option says" and "what the check
@@ -96,9 +105,9 @@ let
   # never restarted the default gateway — the exact silent-stale-SOUL failure this
   # epoch exists to prevent. It installs to both the default and pandr profiles.
   soulEpoch = builtins.substring 0 8 (builtins.hashString "sha256"
-    (builtins.readFile ./atlas-SOUL.md
-     + builtins.readFile ./dossier-SOUL.md
-     + builtins.readFile ./default-SOUL.md));
+    (builtins.readFile "${harness}/personas/atlas-SOUL.md"
+     + builtins.readFile "${harness}/personas/dossier-SOUL.md"
+     + builtins.readFile "${harness}/personas/default-SOUL.md"));
 
   # researchSourcesEpoch: hash of the rsrc SKILL.md, for the same reason as
   # soulEpoch above. Adding a PACKAGE bumps no epoch, so without this a switch
@@ -759,14 +768,14 @@ in
   # it on every switch, and the epoch bump above restarts the gateway).
   # Content = the shared Hindsight policy + the D365FO evidence-first steer.
   system.activationScripts.hermes-atlas-soul = lib.stringAfter [ "users" ] ''
-    install -o smolpanda -g users -m 0660 -D ${./atlas-SOUL.md} /var/lib/hermes/.hermes/profiles/atlas/SOUL.md
+    install -o smolpanda -g users -m 0660 -D ${harness}/personas/atlas-SOUL.md /var/lib/hermes/.hermes/profiles/atlas/SOUL.md
   '';
 
   # Dossier's SOUL.md was hand-written in the profile dir and unmanaged until
   # now (2026-10-10); hosts/smolpanda/dossier-SOUL.md is its current content
   # plus the jev steer, so the flake OWNS it from here on.
   system.activationScripts.hermes-dossier-soul = lib.stringAfter [ "users" ] ''
-    install -o smolpanda -g users -m 0660 -D ${./dossier-SOUL.md} /var/lib/hermes/.hermes/profiles/dossier/SOUL.md
+    install -o smolpanda -g users -m 0660 -D ${harness}/personas/dossier-SOUL.md /var/lib/hermes/.hermes/profiles/dossier/SOUL.md
   '';
 
   # ── jev-gate plugin install ──────────────────────────────────────────────
@@ -897,21 +906,21 @@ in
   system.activationScripts.hermes-quota-scripts = lib.stringAfter [ "users" ] ''
     dest="/var/lib/hermes/.hermes/scripts"
     mkdir -p "$dest"
-    install -o smolpanda -g users -m 0660 -D ${./quota/quota_snapshot.py} "$dest/quota_snapshot.py"
-    install -o smolpanda -g users -m 0660 -D ${./quota/render_report.py} "$dest/render_report.py"
-    install -o smolpanda -g users -m 0660 -D ${./quota/timesheet_card.py} "$dest/timesheet_card.py"
-    install -o smolpanda -g users -m 0770 -D ${./quota/quota_watch.sh} "$dest/quota_watch.sh"
-    install -o smolpanda -g users -m 0770 -D ${./quota/quota_digest.sh} "$dest/quota_digest.sh"
-    install -o smolpanda -g users -m 0770 -D ${./quota/usage_digest.sh} "$dest/usage_digest.sh"
-    install -o smolpanda -g users -m 0770 -D ${./quota/timesheet_digest.sh} "$dest/timesheet_digest.sh"
+    install -o smolpanda -g users -m 0660 -D ${harness}/scripts/nix-installed/quota_snapshot.py "$dest/quota_snapshot.py"
+    install -o smolpanda -g users -m 0660 -D ${harness}/scripts/nix-installed/render_report.py "$dest/render_report.py"
+    install -o smolpanda -g users -m 0660 -D ${harness}/scripts/nix-installed/timesheet_card.py "$dest/timesheet_card.py"
+    install -o smolpanda -g users -m 0770 -D ${harness}/scripts/nix-installed/quota_watch.sh "$dest/quota_watch.sh"
+    install -o smolpanda -g users -m 0770 -D ${harness}/scripts/nix-installed/quota_digest.sh "$dest/quota_digest.sh"
+    install -o smolpanda -g users -m 0770 -D ${harness}/scripts/nix-installed/usage_digest.sh "$dest/usage_digest.sh"
+    install -o smolpanda -g users -m 0770 -D ${harness}/scripts/nix-installed/timesheet_digest.sh "$dest/timesheet_digest.sh"
     # Weekly card chain. These were hand-managed until 2026-12-04, which is how
     # weekly_digest.sh ended up calling a `weekly` renderer kind that did not
     # exist: the wrapper was editable, the renderer was not, and nothing compared
     # them. Installing all four makes that class of drift impossible.
-    install -o smolpanda -g users -m 0660 -D ${./quota/weekly_card.py} "$dest/weekly_card.py"
-    install -o smolpanda -g users -m 0660 -D ${./quota/gcal_meetings.py} "$dest/gcal_meetings.py"
-    install -o smolpanda -g users -m 0660 -D ${./quota/weekly_work_report_ods.py} "$dest/weekly_work_report_ods.py"
-    install -o smolpanda -g users -m 0770 -D ${./quota/weekly_digest.sh} "$dest/weekly_digest.sh"
+    install -o smolpanda -g users -m 0660 -D ${harness}/scripts/nix-installed/weekly_card.py "$dest/weekly_card.py"
+    install -o smolpanda -g users -m 0660 -D ${harness}/scripts/nix-installed/gcal_meetings.py "$dest/gcal_meetings.py"
+    install -o smolpanda -g users -m 0660 -D ${harness}/scripts/nix-installed/weekly_work_report_ods.py "$dest/weekly_work_report_ods.py"
+    install -o smolpanda -g users -m 0770 -D ${harness}/scripts/nix-installed/weekly_digest.sh "$dest/weekly_digest.sh"
   '';
 
   # ── Default (mastermind) + pandr SOUL: one source, two installs ──────────
@@ -926,8 +935,8 @@ in
   # profile dirs (activation overwrites them; the epoch bump restarts the
   # default gateway so the new content is read).
   system.activationScripts.hermes-default-soul = lib.stringAfter [ "users" ] ''
-    install -o smolpanda -g users -m 0660 -D ${./default-SOUL.md} /var/lib/hermes/.hermes/SOUL.md
-    install -o smolpanda -g users -m 0660 -D ${./default-SOUL.md} /var/lib/hermes/.hermes/profiles/pandr/SOUL.md
+    install -o smolpanda -g users -m 0660 -D ${harness}/personas/default-SOUL.md /var/lib/hermes/.hermes/SOUL.md
+    install -o smolpanda -g users -m 0660 -D ${harness}/personas/default-SOUL.md /var/lib/hermes/.hermes/profiles/pandr/SOUL.md
   '';
 
   # Run with full access to the smolpanda home so Hermes can drive the user's
