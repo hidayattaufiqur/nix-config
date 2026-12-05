@@ -43,6 +43,23 @@
         "type": "github"
       }
     },
+    "enigma": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796462523,
+        "narHash": "sha256-VECvF5h6zqTsnCpg7gcInO4wPCLejZwLNPe3xiDMCD8=",
+        "ref": "main",
+        "rev": "614e9d216f1306e726cd2847bbe56c3e9492de14",
+        "revCount": 24,
+        "type": "git",
+        "url": "ssh://git@enigma-read/hidayattaufiqur/enigma"
+      },
+      "original": {
+        "ref": "main",
+        "type": "git",
+        "url": "ssh://git@enigma-read/hidayattaufiqur/enigma"
+      }
+    },
     "flake-parts": {
       "inputs": {
         "nixpkgs-lib": [
@@ -354,6 +371,7 @@
       "inputs": {
         "d365fo-mcp": "d365fo-mcp",
         "disko": "disko",
+        "enigma": "enigma",
         "flake-utils": "flake-utils",
         "gws-cli": "gws-cli",
         "hermes-agent": "hermes-agent",

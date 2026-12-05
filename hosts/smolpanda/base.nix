@@ -1,4 +1,4 @@
-{ pkgs, upkgs, cfgRev, ... }:
+{ pkgs, upkgs, cfgRev, enigma, ... }:
 
 let
   adminKeys = [
@@ -150,6 +150,53 @@ in
   fonts.packages = with pkgs; [ jetbrains-mono ];
 
   # 2026-08-28: system neovim pinned to 0.12.5 (upkgs) for treesitter `main`
+  # --- enigma read-only fetch, as ROOT -------------------------------------------
+  # Root has no ~/.ssh and no github host key, so a bare `git+ssh` fetch from a
+  # systemd unit either fails with "Host key verification failed" or -- worse, with a
+  # TTY -- blocks on an interactive prompt. Both are unacceptable in a deploy path.
+  #
+  # Host key pinned declaratively, so root inherits a real trust anchor instead of
+  # relying on accept-new or a per-repo known_hosts file.
+  programs.ssh.knownHosts."github.com" = {
+    hostNames = [ "github.com" "ssh.github.com" ];
+    publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+  };
+
+  # A dedicated alias for the read-only key. The alias exists so the key path comes
+  # from sops rather than from a home directory root does not have, and so
+  # IdentityFile is unambiguous: libgit2 does not reliably honour GIT_SSH_COMMAND,
+  # but it does read ssh_config through the system ssh.
+  programs.ssh.extraConfig = ''
+    Host enigma-read
+      HostName github.com
+      User git
+      IdentityFile /run/secrets/enigma-read-key
+      IdentitiesOnly yes
+      StrictHostKeyChecking yes
+      BatchMode yes
+  '';
+
+  # The read-only deploy key, root-owned and unreadable by anyone else. Fetching the
+  # harness source must never need the agent's write-capable deploy key.
+  sops.secrets."enigma-read-key" = {
+    sopsFile = ../../secrets/secrets-extra.yaml;
+    key = "enigma_read_key";
+    owner = "root";
+    group = "root";
+    mode = "0400";
+  };
+
+  # Force the enigma input into the system closure. Without this the input is a lock
+  # entry nobody reads: nix would never resolve it during a rebuild, the sandboxed
+  # builder could not reach the network to fetch it even if it did, and a fetch
+  # failure would be invisible until something finally consumed it.
+  #
+  # Referencing it in environment.etc guarantees the source is realised as part of
+  # the system derivation, so a rebuild FAILS if the read-only key, the ssh alias or
+  # the pinned host key is wrong. The path is recorded rather than its contents so
+  # the whole harness does not land in /etc.
+  environment.etc."enigma-source".text = toString enigma;
+
   # ROLLBACK DRILL (temporary; removed by its own commit after the drill).
   # Exists so the rollback has something observable to undo: /etc/hermes-drill must
   # disappear when the timer fires, which proves the switch-back actually applied

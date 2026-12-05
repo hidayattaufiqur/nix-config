@@ -61,6 +61,17 @@ inputs = {
   # upstream cache was built against, and following ours would turn a cache hit
   # into a 20-minute Rust build.
   gws-cli.url = "github:googleworkspace/cli";
+  # enigma: the Hermes harness source of truth. Pinned to main, nothing consumes it
+  # yet -- the point of the input is that root must FETCH it during a rebuild, which
+  # is the only honest test of the read-only key and the ssh alias that uses it.
+  # git+ssh, not git+file: a local path would let an unpushed commit be deployed and
+  # would prove nothing about the key. The alias (not github.com directly) is what
+  # supplies the sops key path, because nix's libgit2 does not reliably honour
+  # GIT_SSH_COMMAND.
+  enigma = {
+    url = "git+ssh://git@enigma-read/hidayattaufiqur/enigma?ref=main";
+    flake = false;
+  };
   sops-nix.url = "github:Mic92/sops-nix";
   # do NOT set inputs.nixpkgs.follows — let sops-nix use its own nixpkgs
   # (needs buildGo125Module, not available in 24.11)
@@ -127,7 +138,7 @@ outputs = { self, home-manager, nixpkgs, nixpkgs-unstable, nixpkgs-6e99f2a2, dis
       if self ? rev then self.rev
       else if self ? dirtyRev then self.dirtyRev
       else "unknown";
-    specialArgs = { inherit pkgs upkgs pinnedPkgs cfgRev; } // { inherit d365fo-mcp jev-mcp gws-cli; };
+    specialArgs = { inherit pkgs upkgs pinnedPkgs cfgRev; enigma = inputs.enigma; } // { inherit d365fo-mcp jev-mcp gws-cli; };
 
     # Build sops-install-secrets using nixpkgs-unstable (has buildGo125Module).
     # The system nixpkgs (24.11) only ships up to buildGo124Module, so we
