@@ -65,6 +65,8 @@ RECALL_QUERY = "commit gate policy"
 # A handful of results is the pass bar: 0 means the provider answered with nothing,
 # which is what a wrong key, wrong bank or unreachable server all look like.
 MIN_RESULTS = 1
+# A rotation restarts the container on the same switch; this is how long to wait for it.
+SERVER_WAIT = 60
 
 
 def log(msg: str) -> None:
@@ -185,6 +187,32 @@ def _api_key() -> str:
             if line.startswith("HINDSIGHT_API_KEY="):
                 return line.split("=", 1)[1].strip()
     return ""
+
+
+def wait_for_server(url: str, timeout: int = 0) -> bool:
+    """Poll /health until the Hindsight API answers, or give up.
+
+    Only waits when there is something to wait for: a container restart is the case that
+    needs it, and polling costs 1s per attempt. Returns True once /health answers 200.
+    """
+    import urllib.error
+    import urllib.request
+
+    limit = timeout or SERVER_WAIT
+    deadline = time.time() + limit
+    attempt = 0
+    while time.time() < deadline:
+        attempt += 1
+        try:
+            with urllib.request.urlopen(f"{url.rstrip('/')}/health", timeout=5) as r:
+                if r.status == 200:
+                    if attempt > 1:
+                        log(f"Hindsight at {url} ready after {attempt} attempts")
+                    return True
+        except (urllib.error.URLError, OSError):
+            pass
+        time.sleep(1)
+    return False
 
 
 def recall(url: str, bank: str) -> tuple[int, int, str]:
@@ -311,6 +339,18 @@ def restart_and_check(unit: str, profile: str, expect_provider: bool, expect_url
         log(f"FAIL api_url resolves to {got} ({source}), Nix option says {expect_url}")
         return False
     log(f"OK   api_url {got} from {source} (Nix option: {expect_url or 'not passed'})")
+
+    # WAIT FOR THE SERVER BEFORE PROBING. A rotation restarts hindsight.service on the
+    # same switch (its template declares restartUnits), so the probe can arrive while
+    # the container is still coming up and see connection-refused. That is exactly what
+    # happened on 2026-12-05 at 22:43:27: recall returned 0 with [Errno 111] Connection
+    # refused while the container had been up only a few seconds, the post-check gave up
+    # at the first gateway, and the switch was reported FAILED even though both keys
+    # behaved correctly minutes later. The check was right about the symptom and wrong
+    # about the cause.
+    if not wait_for_server(got):
+        log(f"FAIL Hindsight at {got} was not ready within {SERVER_WAIT}s")
+        return False
 
     bank = bank_id(expect_bank)
     status, count, detail = recall(got, bank)
