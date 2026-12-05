@@ -368,11 +368,35 @@ trap 'rm -rf "$WORK_DIR"' EXIT
   printf '%s\n' "$DIFF"
   printf '\n--- FULL FILE LIST (every staged path) ---\n%s\n' "$NAMES"
 } > "$WORK_DIR/stream"
-split -C "$CHUNK_BYTES" -a 4 --numeric-suffixes=0 "$WORK_DIR/stream" "$WORK_DIR/c" 2>/dev/null || true
+# `split` is coreutils and the hook inherits an arbitrary PATH — under an agent PATH
+# it is simply absent. This used to end in `2>/dev/null || true`, so a missing split
+# produced NO chunks... except the code below then fell back to something that sent
+# the whole stream as one slice. Measured 2026-12-05: a 539028-byte commit reviewed
+# as a single 51268-byte prompt, i.e. 9% of the diff, with every tier reporting
+# success. That is truncation wearing the costume of a limit, which is the exact
+# failure this hook exists to prevent. Resolve it, and refuse to run without it.
+SPLIT="$(command -v split 2>/dev/null)"
+[ -n "$SPLIT" ] || for c in /run/current-system/sw/bin/split /usr/bin/split; do
+  [ -x "$c" ] && { SPLIT="$c"; break; }
+done
+[ -n "$SPLIT" ] || fail "gate: no 'split' available to chunk the diff, and reviewing
+       only part of a commit is not review. Install coreutils, or commit with
+       JANUS_GATE=off if you accept an unreviewed commit."
+"$SPLIT" -C "$CHUNK_BYTES" -a 4 --numeric-suffixes=0 "$WORK_DIR/stream" "$WORK_DIR/c" ||
+  fail "gate: split failed on the staged stream — refusing to review a partial commit"
 rm -f "$WORK_DIR/stream"
 CHUNKS=()
 for f in "$WORK_DIR"/c[0-9][0-9][0-9][0-9]; do [ -f "$f" ] && CHUNKS+=( "$f" ); done
 NCHUNKS="${#CHUNKS[@]}"
+[ "$NCHUNKS" -gt 0 ] || fail "gate: chunking produced no slices — refusing to review nothing"
+# Every slice must be no larger than the chunk budget. If one is, the chunker did
+# not do its job and the oversized slice would hit MAX_ARG_STRLEN at exec time,
+# which surfaces as a janus fault rather than as the gate failing to review.
+for f in "${CHUNKS[@]}"; do
+  sz=$(wc -c < "$f")
+  [ "$sz" -le "$((CHUNK_BYTES + 1024))" ] ||
+    fail "gate: slice $f is $sz bytes, over the $CHUNK_BYTES budget — refusing to send it"
+done
 # The invariant the whole fix rests on: no slice may exceed MAX_ARG_STRLEN once
 # the prompt wrapper is added, or the exec itself fails and the gate reads as a
 # janus fault. split -C honours the byte budget for the slice; this asserts the
@@ -852,8 +876,16 @@ agent_chunks() {
   done
 }
 
+# Read the order into an ARRAY before iterating. `while read < <(...)` looks tidier
+# but the reviewer call inside the body inherits the loop's stdin and consumes the
+# rest of the list — measured: a 539 KB diff reviewed as one 51 KB slice, with the
+# remaining eleven never sent anywhere. A gate that silently reviews 9% of a commit
+# is the same defect class as truncation, so the loop must not depend on stdin.
+REVIEW_ORDER=()
+while IFS= read -r _f; do REVIEW_ORDER+=("$_f"); done < <(agent_chunks)
+
 i=0
-while IFS= read -r f; do
+for f in "${REVIEW_ORDER[@]}"; do
   i=$((i + 1))
   VERDICT="$(env -u HERMES_KANBAN_TASK -u HERMES_KANBAN_RUN_ID -u HERMES_KANBAN_DB \
     -u HERMES_KANBAN_BOARD -u HERMES_KANBAN_WORKSPACE -u HERMES_KANBAN_WORKSPACES_ROOT \
@@ -906,7 +938,7 @@ while IFS= read -r f; do
        Treating it as a block." "part $i: $VERDICT"
     continue
   fi
-done < <(agent_chunks)
+done
 
 mkdir -p "$CACHE_DIR" && printf 'janus: reviewed %s parts (%s)\n' "$NCHUNKS" "$GATE_POLICY" > "$CACHE_FILE"
 mark "ran"

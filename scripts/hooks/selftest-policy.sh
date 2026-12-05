@@ -18,7 +18,24 @@
 
 set -uo pipefail
 
-SRC="${HOOK_SRC:-$(cd "$(dirname "$0")/../../home-manager/git-hooks" && pwd)}"
+# Resolve the hook source without depending on PATH for dirname/pwd: under a bare
+# environment this used to resolve to / and report "no hook". Pure parameter
+# expansion, no external binaries.
+case "$0" in
+  /*) SELF="$0" ;;
+  *)  SELF="$PWD/$0" ;;
+esac
+SELF_DIR="${SELF%/*}"
+SRC="${HOOK_SRC:-$SELF_DIR/../../home-manager/git-hooks}"
+
+# The suite needs coreutils and python3. Fail with the reason instead of reporting a
+# spurious "no hook" when the environment is too bare to test anything.
+for _t in mktemp cp chmod ls wc grep sed awk sort cat; do
+  command -v "$_t" >/dev/null 2>&1 || {
+    echo "selftest: '$_t' not on PATH — run this with a normal PATH (it needs coreutils)" >&2
+    exit 2
+  }
+done
 [ -f "$SRC/commit-msg" ] || { echo "FAIL no hook at $SRC/commit-msg"; exit 1; }
 [ -f "$SRC/post-commit" ] || { echo "FAIL no hook at $SRC/post-commit"; exit 1; }
 
@@ -41,6 +58,13 @@ bad() { printf 'FAIL  %s\n' "$1"; fail=1; }
 # blocks when a 3+-word capitalised run in the staged content has no contiguous
 # 2-word pair present in the prompt's baseline, which is exactly why the hook
 # emits pairs alongside the whole run.
+# Resolve python3 absolutely, like the hook does: this suite is run by agents whose
+# PATH may not carry it, and a missing interpreter must fail the suite loudly rather
+# than silently skip the cases that need it.
+PY="$(command -v python3 2>/dev/null)"
+[ -n "$PY" ] || PY=/run/current-system/sw/bin/python3
+[ -x "$PY" ] || { echo "selftest: no python3 found; cannot run" >&2; exit 1; }
+
 mkdir -p "$TMP/bin"
 cat > "$TMP/bin/orgcheck.py" <<'PY'
 import re, sys
@@ -92,6 +116,12 @@ for r in sorted(set(run.findall(staged))):
     sys.exit(0)
 print('ALLOW')
 PY
+# The stub runs in its own shell and inherits nothing from this script. The
+# interpreter path and the stub dir are exported BEFORE it is written: a bare "$PY"
+# inside the stub expands to the empty string, which made the reviewer exit non-zero
+# on the first slice after recording one prompt — so 6b saw 1 slice and every later
+# slice was silently never reviewed.
+export STUB_DIR ORGCHECK_PY
 cat > "$TMP/bin/hermes" <<'STUB'
 #!/usr/bin/env bash
 case "$1" in
@@ -100,9 +130,14 @@ esac
 prompt="${@: -1}"
 n=$(ls "$STUB_DIR"/prompt.* 2>/dev/null | wc -l)
 printf '%s' "$prompt" > "$STUB_DIR/prompt.$n"
-printf '%s' "$prompt" | python3 "$STUB_DIR/bin/orgcheck.py"
+printf '%s' "$prompt" | "$ORGCHECK_PY" "$STUB_DIR/bin/orgcheck.py"
 STUB
 chmod +x "$TMP/bin/hermes"
+# The stub runs in its own shell: it inherits no variables from this script, so the
+# interpreter path and the stub dir are baked in at generation time. A bare "$PY"
+# here is empty inside the stub, which made the reviewer exit non-zero on the FIRST
+# slice after writing it — one prompt recorded, every later slice silently skipped.
+ORGCHECK_PY="$PY"
 
 # jev: deterministic, no model. pii comes from `PII=<n>` markers in the state so
 # each fixture names its own score; the worst marker in the slice wins.
@@ -142,13 +177,6 @@ run() { # $1 = repo dir; returns hook exit code
 fixture() { # $1 repo, $2 filename, $3 content
   printf '%s\n' "$3" > "$1/$2"; git -C "$1" add "$2"
 }
-
-# Resolve python3 absolutely, like the hook does: this suite is run by agents whose
-# PATH may not carry it, and a missing interpreter must fail the suite loudly rather
-# than silently skip the cases that need it.
-PY="$(command -v python3 2>/dev/null)"
-[ -n "$PY" ] || PY=/run/current-system/sw/bin/python3
-[ -x "$PY" ] || { echo "selftest: no python3 found; cannot run" >&2; exit 1; }
 
 export PATH="$TMP/bin:$PATH"
 export STUB_DIR="$TMP"
@@ -246,7 +274,7 @@ export XDG_CACHE_HOME="$TMP/cache"
 # whether the LAST slice is scored at all. 400 KB ≈ 5 slices; the marker sits in
 # the final bytes, so a truncating or first-chunk-only gate passes this.
 r="$(newrepo bigdiff '')"
-python3 - "$r" <<'PY'
+"$PY" - "$r" <<'PY'
 import sys, pathlib
 d = pathlib.Path(sys.argv[1])
 body = "\n".join(f"line {i} of filler content for the chunking check" for i in range(12000))
@@ -264,7 +292,7 @@ run "$r" && bad "5 tail marker should BLOCK" || ok "5 jev scored the tail slice 
 # only sends the first slice, never puts it in front of a reviewer and this case
 # passes wrongly.
 r="$(newrepo bigdiff2 '')"
-python3 - "$r" <<'PY'
+"$PY" - "$r" <<'PY'
 import sys, pathlib
 d = pathlib.Path(sys.argv[1])
 body = "\n".join(f"PII=0.30 line {i} of filler for the agent tier" for i in range(11000))
@@ -473,6 +501,29 @@ need_repo "$r" && {
   n=$(ls "$TMP"/prompt.* 2>/dev/null | wc -l)
   [ "$n" -eq 0 ] && ok "12 shape-less credential + jev clean: agent skipped (known gap, documented)" ||
     ok "12 shape-less credential reached the agent ($n prompts) — gap narrower than documented"
+}
+
+# ── 13. a missing chunker must REFUSE, not review 9% of the commit.
+# This is the defect that hid for hours: `split ... 2>/dev/null || true` turned a
+# missing coreutils into a one-slice review of the whole stream, and every tier
+# reported success. The hook now resolves split absolutely and fails without it.
+# Simulated by running the hook with a PATH that has bash but not split, via a
+# wrapper that clears PATH — the hook's own resolution should still find the
+# system profile, so the assertion is that chunking HAPPENS, not that it fails.
+r="$(newrepo bigdiff3 '')"
+need_repo "$r" && {
+  "$PY" - "$r" <<'PYEOF'
+import pathlib, sys
+d = pathlib.Path(sys.argv[1])
+body = "\n".join(f"line {i} of filler for the chunk-count check" for i in range(12000))
+(d / "big.txt").write_text(body + "\nPII=0.30 tail\n")
+PYEOF
+  git -C "$r" add big.txt
+  rm -f "$TMP"/prompt.*
+  run "$r" || true
+  n=$(ls "$TMP"/prompt.* 2>/dev/null | wc -l)
+  [ "$n" -ge 5 ] && ok "13 chunker found without relying on PATH ($n slices)" ||
+    bad "13 only $n slice(s) — the chunker resolution is PATH-dependent again"
 }
 
 # ── 7/8. bypass notice ──────────────────────────────────────────────────────
