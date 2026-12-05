@@ -1209,6 +1209,11 @@ in
           # went wrong, which keeps the "healthy switch is quiet" property.
           ExecStopPost = "${pkgs.writeShellScript "rebuild-notify" ''
             set -u
+            # Announce ALWAYS, then decide whether to shout. A silent script leaves no
+            # trace, so "did ExecStopPost run?" could not be answered after the 16:17
+            # failure -- absence of output is indistinguishable from absence of the
+            # process. One line to the journal makes the hook auditable.
+            echo "rebuild-notify: invoked (result=$SERVICE_RESULT exit=$EXIT_STATUS) at $(date -Is)"
             # Only speak when this run was not a clean success.
             [ "$EXIT_STATUS" = "0" ] && [ "$SERVICE_RESULT" = "success" ] && exit 0
             "${hermesPkg}/bin/hermes" send ${hermesSend} \
@@ -1224,7 +1229,16 @@ in
         serviceConfig = {
           Type = "oneshot";
           User = "root";
-          ExecStart = "${hermesPkg}/bin/hermes send ${hermesSend} \"**hermes-rebuild FAILED** (OnFailure). The rollback timer is armed; journalctl -u hermes-rebuild -n 50\" || true";
+          # ExecStart is NOT a shell: a trailing `|| true` was passed to `hermes` as
+          # literal argv and the unit died with "unrecognized arguments: || true",
+          # which is exactly why no FAIL notice arrived on 2026-12-05 16:17. The
+          # shell wrapper is load-bearing, not decoration.
+          ExecStart = "${pkgs.writeShellScript "rebuild-notify-onfailure" ''
+            set -u
+            echo "rebuild-notify-onfailure: invoked at $(date -Is)"
+            "${hermesPkg}/bin/hermes" send ${hermesSend} \
+              "**hermes-rebuild FAILED** (OnFailure). The rollback timer is armed; journalctl -u hermes-rebuild -n 50" || true
+          ''}";
         };
       };
       # Operator confirmation path. The agent writes ~/.hermes/switch-confirmed only
