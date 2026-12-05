@@ -204,7 +204,7 @@ in
   # Drill day flips this to "2". Reverted to "1" after the 2026-12-05 attempt so the
   # flip is still an observable change: the watcher detects the drill generation by
   # reading "2", which would otherwise already be true before any switch.
-  environment.etc."hermes-drill".text = "1";
+  environment.etc."hermes-drill".text = "2";
 
   environment.systemPackages = (with pkgs; [
      curl
