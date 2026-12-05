@@ -15,6 +15,13 @@
 # health marker first and refuses if the post-check has since written success.
 set -uo pipefail
 
+# --dry-run: prove THIS script can execute and find its tools, then stop.
+# ExecStartPre runs it before arming the timer, so a script that cannot exec refuses
+# the switch instead of being discovered 15 minutes later by a timer that fires into
+# nothing. This is the "executed, not grepped" rule applied to the deploy path.
+DRY_RUN=no
+[ "${1:-}" = "--dry-run" ] && DRY_RUN=yes
+
 STATE=/run/hermes-rebuild
 TARGET_FILE="$STATE/rollback-target"
 HEALTHY="$STATE/healthy"
@@ -35,6 +42,21 @@ NIXENV=/run/current-system/sw/bin/nix-env
 # bash, cat, tee or basename, and each of those was a separate silent failure: the
 # script must work when the rest of the system is in an unknown state, which is the
 # only situation it ever runs in.
+# Every tool the rollback needs, checked by USE rather than by name: a missing
+# binary here is the exact failure that made the 17:05 rollback a no-op.
+for tool in cat readlink date rm basename printf tee; do
+  [ -x "$COREUTILS/$tool" ] || { "$COREUTILS/printf" 'rollback: MISSING %s at %s\n' "$tool" "$COREUTILS/$tool" >&2; exit 1; }
+done
+[ -x "$NIXENV" ] || { "$COREUTILS/printf" 'rollback: MISSING nix-env at %s\n' "$NIXENV" >&2; exit 1; }
+
+if [ "$DRY_RUN" = yes ]; then
+  "$COREUTILS/printf" 'rollback dry-run OK: %s tools present, interpreter works\n' 7
+  "$COREUTILS/printf" 'rollback dry-run: target file %s %s, healthy marker %s\n' \
+    "$TARGET_FILE" "$([ -s "$TARGET_FILE" ] && echo present || echo absent)" \
+    "$([ -e "$HEALTHY" ] && echo present || echo absent)"
+  exit 0
+fi
+
 say() { "$COREUTILS/printf" '%s %s\n' "$("$COREUTILS/date" -Is)" "$*" | "$COREUTILS/tee" -a "$LOG" >&2; }
 
 notify() {

@@ -481,3 +481,14 @@ def notify(msg: str) -> None:
                        capture_output=True, text=True, timeout=25)
     except Exception:  # noqa: BLE001
         pass
+
+
+# WITHOUT THIS the module is a library nobody calls: `python3 script.py` defines main()
+# and exits 0, having done nothing and printed nothing. That is exactly what happened
+# on 2026-12-05 -- ExecStartPost returned success with no output, no gateway restarts,
+# no "ok" prompt and no healthy marker, and every static check still passed because
+# none of them executes the file.
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(main())

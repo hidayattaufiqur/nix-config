@@ -1188,9 +1188,27 @@ in
               # and the "command not found" that a half-switched PATH would produce.
               ${pkgs.systemd}/bin/systemctl stop hermes-rebuild-rollback.timer 2>/dev/null || true
               ${pkgs.systemd}/bin/systemctl reset-failed hermes-rebuild-rollback.service 2>/dev/null || true
+              # DRY RUN THE INSTALLED SCRIPT FIRST. This runs the same file the timer
+              # will run, as the same user, with the same interpreter -- so a script
+              # that cannot execute refuses the switch instead of being discovered by
+              # a timer that fires into nothing 15 minutes later. On 2026-12-05 that
+              # exact failure happened: the timer exec'd a 0644 copy and died with
+              # 203/EXEC while the switch reported success.
+              ${pkgs.bash}/bin/bash ${rollbackScript} --dry-run >/dev/null || {
+                echo "REFUSING to arm a rollback that cannot execute:" >&2
+                ${pkgs.bash}/bin/bash ${rollbackScript} --dry-run >&2 || true
+                exit 1
+              }
+              # ...and arm through bash, not by exec'ing the file, so a lost exec bit
+              # degrades to a clean failure instead of EACCES at fire time.
+              #
+              # OnFailure on the transient unit: a rollback that fails must reach the
+              # operator. Without it the timer fires, the unit dies, and nobody is
+              # told -- which is precisely how the 17:05 attempt was missed.
               ${pkgs.systemd}/bin/systemd-run --quiet --collect --on-active=15min \
                 --unit=hermes-rebuild-rollback \
-                ${rollbackScript}
+                -p OnFailure=hermes-rebuild-notify.service \
+                ${pkgs.bash}/bin/bash ${rollbackScript}
             ''}"
           ];
           ExecStart = "${pkgs.nixos-rebuild}/bin/nixos-rebuild switch --flake /root/.hermes-rebuild-flake#smolpanda";
