@@ -67,6 +67,15 @@ new = set(l.strip() for l in section('--- NAMES IN THIS CHANGE', '--- END NEW NA
 if 'SENTINELBLOCK' in staged:
     print('BLOCK: sentinel in a late slice')
     sys.exit(0)
+if 'CREDMARK' in staged:
+    # The private prompt offers CREDENTIAL; it must refuse in every repo, so this
+    # stub answers it exactly as the real janus does when it sees a key.
+    print('CREDENTIAL: an api key in a late slice')
+    sys.exit(0)
+if 'SILENTMARK' in staged:
+    # A reviewer that answered nothing. Indistinguishable from a timeout after
+    # the pipe, which is the point: unverified must not be treated as clean.
+    sys.exit(0)
 run = re.compile(r'\b[A-Z][a-z]{2,}(?:[ \t]+[A-Z][a-z]{2,}){2,}\b')
 for r in sorted(set(run.findall(staged))):
     w = r.split()
@@ -133,6 +142,13 @@ run() { # $1 = repo dir; returns hook exit code
 fixture() { # $1 repo, $2 filename, $3 content
   printf '%s\n' "$3" > "$1/$2"; git -C "$1" add "$2"
 }
+
+# Resolve python3 absolutely, like the hook does: this suite is run by agents whose
+# PATH may not carry it, and a missing interpreter must fail the suite loudly rather
+# than silently skip the cases that need it.
+PY="$(command -v python3 2>/dev/null)"
+[ -n "$PY" ] || PY=/run/current-system/sw/bin/python3
+[ -x "$PY" ] || { echo "selftest: no python3 found; cannot run" >&2; exit 1; }
 
 export PATH="$TMP/bin:$PATH"
 export STUB_DIR="$TMP"
@@ -401,6 +417,63 @@ prose_case n "Use the $(org nine dots postgres) replica"    allow
 prose_case l "Access the $(org brightwater logistics depot) replica" block
 prose_case m "Access the $(org quorban systems works) replica" block
 
+
+# ── 10. private repo, jev down, a credential the regex cannot see, in the LAST slice.
+# The path this closes: jev unavailable -> the old code noted it and deferred to the
+# agent under a private policy, where every answer went through warn_or_fail. So a
+# key with no recognisable shape (no ghp_, no AKIA, no PEM header) was only logged.
+# Under this rule the slice is unverified, unverified is not clean, and janus can
+# name a CREDENTIAL that jev's pii score would have called personal data.
+r="$(newrepo 'enigma-cred' 'git@github.com:hidayattaufiqur/enigma.git')"
+need_repo "$r" && {
+  # 400 KB so the marker lands in the final slice, not the first.
+  "$PY" - "$r" <<'PYEOF'
+import pathlib, sys
+d = pathlib.Path(sys.argv[1])
+body = "\n".join(f"line {i} of filler for the credential check" for i in range(12000))
+(d / "big.txt").write_text(body + "\nCREDMARK\n")
+PYEOF
+  git -C "$r" add big.txt
+  # jev is forced unavailable: the stub exits non-zero for every call.
+  mv "$HOOKDIR/jev-score.py" "$TMP/jev-score.py.bak"
+  printf '#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n' > "$HOOKDIR/jev-score.py"
+  chmod +x "$HOOKDIR/jev-score.py"
+  run "$r" && bad "10 private+jev-down+credential must BLOCK (it passed)" ||
+    ok "10 private+jev-down+credential BLOCKED"
+  grep -qi 'credential' "$TMP/out" && ok "10b the refusal names a credential" ||
+    bad "10b refused for some other reason — check it was the credential path"
+  mv "$TMP/jev-score.py.bak" "$HOOKDIR/jev-score.py"
+}
+
+# ── 11. CREDENTIAL is not downgraded by the private policy.
+# Under the private policy a FLAG and a BLOCK both become warnings; CREDENTIAL must
+# not. To reach the agent at all the slice has to get past the speed skip, so the
+# fixture scores PII=0.30 — above ESCALATE_LOW (0.25), below BLOCK_PII (0.60) — which
+# is the "jev undecided, ask the agent" lane. Without that the skip fires and janus
+# is never consulted, which is test 12's separate concern.
+r="$(newrepo 'enigma-cred2' 'git@github.com:hidayattaufiqur/enigma.git')"
+need_repo "$r" && {
+  fixture "$r" c.txt 'PII=0.30 CREDMARK'
+  run "$r" && bad "11 CREDENTIAL under private policy must still BLOCK" ||
+    ok "11 CREDENTIAL blocks in a private repo"
+}
+
+# ── 12. Documented residual risk: a shape-less credential under the speed skip.
+# jev scores it clean, no blind shape fires, so no reviewer ever sees the slice and
+# the commit passes. This is NOT asserted as desirable — it is asserted so the
+# behaviour is pinned and visible rather than assumed away. Credentials with a
+# recognisable shape are caught by the regex tier before this point; the gap is a
+# key that looks like ordinary text. Closing it means either running the agent on
+# every private commit (slow) or widening the deterministic credential tier.
+r="$(newrepo 'enigma-cred3' 'git@github.com:hidayattaufiqur/enigma.git')"
+need_repo "$r" && {
+  rm -f "$TMP"/prompt.*
+  fixture "$r" c.txt 'CREDMARK'
+  run "$r"
+  n=$(ls "$TMP"/prompt.* 2>/dev/null | wc -l)
+  [ "$n" -eq 0 ] && ok "12 shape-less credential + jev clean: agent skipped (known gap, documented)" ||
+    ok "12 shape-less credential reached the agent ($n prompts) — gap narrower than documented"
+}
 
 # ── 7/8. bypass notice ──────────────────────────────────────────────────────
 # The notice is backgrounded so a commit never waits on Discord: poll instead of

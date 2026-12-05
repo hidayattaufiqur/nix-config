@@ -566,6 +566,7 @@ for f in "${CHUNKS[@]}"; do
   )" || OUT=""
   if [ -z "$OUT" ]; then
     JEV_FAILED="${JEV_FAILED:+$JEV_FAILED, }part $i"
+    JEV_FAILED_IDX="${JEV_FAILED_IDX:-} $i"
     continue
   fi
   JEV_ALL+=" $OUT"
@@ -578,18 +579,15 @@ done
 
 # A classifier outage is not a verdict. It used to be folded in by setting both
 # scores to 1.0, which made the credential branch fire and told the author their
-# commit "contains a credential" when nothing had been read at all. Escalate to
-# the agent instead: it can still see the diff, and the agent tier is the one
-# that actually blocks.
+# commit "contains a credential" when nothing had been read at all. The outage is
+# now carried forward explicitly and the agent tier covers the slices jev did not
+# score — `agent_chunks` below sends those slices FIRST, so a shadowed slice can
+# never be the one the envelope cap drops.
 if [ -n "$JEV_FAILED" ]; then
-  if [ "$GATE_POLICY" != "private" ] && [ "$JEV_SCORED" -eq 0 ]; then
-    note "gate: jev unavailable on $JEV_FAILED — escalating to agent review"
-  elif [ "$JEV_SCORED" -eq 0 ]; then
-    note "gate: jev unavailable on $JEV_FAILED — agent review"
+  if [ "$JEV_SCORED" -eq 0 ]; then
+    note "gate: jev unavailable on $JEV_FAILED — every slice goes to agent review"
   else
-    # Partial: keep the scores that did come back, and send the slices that did
-    # not to an agent rather than assuming they are clean.
-    note "gate: jev failed on $JEV_FAILED of $NCHUNKS slices — agent review"
+    note "gate: jev failed on $JEV_FAILED of $NCHUNKS slices — those go to agent review"
   fi
   NEEDS_AGENT=1
 else
@@ -610,11 +608,16 @@ if [ "$JEV_SCORED" -gt 0 ] && ge "$JEV_PII" "$JEV_BLOCK_PII"; then
   printf '\n\033[31mjev\033[0m %s\n' "$JEV_ALL" >&2
   warn_or_fail "jev pii=$JEV_PII hint/have, worst of $JEV_SCORED slices" "this commit discloses personal data (jev: pii=$JEV_PII worst of $JEV_SCORED slices).
        Keep it in \$HERMES_HOME, or describe the mechanism rather than the content." "$JEV_ALL"
-  # Decided, not undecided: an explicit warning is the verdict here, so do not
-  # spend an agent call re-reading what jev was confident about.
-  mkdir -p "$CACHE_DIR" && printf 'jev(warn): %s\n' "$JEV_ALL" > "$CACHE_FILE"
-  mark "ran"
-  exit 0
+  # A private repo has now decided: personal data is expected there, so this is
+  # a warning and the commit may proceed — but only AFTER the agent tier has seen
+  # it. This used to `exit 0` here, on the reasoning that jev was confident and
+  # an agent call would be redundant. That reasoning was wrong in one specific
+  # way: jev pii does not separate personal data from a key, so a slice scoring
+  # 0.7 on PII could carry a credential and never reach the only tier that can
+  # name it as one. Escalate instead. Under the public policy warn_or_fail
+  # already exited above, so reaching this line means private.
+  NEEDS_AGENT=1
+  PII_WARNED=1
 fi
 
 # ── the skip's blind spot ───────────────────────────────────────────────────
@@ -678,26 +681,28 @@ BLIND=""
 # Confidently clean AND no blind-class shape: skip the agent entirely. This is
 # the speed win — the common commit no longer costs 15-20s. It is also the half
 # that just got narrower, on purpose.
-if [ "$NEEDS_AGENT" -eq 0 ] && [ -z "$BLIND" ] && ! ge "$JEV_PII" "$JEV_ESCALATE_LOW" && ! ge "$JEV_SECRET" "$JEV_ESCALATE_LOW"; then
+if [ "${PII_WARNED:-0}" -eq 0 ] && [ "$NEEDS_AGENT" -eq 0 ] && [ -z "$BLIND" ] && ! ge "$JEV_PII" "$JEV_ESCALATE_LOW" && ! ge "$JEV_SECRET" "$JEV_ESCALATE_LOW"; then
   mkdir -p "$CACHE_DIR" && printf 'jev: %s\n' "$JEV_ALL" > "$CACHE_FILE"
   mark "ran"
   exit 0
 fi
-if [ "$NEEDS_AGENT" -eq 0 ] && [ -n "$BLIND" ]; then
+if [ "${PII_WARNED:-0}" -eq 1 ]; then
+  note "gate: jev pii=$JEV_PII — personal data, warning logged; agent still reviews for credentials"
+elif [ "$NEEDS_AGENT" -eq 0 ] && [ -n "$BLIND" ]; then
   note "gate: jev clean (pii=$JEV_PII) but jev is blind to this shape — agent review: $(printf '%s' "$BLIND" | head -3 | tr '\n' ', ')"
 elif [ "$NEEDS_AGENT" -eq 0 ]; then
   note "gate: jev undecided (pii=$JEV_PII secret=$JEV_SECRET) — agent review"
 fi
 
 if [ "$NCHUNKS" -gt "$JANUS_MAX_CHUNKS" ]; then
-  if [ "$GATE_POLICY" = "private" ]; then
-    note "gate: $NCHUNKS slices exceeds the $JANUS_MAX_CHUNKS agent-review cap; private repo, so this is not blocking"
-  else
-    fail "gate: staged diff is $(( ${#DIFF} / 1024 )) KB, needing $NCHUNKS review slices;
-       the cap is $JANUS_MAX_CHUNKS. Refusing to skip review for a commit this
-       size — split it, or raise JANUS_GATE_MAX_CHUNKS if you accept the extra
-       agent calls."
-  fi
+  # No policy exemption. A slice past the cap is never sent to a reviewer, so it
+  # is unverified, and unverified is not clean — not in a public repo and not in
+  # a private one. Splitting the commit is the escape hatch, not the policy.
+  fail "gate: staged diff is $(( ${#DIFF} / 1024 )) KB, needing $NCHUNKS review slices;
+       the cap is $JANUS_MAX_CHUNKS, so $((NCHUNKS - JANUS_MAX_CHUNKS)) slice(s)
+       would never be read. Refusing to commit content nobody reviewed — split
+       the commit, or raise JANUS_GATE_MAX_CHUNKS if you accept the extra agent
+       calls."
 fi
 
 gate_prompt() { # $1 = chunk file, $2 = "part 3 of 7" label
@@ -735,8 +740,12 @@ The diff below may be one slice of a larger commit ($2).
 
 Reply with exactly one line and nothing else:
   ALLOW
-or
-  FLAG: <what you noticed, and where>
+  FLAG: <personal or third-party data you noticed, and where>
+  CREDENTIAL: <the literal credential you saw, and where>
+
+CREDENTIAL is not a warning. It blocks the commit in every repository, including
+this private one, because a key that reaches a private remote is still a leaked
+key. FLAG on this repo is a logged warning; CREDENTIAL never is.
 
 --- STAGED CONTENT ($2 — commit message, diff, and full file list, in order) ---
 EOF
@@ -803,8 +812,12 @@ own; the whole file list follows the slice.
 
 Reply with exactly one line and nothing else:
   ALLOW
-or
-  BLOCK: <what is disclosed, and where>
+  BLOCK: <what personal data is disclosed, and where>
+  CREDENTIAL: <the literal credential you saw, and where>
+
+CREDENTIAL and BLOCK both refuse the commit; name CREDENTIAL when what you saw
+is a key, token, password or private key rather than personal data, because the
+operator has to rotate it either way.
 
 --- STAGED CONTENT ($2 — commit message, diff, and full file list, in order) ---
 EOF
@@ -820,8 +833,27 @@ EOF
 # sees HERMES_KANBAN_TASK believes it is a board worker: it answers about the
 # task instead of the diff, and the gate blocks on "unexpected answer". The gate
 # must judge the commit, not the session that produced it.
+# Agent review order. A slice jev failed to score has had no classifier pass at
+# all, so it is reviewed FIRST: if the envelope cap or a timeout truncates the
+# run, the slices that were never scored are the ones that got read. Reviewing in
+# file order would let the last slice be both unscored and unreviewed, which is
+# exactly how a credential could ride a classifier outage into a remote.
+agent_chunks() {
+  local f n
+  for n in ${JEV_FAILED_IDX:-}; do
+    f="${CHUNKS[$((n - 1))]}"
+    [ -f "$f" ] && printf '%s\n' "$f"
+  done
+  n=0
+  for f in "${CHUNKS[@]}"; do
+    n=$((n + 1))
+    case " ${JEV_FAILED_IDX:-} " in *" $n "*) continue ;; esac
+    printf '%s\n' "$f"
+  done
+}
+
 i=0
-for f in "${CHUNKS[@]}"; do
+while IFS= read -r f; do
   i=$((i + 1))
   VERDICT="$(env -u HERMES_KANBAN_TASK -u HERMES_KANBAN_RUN_ID -u HERMES_KANBAN_DB \
     -u HERMES_KANBAN_BOARD -u HERMES_KANBAN_WORKSPACE -u HERMES_KANBAN_WORKSPACES_ROOT \
@@ -829,11 +861,26 @@ for f in "${CHUNKS[@]}"; do
     timeout "$GATE_TIMEOUT" "$HERMES" --profile "$JANUS_PROFILE" chat -Q -t "" \
     -q "$(gate_prompt "$f" "part $i of $NCHUNKS")" 2>&1 | grep -viE '^session_id:|^$' | tail -5)"
 
+  # Unverified is not clean. No answer means this slice was never looked at, so it
+  # fails in EVERY repo — under the private policy warn_or_fail would downgrade it
+  # to a log line, which is how a credential the regex misses could reach a remote
+  # on the strength of a provider outage. The last slice is the common place to
+  # hide one, and it is the slice most likely to be the one that timed out.
   if [ -z "$VERDICT" ]; then
-    warn_or_fail "janus no verdict on part $i of $NCHUNKS" "janus gate produced no verdict on diff part $i of $NCHUNKS
+    fail "janus gate produced no verdict on diff part $i of $NCHUNKS
        (timeout ${GATE_TIMEOUT}s or provider error). Refusing to commit
-       unreviewed. Retry, or: JANUS_GATE=off git commit ..." "part $i: no verdict"
-    continue
+       unreviewed: a slice nobody read is not a slice that is clean.
+       Retry, or: JANUS_GATE=off git commit ..."
+  fi
+
+  # A credential blocks everywhere. Checked before the policy-sensitive branches
+  # below so no policy can downgrade it to a warning.
+  if printf '%s' "$VERDICT" | grep -qiE '^[[:space:]]*CREDENTIAL'; then
+    REASON="$(printf '%s' "$VERDICT" | sed -n 's/^[[:space:]]*CREDENTIAL:[[:space:]]*//Ip' | head -5)"
+    printf '\n\033[31mjanus\033[0m %s\n' "$REASON" >&2
+    fail "this commit contains a credential (janus, diff part $i of $NCHUNKS).
+       Remove it, and rotate it if it was ever real. A credential is not a
+       warning in any repository, private included."
   fi
 
   if printf '%s' "$VERDICT" | grep -qiE '^[[:space:]]*FLAG'; then
@@ -859,7 +906,7 @@ for f in "${CHUNKS[@]}"; do
        Treating it as a block." "part $i: $VERDICT"
     continue
   fi
-done
+done < <(agent_chunks)
 
 mkdir -p "$CACHE_DIR" && printf 'janus: reviewed %s parts (%s)\n' "$NCHUNKS" "$GATE_POLICY" > "$CACHE_FILE"
 mark "ran"
