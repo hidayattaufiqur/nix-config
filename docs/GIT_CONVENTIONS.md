@@ -76,34 +76,62 @@ secrets: re-encrypt secrets.yaml for server host key
 
 ## Push Rules
 
-- **Always push after a successful `nixos-rebuild switch`** — the remote should
-  always reflect what is actually running on the server.
+- **Push comes last, after the switch is confirmed** — the order is
+  commit → switch → `ok` → push. The remote reflects what is actually running.
+- **Only mastermind switches.** Workers hand over the commit and a green build;
+  they never write `switch-needs-ok` and never touch the trigger.
 - **Never force-push `main`** without explicit owner approval.
 - **Never amend a commit that has already been pushed** to the remote.
-- Agents must not push if the rebuild failed or was not attempted.
+- Agents must not push if the rebuild failed, was not attempted, or was rolled
+  back. A silent timer expiry is a rollback, not a success.
 
 ---
 
 ## Rebuild Before Push
 
+**The switch deploys committed HEAD, not the working tree.** That single fact sets
+the order: commit *before* switching, and the tree must be clean when the trigger
+fires.
+
 The sequence for any config change is:
 
 ```
-1. Edit files in /home/smolpanda/nix-config
-2. Validate as a normal user, no root:
+1. Edit files (see Where things live, below)
+2. Build as a normal user, no root:
    systemd-run --user --scope --collect -p MemoryMax=6G -- \
      nixos-rebuild build --flake .#smolpanda
-3. Apply: touch ~/.hermes/rebuild-trigger
-   (root oneshot hermes-rebuild.service picks it up — no sudo, one switch per touch)
-4. Verify: journalctl -u hermes-rebuild.service -n 8, then
-   systemctl status <service> for anything the change touched
-5. git add + git commit + git push
+3. git add + git commit          # tree must be clean from here on
+4. mastermind only: write ~/.hermes/switch-needs-ok, then
+   touch ~/.hermes/rebuild-trigger
+5. The post-check arms a 15-minute rollback timer and asks the operator for `ok`
+6. Operator replies `ok` → timer cancelled, `healthy` stamped with the generation
+7. git push
 ```
+
+Nothing is pushed until the switch is confirmed. If nobody says `ok` within 15
+minutes the generation rolls back on its own, and that is not a success to push.
 
 Never commit a config that has not been built with `nixos-rebuild build`.
 
 The out-of-cgroup `systemd-run` wrapper is mandatory inside agent worker
 cgroups — those are capped at 1200M and a bare eval gets OOM-killed.
+
+### Where things live
+
+**Harness content is edited in `enigma`, not here** — personas, skills, scripts
+and feeds. `nix-config` reads them from the `${inputs.enigma}` flake input and
+holds no copy:
+
+```
+1. Edit in ~/Fun/Projects/enigma
+2. Commit and push enigma main
+3. nix flake update enigma        # in nix-config; pinning is deliberate
+4. Then the rebuild sequence above
+```
+
+Nix plumbing — the Hermes module, gateway units, sops wiring, gates, the
+vendored module — stays in `nix-config`. Editing harness content in
+`nix-config` now changes nothing, because the install sites read from enigma.
 
 ### The agent must never run `nixos-rebuild switch` itself
 
