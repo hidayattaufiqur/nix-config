@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/run/current-system/sw/bin/bash
 # Roll back to the generation that was live before the last switch.
 #
 # Armed by hermes-rebuild's ExecStartPre with --on-active=15min, and cancelled only
@@ -26,9 +26,16 @@ HERMES=/run/current-system/sw/bin/hermes
 COREUTILS=/run/current-system/sw/bin
 # nix-env is what sets the system profile; resolve it absolutely for the same reason
 # as everything else here -- a timer gives this a minimal PATH.
+# The shebang is absolute for the same reason: /usr/bin/env resolves bash via PATH,
+# and a timer's PATH does not contain bash, so `#!/usr/bin/env bash` dies with
+# "env: 'bash': No such file or directory" before the first line runs.
 NIXENV=/run/current-system/sw/bin/nix-env
 
-say() { printf '%s %s\n' "$(/run/current-system/sw/bin/date -Is)" "$*" | tee -a "$LOG" >&2; }
+# Every command here is resolved absolutely. A systemd timer's PATH does not contain
+# bash, cat, tee or basename, and each of those was a separate silent failure: the
+# script must work when the rest of the system is in an unknown state, which is the
+# only situation it ever runs in.
+say() { "$COREUTILS/printf" '%s %s\n' "$("$COREUTILS/date" -Is)" "$*" | "$COREUTILS/tee" -a "$LOG" >&2; }
 
 notify() {
   [ -x "$HERMES" ] || return 0
@@ -47,7 +54,7 @@ if [ ! -s "$TARGET_FILE" ]; then
   exit 1
 fi
 
-TARGET="$(cat "$TARGET_FILE")"
+TARGET="$("$COREUTILS/cat" "$TARGET_FILE")"
 CURRENT="$(/run/current-system/sw/bin/readlink -f /run/current-system)"
 say "rollback target $TARGET (currently $CURRENT)"
 
@@ -65,7 +72,7 @@ fi
 say "rolling back: $CURRENT -> $TARGET"
 if ! "$NIXENV" -p /nix/var/nix/profiles/system --set "$TARGET" >>"$LOG" 2>&1; then
   say "FAILED to set the system profile to $TARGET"
-  notify "**rollback FAILED** — could not set the system profile to \`$(basename "$TARGET")\`. A reboot would still boot the broken generation. Manual recovery needed."
+  notify "**rollback FAILED** — could not set the system profile to \`$("$COREUTILS/basename" "$TARGET")\`. A reboot would still boot the broken generation. Manual recovery needed."
   exit 1
 fi
 say "system profile now points at $TARGET"

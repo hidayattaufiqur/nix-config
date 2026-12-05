@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/run/current-system/sw/bin/bash
 # Confirm the generation that was just switched to, and cancel its rollback timer.
 #
 # Triggered by a root .path unit watching for /home/smolpanda/.hermes/switch-confirmed.
