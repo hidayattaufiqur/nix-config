@@ -28,11 +28,18 @@ esac
 SELF_DIR="${SELF%/*}"
 SRC="${HOOK_SRC:-$SELF_DIR/../../home-manager/git-hooks}"
 
-# The suite needs coreutils and python3. Fail with the reason instead of reporting a
-# spurious "no hook" when the environment is too bare to test anything.
-for _t in mktemp cp chmod ls wc grep sed awk sort cat; do
+# The suite needs coreutils and python3. An agent PATH routinely lacks them (that is
+# how the hook's own `awk` and `split` fail-opens were found), so prepend the system
+# profile rather than making the caller fix their PATH. Only refuse if even that is
+# missing, and say which tool — a spurious "no hook at /commit-msg" is what this
+# replaces, and it cost an hour.
+for _d in /run/current-system/sw/bin /usr/bin /bin; do
+  [ -d "$_d" ] && case ":$PATH:" in *":$_d:"*) ;; *) PATH="$_d:$PATH" ;; esac
+done
+export PATH
+for _t in mktemp cp chmod ls wc grep sed awk sort cat split; do
   command -v "$_t" >/dev/null 2>&1 || {
-    echo "selftest: '$_t' not on PATH — run this with a normal PATH (it needs coreutils)" >&2
+    echo "selftest: '$_t' not found even with the system profile on PATH" >&2
     exit 2
   }
 done
