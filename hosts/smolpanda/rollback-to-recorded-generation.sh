@@ -15,12 +15,21 @@
 # health marker first and refuses if the post-check has since written success.
 set -uo pipefail
 
-# --dry-run: prove THIS script can execute and find its tools, then stop.
-# ExecStartPre runs it before arming the timer, so a script that cannot exec refuses
-# the switch instead of being discovered 15 minutes later by a timer that fires into
-# nothing. This is the "executed, not grepped" rule applied to the deploy path.
-DRY_RUN=no
-[ "${1:-}" = "--dry-run" ] && DRY_RUN=yes
+# DEFAULTS TO DRY-RUN. It does nothing destructive unless --execute is passed, and the
+# timer is the only caller that passes it.
+#
+# This is a direct consequence of 2026-12-05: a verification command of mine lost its
+# argument somewhere between intent and exec and ran this script for real, twice, as an
+# unprivileged user. A destructive script whose safe behaviour depends on the caller
+# remembering a flag is a script that will eventually run bare. Failing safe by default
+# removes the argument entirely.
+DRY_RUN=yes
+[ "${1:-}" = "--execute" ] && DRY_RUN=no
+# Argument validation happens AFTER the tool paths are resolved, because reporting an
+# unknown argument still needs printf -- and a bare `printf` is missing under the PATH
+# this script runs with. (Caught by testing the error path, which is the one path nobody
+# ever exercises on purpose.)
+ARG="${1:-}"
 
 STATE=/run/hermes-rebuild
 TARGET_FILE="$STATE/rollback-target"
@@ -31,6 +40,12 @@ CHANNEL="${GATE_NOTICE_CHANNEL:-1534949397044138045}"
 # rollback is that it works when everything else is in an unknown state.
 HERMES=/run/current-system/sw/bin/hermes
 COREUTILS=/run/current-system/sw/bin
+# Validated here, not above: this is the first point where printf is reachable.
+case "$ARG" in
+  ""|--dry-run|--execute) ;;
+  *) "$COREUTILS/printf" 'rollback: unknown argument %s (accepted: --dry-run, --execute)\n' "$ARG" >&2; exit 2 ;;
+esac
+
 # nix-env is what sets the system profile; resolve it absolutely for the same reason
 # as everything else here -- a timer gives this a minimal PATH.
 # The shebang is absolute for the same reason: /usr/bin/env resolves bash via PATH,

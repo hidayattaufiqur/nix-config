@@ -321,6 +321,11 @@ def restart_and_check(unit: str, profile: str, expect_provider: bool, expect_url
 
 STAMP = Path("/var/lib/hermes/.hindsight-env.sha")
 SENTINEL = Path("/home/smolpanda/.hermes/hindsight-recheck")
+# Written by the AGENT when it triggers a switch that needs the operator's go (and by
+# the drill). Its presence means "this switch must be confirmed by a human", so the
+# post-check keeps the timer armed and asks for ok REGARDLESS of whether the rendered
+# env changed. Without it the old env-fingerprint gate decides, exactly as before.
+NEEDS_OK = Path("/home/smolpanda/.hermes/switch-needs-ok")
 # Written by the arming pre-step; read here to decide whether a human must confirm.
 STATE_RESTARTED = Path("/run/hermes-rebuild/gateways-restarted")
 HEALTHY = Path("/run/hermes-rebuild/healthy")
@@ -346,6 +351,8 @@ def should_run() -> tuple[bool, str]:
     kanban workers on every unrelated switch, so this runs when the rendered env
     changed (a rotation) or when the operator asks for it with the sentinel.
     """
+    if NEEDS_OK.exists():
+        return True, "operator go required (switch-needs-ok present)"
     if SENTINEL.exists():
         return True, "sentinel present"
     now, last = env_fingerprint(), (STAMP.read_text().strip() if STAMP.exists() else "")
@@ -440,6 +447,24 @@ def disarm_rollback(reason: str | None) -> int:
         return 1
 
     restarted = STATE_RESTARTED.read_text().strip() if STATE_RESTARTED.exists() else ""
+
+    # The operator's rule, not the env gate: if this switch needed a go, the timer stays
+    # armed and the ok is asked for EVEN IF nothing restarted. Before this, a switch that
+    # changed nothing about the rendered env skipped the gateways, saw no restart, and
+    # cancelled its own rollback -- so the "ok" contract silently did not apply to
+    # exactly the switches most likely to need it.
+    if NEEDS_OK.exists():
+        log(f"switch-needs-ok present (restarted: {restarted or 'nothing'}) — "
+            f"keeping the rollback armed and asking for ok")
+        try:
+            NEEDS_OK.unlink()   # one switch, one go
+        except OSError:
+            pass
+        notify(f"switch verified ({restarted or 'nothing restarted'}). **Rollback is armed "
+               f"for 15 min because this switch needed your go.** Reply `ok` to confirm, "
+               f"or say nothing and the previous generation comes back.")
+        return 0
+
     if restarted:
         log(f"gateways restarted ({restarted}) — asking the operator before cancelling rollback")
         # Tell them HOW to answer, because "ok" has to reach root somehow and there is

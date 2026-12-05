@@ -1208,7 +1208,7 @@ in
               ${pkgs.systemd}/bin/systemd-run --quiet --collect --on-active=15min \
                 --unit=hermes-rebuild-rollback \
                 -p OnFailure=hermes-rebuild-notify.service \
-                ${pkgs.bash}/bin/bash ${rollbackScript}
+                ${pkgs.bash}/bin/bash ${rollbackScript} --execute
             ''}"
           ];
           ExecStart = "${pkgs.nixos-rebuild}/bin/nixos-rebuild switch --flake /root/.hermes-rebuild-flake#smolpanda";

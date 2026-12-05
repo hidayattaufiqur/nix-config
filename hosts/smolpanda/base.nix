@@ -201,10 +201,10 @@ in
   # Exists so the rollback has something observable to undo: /etc/hermes-drill must
   # disappear when the timer fires, which proves the switch-back actually applied
   # rather than just moving a symlink.
-  # Was "1"; flipped to "2" for the rollback drill. The switch to "2" changes the
-  # derivation, so the drill generation is genuinely new and the rollback has a real
-  # previous generation to return to.
-  environment.etc."hermes-drill".text = "2";
+  # Drill day flips this to "2". Reverted to "1" after the 2026-12-05 attempt so the
+  # flip is still an observable change: the watcher detects the drill generation by
+  # reading "2", which would otherwise already be true before any switch.
+  environment.etc."hermes-drill".text = "1";
 
   environment.systemPackages = (with pkgs; [
      curl

@@ -49,4 +49,5 @@ $COREUTILS/systemctl stop hermes-rebuild-rollback.timer || true
 $COREUTILS/systemctl reset-failed hermes-rebuild-rollback.service 2>/dev/null || true
 $COREUTILS/mkdir -p "$STATE"
 printf 'operator-ok %s\n' "$($COREUTILS/date -Is)" > "$HEALTHY"
+$COREUTILS/rm -f /home/smolpanda/.hermes/switch-needs-ok
 say "timer cancelled; healthy marker written"
