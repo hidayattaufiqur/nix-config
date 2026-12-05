@@ -154,10 +154,21 @@ ORGCHECK_PY="$PY"
 # jev: deterministic, no model. pii comes from `PII=<n>` markers in the state so
 # each fixture names its own score; the worst marker in the slice wins.
 cat > "$HOOKDIR/jev-score.py" <<'STUB'
-import json, re, sys
+import json, pathlib, re, sys
 s = json.load(sys.stdin)["state"]
 p = max([float(m) for m in re.findall(r"PII=([0-9.]+)", s)] or [0.03])
 secret = 0.9 if "SECRETMARK" in s else 0.02
+if "SECRETMARK" not in s and "SECRETTWICE" in s:
+    # Two consecutive samples over the threshold: a confirmed credential.
+    secret = 0.62
+if "SECRETONCE" in s:
+    # The same bytes score over the threshold, then well under it — the measured
+    # behaviour of the real classifier on a commit holding no credential. Counted
+    # across calls so the first sample straddles and the confirmation does not.
+    f = pathlib.Path(__file__).with_name("once.count")
+    n = int(f.read_text()) if f.exists() else 0
+    f.write_text(str(n + 1))
+    secret = 0.52 if n == 0 else 0.04
 print(json.dumps({"pii": p, "hint": p, "secret": secret}))
 STUB
 
@@ -512,6 +523,54 @@ need_repo "$r" && {
   fixture "$r" c.txt 'PII=0.30 CREDMARK'
   run "$r" && bad "11 CREDENTIAL under private policy must still BLOCK" ||
     ok "11 CREDENTIAL blocks in a private repo"
+}
+
+# ── 15. one over-threshold sample is NOT a credential; two are.
+# Measured 2026-12-05 on the installed gate: four commits with no credential of
+# any shape were refused at secret=0.51-0.56, and the same bytes re-scored
+# standalone gave 0.04-0.44. The classifier's spread on identical input is wider
+# than its distance from the 0.50 threshold, so a lone sample cannot be the
+# evidence for "this commit contains a credential".
+#
+# 15a: straddles — 0.52 then 0.04, exactly the noise pattern. Must PASS, and must
+# reach the agent (NEEDS_AGENT), because an unconfirmed score is undecided, not
+# clean. This is the regression the card is about.
+r="$(newrepo 'enigma-once' 'git@github.com:hidayattaufiqur/enigma.git')"
+need_repo "$r" && {
+  rm -f "$HOOKDIR/once.count"; rm -f "$TMP"/prompt.*
+  fixture "$r" c.txt 'SECRETONCE'
+  run "$r" && ok "15a single over-threshold score does not block" ||
+    bad "15a one noisy sample still refuses a clean commit (the defect)"
+  grep -qi 'not confirmed' "$TMP/out" && ok "15a2 refusal-free but flagged as unconfirmed" ||
+    bad "15a2 the unconfirmed score left no trace — it was silently treated as clean"
+  [ -f "$HOOKDIR/once.count" ] && [ "$(cat "$HOOKDIR/once.count")" -ge 2 ] &&
+    ok "15a3 the over-threshold slice was re-scored" ||
+    bad "15a3 no second call: one sample decided it after all"
+  n=$(ls "$TMP"/prompt.* 2>/dev/null | wc -l)
+  [ "$n" -ge 1 ] && ok "15a4 unconfirmed slice went to agent review ($n prompts)" ||
+    bad "15a4 unconfirmed slice reached no reviewer — silence is not clearance"
+}
+
+# 15b: the other direction. Two consecutive calls over the threshold still block,
+# and the refusal carries both scores so a human can audit the decision instead of
+# trusting a single number.
+r="$(newrepo 'enigma-twice' 'git@github.com:hidayattaufiqur/enigma.git')"
+need_repo "$r" && {
+  fixture "$r" c.txt 'SECRETTWICE'
+  run "$r" && bad "15b two consecutive over-threshold scores must BLOCK (it passed)" ||
+    ok "15b confirmed credential blocks"
+  grep -qi 'part 1: 0.62/0.62' "$TMP/out" && ok "15b2 the refusal carries the score pair" ||
+    bad "15b2 refusal does not name both scores — the decision is unauditable"
+}
+
+# 15c: the regex tier stays authoritative, so a real shape never waits on a
+# second sample. The stub reports secret=0.02 for this content — the block has to
+# come from the deterministic tier alone, in a private repo, before jev matters.
+r="$(newrepo 'enigma-shape' 'git@github.com:hidayattaufiqur/enigma.git')"
+need_repo "$r" && {
+  fixture "$r" c.txt 'token ghp_000000000000000000000000000000000000'
+  run "$r" && bad "15c a ghp_ shape passed — regex tier no longer authoritative" ||
+    ok "15c ghp_ shape blocks on the regex tier alone"
 }
 
 # ── 12. Documented residual risk: a shape-less credential under the speed skip.

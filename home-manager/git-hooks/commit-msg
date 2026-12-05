@@ -579,15 +579,19 @@ JEV_SECRET=0
 JEV_SCORED=0
 JEV_FAILED=""
 JEV_ALL=""
+# part:score for every slice whose secret came back over the block threshold.
+# Only these are re-scored — see the confirmation pass below.
+JEV_OVER=""
+jev_call() { # $1 = chunk file, $2 = part number; prints the classifier's JSON
+  { printf -- '--- COMMIT MESSAGE ---\n%s\n\n--- STAGED DIFF (part %s of %s) ---\n' "$MSG" "$2" "$NCHUNKS"
+    cat "$1"
+  } | "$PY" -c 'import json,sys;print(json.dumps({"state":sys.stdin.read()}))' \
+    | timeout "$JEV_TIMEOUT" "$PY" "$JEV_SCORE" 2>/dev/null
+}
 i=0
 for f in "${CHUNKS[@]}"; do
   i=$((i + 1))
-  OUT="$(
-    { printf -- '--- COMMIT MESSAGE ---\n%s\n\n--- STAGED DIFF (part %s of %s) ---\n' "$MSG" "$i" "$NCHUNKS"
-      cat "$f"
-    } | "$PY" -c 'import json,sys;print(json.dumps({"state":sys.stdin.read()}))' \
-      | timeout "$JEV_TIMEOUT" "$PY" "$JEV_SCORE" 2>/dev/null
-  )" || OUT=""
+  OUT="$(jev_call "$f" "$i")" || OUT=""
   if [ -z "$OUT" ]; then
     JEV_FAILED="${JEV_FAILED:+$JEV_FAILED, }part $i"
     JEV_FAILED_IDX="${JEV_FAILED_IDX:-} $i"
@@ -599,6 +603,7 @@ for f in "${CHUNKS[@]}"; do
   JEV_SCORED=$((JEV_SCORED + 1))
   ge "$P" "$JEV_PII" && JEV_PII="$P"
   ge "$S" "$JEV_SECRET" && JEV_SECRET="$S"
+  ge "$S" "$JEV_BLOCK_SECRET" && JEV_OVER="${JEV_OVER:+$JEV_OVER }$i:$S"
 done
 
 # A classifier outage is not a verdict. It used to be folded in by setting both
@@ -620,11 +625,43 @@ fi
 
 # Credentials block in every repo. This is the whole point of the split: a
 # private repo may hold the operator's own data on purpose, but never a key.
-# Skipped when jev never answered — a score of 1.0 that came from an outage is
-# not evidence of a credential.
-if [ "$JEV_SCORED" -gt 0 ] && ge "$JEV_SECRET" "$JEV_BLOCK_SECRET"; then
+#
+# A credential block needs DETERMINISM, not one sample. Measured 2026-12-05 on
+# the installed gate: four commits holding no credential of any shape were
+# refused at secret=0.51-0.56, and re-scoring the same bytes standalone gave
+# 0.04-0.44. The classifier's own spread on identical input is wider than its
+# distance from the 0.50 threshold, so a single sample is not evidence.
+#
+# One over-threshold sample now earns a SECOND call on that same slice. Both
+# over -> block, and the pair goes in the refusal so it is auditable. Either
+# under -> jev is undecided on this content, and the agent tier reads the slice
+# instead. Cost is bounded: only slices already over are re-scored (~1s each).
+#
+# The regex tier above is untouched and stays authoritative — a real ghp_ /
+# AKIA / PEM shape never reaches this code, so it never waits on a second call.
+jev_confirm() { # $1 = part number, $2 = the first score; sets JEV_CONFIRMED
+  local _f="${CHUNKS[$(( $1 - 1 ))]}" _s2 _out
+  [ -f "$_f" ] || return 0
+  _out="$(jev_call "$_f" "$1")" || _out=""
+  [ -n "$_out" ] && JEV_ALL+=" $_out"
+  _s2="$(printf '%s' "$_out" | "$PY" -c 'import json,sys;print(json.load(sys.stdin)["secret"])' 2>/dev/null)"
+  # A confirmation that could not run is not a confirmation: the first sample
+  # stands unproven, so the slice is unverified -> agent. Unverified is never
+  # clean, and it is never a block either.
+  if [ -n "$_s2" ] && ge "$_s2" "$JEV_BLOCK_SECRET"; then
+    JEV_CONFIRMED="${JEV_CONFIRMED:+$JEV_CONFIRMED, }part $1: $2/$_s2"
+  else
+    NEEDS_AGENT=1
+    note "gate: jev secret=$2 on part $1 not confirmed (${_s2:-no answer}) — agent review, not a credential block"
+  fi
+}
+
+JEV_CONFIRMED=""
+for _os in $JEV_OVER; do jev_confirm "${_os%%:*}" "${_os#*:}"; done
+
+if [ -n "$JEV_CONFIRMED" ]; then
   printf '\n\033[31mjev\033[0m %s\n' "$JEV_ALL" >&2
-  fail "this commit contains a credential (jev: secret=$JEV_SECRET, worst of $JEV_SCORED scored slices).
+  fail "this commit contains a credential (jev: $JEV_CONFIRMED — two consecutive calls at or over $JEV_BLOCK_SECRET).
        Remove it, and rotate it if it was ever real."
 fi
 
