@@ -162,12 +162,18 @@ fi
 
 # Warn instead of blocking. Under the public policy this is a plain block; the
 # helper keeps every caller honest about which policy it is running under.
+# log_warn is split out because one caller — an UNDECIDED janus slice — must
+# record what happened without ever refusing: one BLOCK sample and one ALLOW
+# sample is a tie, and a tie is not evidence for a block.
+log_warn() { # $1 = class, $2 = detail for the log
+  mkdir -p "$CACHE_DIR"
+  printf '%s\t%s\t%s\t%s\n' "$(date -Is)" "$REPO_NAME" "$1" "${2//$'\n'/\\n}" >> "$WARN_LOG"
+}
 warn_or_fail() { # $1 = class, $2 = block message, $3 = detail for the log
   if [ "$GATE_POLICY" != "private" ]; then
     fail "$2"
   fi
-  mkdir -p "$CACHE_DIR"
-  printf '%s\t%s\t%s\t%s\n' "$(date -Is)" "$REPO_NAME" "$1" "${3//$'\n'/\\n}" >> "$WARN_LOG"
+  log_warn "$1" "$3"
   note "gate: $1 not blocking (private repo) — logged to $WARN_LOG"
 }
 
@@ -801,8 +807,8 @@ The diff below may be one slice of a larger commit ($2).
 
 Reply with exactly one line and nothing else:
   ALLOW
-  FLAG: <personal or third-party data you noticed, and where>
-  CREDENTIAL: <the literal credential you saw, and where>
+  FLAG: <the exact token you objected to, quoted, then the file and line it is on>
+  CREDENTIAL: <the literal credential, then the file and line it is on>
 
 CREDENTIAL is not a warning. It blocks the commit in every repository, including
 this private one, because a key that reaches a private remote is still a leaked
@@ -873,8 +879,13 @@ own; the whole file list follows the slice.
 
 Reply with exactly one line and nothing else:
   ALLOW
-  BLOCK: <what personal data is disclosed, and where>
-  CREDENTIAL: <the literal credential you saw, and where>
+  BLOCK: <the exact token you objected to, quoted, then the file and line it is on>
+  CREDENTIAL: <the literal credential, then the file and line it is on>
+
+Every refusal must name the token: an answer of just BLOCK, with no `: reason`,
+is unreadable and the gate treats it as a fault, not a refusal. Say where the
+token is — the operator has to find it against the already-public baseline in one
+read, and cannot do that from a tier name.
 
 CREDENTIAL and BLOCK both refuse the commit; name CREDENTIAL when what you saw
 is a key, token, password or private key rather than personal data, because the
@@ -886,14 +897,47 @@ EOF
 }
 
 # One agent call per chunk. The prompt is the only diff-bearing argument, so it
-# stays under MAX_ARG_STRLEN. Any slice that blocks blocks the commit; every
-# slice must answer ALLOW or the commit is refused.
+# stays under MAX_ARG_STRLEN. Any slice that blocks twice blocks the commit; every
+# slice must answer ALLOW, or be undecided, or the commit is refused.
 #
 # The reviewer is spawned with the kanban worker's own HERMES_KANBAN_* env
 # stripped. git inherits it when an agent commits, and a `hermes` child that
 # sees HERMES_KANBAN_TASK believes it is a board worker: it answers about the
 # task instead of the diff, and the gate blocks on "unexpected answer". The gate
 # must judge the commit, not the session that produced it.
+janus_call() { # $1 = chunk file, $2 = label
+  local _p
+  _p="$(gate_prompt "$1" "$2")"
+  env -u HERMES_KANBAN_TASK -u HERMES_KANBAN_RUN_ID -u HERMES_KANBAN_DB \
+    -u HERMES_KANBAN_BOARD -u HERMES_KANBAN_WORKSPACE -u HERMES_KANBAN_WORKSPACES_ROOT \
+    -u HERMES_KANBAN_CLAIM_LOCK \
+    timeout "$GATE_TIMEOUT" "$HERMES" --profile "$JANUS_PROFILE" chat -Q -t "" \
+    -q "$_p" 2>&1 | grep -viE '^session_id:|^$' | tail -5
+}
+
+# Answer -> keyword. Empty means "not a usable verdict", and that includes the
+# bare tier name: `BLOCK` with no `: reason` is a refusal nobody can adjudicate
+# against the already-public baseline, so it is an unreadable answer, not a
+# block. Measured 2026-12-05: 8e95c1bc was refused once with the detail
+# `janus` alone and allowed on 7 of 7 standalone re-runs — a verdict that
+# carries no reason cannot be told apart from a coin flip, and a gate nobody
+# can audit trains --no-verify.
+vtype() { # $1 = raw answer; prints CREDENTIAL|BLOCK|FLAG|ALLOW, or nothing
+  local _t
+  _t="$(printf '%s\n' "$1" | grep -oiE '^[[:space:]]*(ALLOW|BLOCK|CREDENTIAL|FLAG)\b' |
+        head -1 | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')"
+  case "$_t" in
+    ALLOW) printf 'ALLOW' ;;
+    # A block-class answer without its reason is not a verdict: nothing to log,
+    # nothing to adjudicate. Only ALLOW stands alone.
+    BLOCK|CREDENTIAL|FLAG)
+      [ -n "$(vreason "$1" "$_t")" ] && printf '%s' "$_t" ;;
+  esac
+}
+vreason() { # $1 = raw answer, $2 = keyword; prints the text after `KEY:`
+  printf '%s\n' "$1" | sed -nE "s/^[[:space:]]*$2:[[:space:]]*//Ip" | head -5
+}
+
 # Agent review order. A slice jev failed to score has had no classifier pass at
 # all, so it is reviewed FIRST: if the envelope cap or a timeout truncates the
 # run, the slices that were never scored are the ones that got read. Reviewing in
@@ -924,11 +968,8 @@ while IFS= read -r _f; do REVIEW_ORDER+=("$_f"); done < <(agent_chunks)
 i=0
 for f in "${REVIEW_ORDER[@]}"; do
   i=$((i + 1))
-  VERDICT="$(env -u HERMES_KANBAN_TASK -u HERMES_KANBAN_RUN_ID -u HERMES_KANBAN_DB \
-    -u HERMES_KANBAN_BOARD -u HERMES_KANBAN_WORKSPACE -u HERMES_KANBAN_WORKSPACES_ROOT \
-    -u HERMES_KANBAN_CLAIM_LOCK \
-    timeout "$GATE_TIMEOUT" "$HERMES" --profile "$JANUS_PROFILE" chat -Q -t "" \
-    -q "$(gate_prompt "$f" "part $i of $NCHUNKS")" 2>&1 | grep -viE '^session_id:|^$' | tail -5)"
+  PART="part $i of $NCHUNKS"
+  VERDICT="$(janus_call "$f" "$PART")"
 
   # Unverified is not clean. No answer means this slice was never looked at, so it
   # fails in EVERY repo — under the private policy warn_or_fail would downgrade it
@@ -936,50 +977,73 @@ for f in "${REVIEW_ORDER[@]}"; do
   # on the strength of a provider outage. The last slice is the common place to
   # hide one, and it is the slice most likely to be the one that timed out.
   if [ -z "$VERDICT" ]; then
-    fail "janus gate produced no verdict on diff part $i of $NCHUNKS
+    fail "janus gate produced no verdict on diff $PART
        (timeout ${GATE_TIMEOUT}s or provider error). Refusing to commit
        unreviewed: a slice nobody read is not a slice that is clean.
        Retry, or: JANUS_GATE=off git commit ..."
   fi
 
+  T="$(vtype "$VERDICT")"
+  [ "$T" = "ALLOW" ] && continue
+
   # A credential blocks everywhere. Checked before the policy-sensitive branches
-  # below so no policy can downgrade it to a warning.
-  if printf '%s' "$VERDICT" | grep -qiE '^[[:space:]]*CREDENTIAL'; then
-    REASON="$(printf '%s' "$VERDICT" | sed -n 's/^[[:space:]]*CREDENTIAL:[[:space:]]*//Ip' | head -5)"
-    printf '\n\033[31mjanus\033[0m %s\n' "$REASON" >&2
-    fail "this commit contains a credential (janus, diff part $i of $NCHUNKS).
+  # below so no policy can downgrade it to a warning. It gets no second sample:
+  # the refusal names a literal token, so one read adjudicates it, and asking a
+  # second time could only turn a real key into a tie.
+  if [ "$T" = "CREDENTIAL" ]; then
+    printf '\n\033[31mjanus\033[0m %s\n' "$(vreason "$VERDICT" CREDENTIAL)" >&2
+    fail "this commit contains a credential (janus, diff $PART).
        Remove it, and rotate it if it was ever real. A credential is not a
        warning in any repository, private included."
   fi
 
-  if printf '%s' "$VERDICT" | grep -qiE '^[[:space:]]*FLAG'; then
-    REASON="$(printf '%s' "$VERDICT" | sed -n 's/^[[:space:]]*FLAG:[[:space:]]*//Ip' | head -5)"
+  if [ "$T" = "FLAG" ]; then
+    REASON="$(vreason "$VERDICT" FLAG)"
     printf '\n\033[33mjanus\033[0m %s\n' "$REASON" >&2
-    warn_or_fail "janus FLAG on part $i of $NCHUNKS" "janus flagged this commit (diff part $i of $NCHUNKS)." "part $i: $REASON"
+    warn_or_fail "janus FLAG on $PART" "janus flagged this commit (diff $PART)." "$PART: $REASON"
     continue
   fi
 
-  if printf '%s' "$VERDICT" | grep -qiE '^[[:space:]]*BLOCK'; then
-    REASON="$(printf '%s' "$VERDICT" | sed -n 's/^[[:space:]]*BLOCK:[[:space:]]*//Ip' | head -5)"
-    printf '\n\033[31mjanus\033[0m %s\n' "$REASON" >&2
-    warn_or_fail "janus BLOCK on part $i of $NCHUNKS" "janus blocked this commit (diff part $i of $NCHUNKS). Keep the data in
-       \$HERMES_HOME, or rephrase so the commit describes the mechanism rather
-       than the person." "part $i: $REASON"
-    continue
-  fi
-
-  if ! printf '%s' "$VERDICT" | grep -qiE '^[[:space:]]*ALLOW\b'; then
-    # Unparseable is not a verdict, so it fails in EVERY repo — the same rule as no
-    # verdict at all. Under the private policy this used to go through warn_or_fail
-    # and log a line, which meant a provider error page, a usage banner, a markdown
-    # fence or a truncated reply all counted as clearance: the slice was never
-    # judged, yet the commit proceeded. An answer nobody can read is not an answer.
+  # Unreadable is not a verdict, so it fails in EVERY repo — the same rule as no
+  # verdict at all. Under the private policy this used to go through warn_or_fail
+  # and log a line, which meant a provider error page, a usage banner, a markdown
+  # fence or a truncated reply all counted as clearance: the slice was never
+  # judged, yet the commit proceeded. An answer nobody can read is not an answer.
+  if [ "$T" != "BLOCK" ]; then
     printf '%s\n' "$VERDICT" >&2
-    fail "janus returned an unexpected answer on diff part $i of $NCHUNKS (above).
+    fail "janus returned an unexpected answer on diff $PART (above).
        Treating it as a block: a reviewer that answered something unreadable did
        not clear this commit. Retry, or: JANUS_GATE=off git commit ... (posts a
        notice)."
   fi
+
+  # A prose block needs DETERMINISM, not one sample. The reviewer is a
+  # non-deterministic model: 8e95c1bc was refused by one run and allowed by 7 of
+  # 7 standalone re-runs of the same bytes, so a single BLOCK is a coin flip, and
+  # an operator who learns that stops trusting the gate. One BLOCK earns a SECOND
+  # call on the same slice. Both object -> refuse, quoting both reasons. Anything
+  # else (ALLOW, FLAG, an unreadable second answer) is a TIE, and a tie is
+  # undecided: the operator sees a FLAG naming both answers, not a refusal. A
+  # confirmation that could not run is not a confirmation — same rule as jev.
+  # Cost is bounded: only slices already blocked are called twice.
+  VERDICT2="$(janus_call "$f" "$PART")"
+  T2="$(vtype "$VERDICT2")"
+  R1="$(vreason "$VERDICT" BLOCK)"
+  R2="$(vreason "$VERDICT2" "$T2")"
+  case "$T2" in
+    BLOCK|CREDENTIAL)
+      printf '\n\033[31mjanus\033[0m %s\n\033[31mjanus\033[0m %s\n' "$R1" "$R2" >&2
+      warn_or_fail "janus BLOCK x2 on $PART" "janus blocked this commit twice (diff $PART).
+       First read:  $(printf '%s' "$R1" | head -1)
+       Second read: $(printf '%s' "$R2" | head -1)
+       Keep the data in \$HERMES_HOME, or rephrase so the commit describes the
+       mechanism rather than the person." "$PART: $R1 | $T2: $R2"
+      continue ;;
+  esac
+  printf '\n\033[33mjanus\033[0m UNDECIDED on %s — the reviewer blocked once and did not block again.\n' "$PART" >&2
+  printf '\033[33m  first:  %s\n  second: %s\033[0m\n' "${R1:-$VERDICT}" "${R2:-${VERDICT2:-no answer}}" >&2
+  log_warn "janus UNDECIDED on $PART" "$PART: BLOCK: $R1 | ${T2:-unreadable}: $R2"
+  note "gate: janus is undecided on $PART — logged to $WARN_LOG, not refused"
 done
 
 mkdir -p "$CACHE_DIR" && printf 'janus: reviewed %s parts (%s)\n' "$NCHUNKS" "$GATE_POLICY" > "$CACHE_FILE"

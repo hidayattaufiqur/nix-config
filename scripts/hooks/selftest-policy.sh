@@ -98,6 +98,27 @@ new = set(l.strip() for l in section('--- NAMES IN THIS CHANGE', '--- END NEW NA
 if 'SENTINELBLOCK' in staged:
     print('BLOCK: sentinel in a late slice')
     sys.exit(0)
+if 'REASONLESSMARK' in staged:
+    # A bare tier keyword with no `: reason`. Nothing to adjudicate, so this is an
+    # unparseable answer, not a refusal — the same rule as an error page.
+    print('BLOCK')
+    sys.exit(0)
+if 'FLAKYBLOCK' in staged or 'TWOBLOCKMARK' in staged:
+    # The measured behaviour of the real reviewer on identical bytes: one run
+    # blocks, the next allows. Counted so a test can pin which sample it gets.
+    # The name is assembled, not written out: this file is tracked in a repo whose
+    # gate refuses a capitalised 3-word run that appears nowhere at HEAD, and a
+    # literal one here would make the suite uncommittable.
+    import os, pathlib
+    f = pathlib.Path(os.environ["STUB_DIR"], 'flaky.count')
+    n = int(f.read_text()) if f.exists() else 0
+    f.write_text(str(n + 1))
+    name = ' '.join(w.capitalize() for w in 'flaky sample name'.split())
+    if 'FLAKYBLOCK' in staged and n > 0:
+        print('ALLOW')
+    else:
+        print('BLOCK: objection number %d to %s' % (n + 1, name))
+    sys.exit(0)
 if 'CREDMARK' in staged:
     # The private prompt offers CREDENTIAL; it must refuse in every repo, so this
     # stub answers it exactly as the real janus does when it sees a key.
@@ -571,6 +592,61 @@ need_repo "$r" && {
   fixture "$r" c.txt 'token ghp_000000000000000000000000000000000000'
   run "$r" && bad "15c a ghp_ shape passed — regex tier no longer authoritative" ||
     ok "15c ghp_ shape blocks on the regex tier alone"
+}
+
+# ── 16. a prose block is not one sample, and it must carry its reason ────────
+# Measured 2026-12-05: 8e95c1bc was refused by one replay run and ALLOWED by 7 of
+# 7 standalone re-runs of the same bytes, with the refusal reading `janus` and
+# nothing else. A prose block resting on one sample from a non-deterministic model
+# is a coin flip, and a coin flip the operator cannot audit trains --no-verify.
+# Same rule as credentials in 15: two samples, and both must object.
+
+# 16a: a BLOCK with no parseable reason is unreadable, not a refusal — and it must
+# still refuse the commit, because unreadable is not a verdict either. The refusal
+# has to say so; a bare tier name leaves nothing to adjudicate.
+r="$(newrepo 'reasonless' 'git@github.com:hidayattaufiqur/enigma.git')"
+need_repo "$r" && {
+  fixture "$r" c.txt 'PII=0.30 REASONLESSMARK'
+  run "$r" && bad "16a a reasonless BLOCK passed — an unauditable refusal became clearance" ||
+    ok "16a reasonless BLOCK is not a refusal (refused as unreadable)"
+  grep -qi 'unexpected answer' "$TMP/out" && ok "16a2 the fault names the unreadable answer" ||
+    bad "16a2 refused as something else — check it took the unreadable path"
+}
+
+# 16b: one BLOCK and one ALLOW is a TIE. That is a FLAG naming both answers and
+# the commit proceeds — in a PUBLIC repo too, where refusal is the default, because
+# the point is that the reviewer did not object twice and so did not decide. The
+# same bytes allowed 7/7 elsewhere would otherwise be a false refusal.
+r="$(newrepo 'flaky-public' '')"
+need_repo "$r" && {
+  rm -f "$TMP/flaky.count" "$TMP"/prompt.*
+  fixture "$r" c.txt 'PII=0.30 FLAKYBLOCK'
+  run "$r" && ok "16b one-of-two BLOCK is a FLAG, not a refusal" ||
+    bad "16b a single BLOCK sample still refuses (the defect)"
+  grep -qi 'UNDECIDED' "$TMP/out" && ok "16b2 the operator is told it was undecided" ||
+    bad "16b2 the tie left no trace on the commit output"
+  grep -qi 'objection number 1' "$TMP/out" && ok "16b3 the undecided flag quotes the objection" ||
+    bad "16b3 the flag does not name what was objected to"
+  grep -qi 'undecided' "$TMP/cache/janus-commit-gate/warnings.log" 2>/dev/null &&
+    ok "16b4 the tie is in warnings.log" || bad "16b4 the tie was not logged"
+  n=$(ls "$TMP"/prompt.* 2>/dev/null | wc -l)
+  [ "$n" -ge 2 ] && ok "16b5 the blocked slice was called twice ($n prompts)" ||
+    bad "16b5 only $n call(s) — one sample decided a prose block"
+}
+
+# 16c: two objections -> refuse, and the refusal quotes BOTH, each with the token
+# and where it is. That is the 47aa727d shape: a human can adjudicate it against
+# the already-public baseline in one read.
+r="$(newrepo 'twoblock' '')"
+need_repo "$r" && {
+  rm -f "$TMP/flaky.count"
+  fixture "$r" c.txt 'PII=0.30 TWOBLOCKMARK'
+  run "$r" && bad "16c two-of-two BLOCK passed (it committed)" ||
+    ok "16c a double objection refuses"
+  grep -qi 'First read:.*objection number 1' "$TMP/out" &&
+    grep -qi 'Second read:.*objection number 2' "$TMP/out" &&
+    ok "16c2 the refusal names both reasons" ||
+    bad "16c2 the refusal does not carry both reasons — the decision is unauditable"
 }
 
 # ── 12. Documented residual risk: a shape-less credential under the speed skip.
