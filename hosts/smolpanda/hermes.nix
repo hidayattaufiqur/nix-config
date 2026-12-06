@@ -1455,7 +1455,7 @@ in
   # so a switch that changes nothing yields the identical toplevel, the rollback target
   # equals the live generation, and the rollback correctly reports "already on the target
   # — nothing to do". That is right behaviour and a useless drill. Seen 2026-12-06 14:58.
-  environment.etc."hermes-drill-marker".text = "drill-01\n";
+  environment.etc."hermes-drill-marker".text = "drill-02\n";
 
   systemd.paths.hermes-rebuild = {
     description = "Watch for the Hermes rebuild trigger file";
