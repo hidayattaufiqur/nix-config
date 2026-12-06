@@ -1179,7 +1179,19 @@ in
           Type = "oneshot";
           User = "root";
           WorkingDirectory = "/home/smolpanda/nix-config";
-          Environment = "PATH=${pkgs.nix}/bin:${pkgs.git}/bin:${pkgs.coreutils}/bin:/run/current-system/sw/bin";
+          Environment = [
+            "PATH=${pkgs.nix}/bin:${pkgs.git}/bin:${pkgs.coreutils}/bin:/run/current-system/sw/bin"
+            # DRILL OVERRIDE, and nothing else reads it. The post-check compares the
+            # gateway's resolved api_url against the Nix option; pointing this at any
+            # other value makes that comparison fail deterministically, BEFORE a gateway
+            # is restarted, so the rollback can be exercised without damaging anything.
+            #
+            # Empty by default, which the post-check treats as "no override" and falls
+            # back to the option value. Arming the drill is then a drop-in that sets this
+            # variable plus a trigger touch: no edit, no rebuild, and nothing to remember
+            # to revert in a commit.
+            "HINDSIGHT_EXPECT_URL_OVERRIDE="
+          ];
           # Snapshot the flake into a root-owned location: Nix refuses to open
           # a git repo owned by another user, so the agent's repo
           # (/home/smolpanda) must be copied before the root switch can read it.
@@ -1292,7 +1304,13 @@ in
             ''}"
           ];
           ExecStart = "${pkgs.nixos-rebuild}/bin/nixos-rebuild switch --flake /root/.hermes-rebuild-flake#smolpanda";
-          ExecStartPost = "${pkgs.python3}/bin/python3 ${postSwitch} --expect-url ${hindsightApiUrl} --expect-bank ${hindsightBankId}";
+          # --expect-url falls back to the option value when the override is empty, so a
+          # normal switch is byte-for-byte the same command as before.
+          ExecStartPost = "${pkgs.writeShellScript "hermes-post-switch" ''
+            exec ${pkgs.python3}/bin/python3 ${postSwitch} \
+              --expect-url "''${HINDSIGHT_EXPECT_URL_OVERRIDE:-${hindsightApiUrl}}" \
+              --expect-bank ${hindsightBankId}
+          ''}";
 
           # A FAILED SWITCH MUST BE VISIBLE. ExecStartPost only runs when ExecStart
           # succeeds, so a switch that fails to apply would otherwise leave the
