@@ -106,6 +106,13 @@ let
   copilotRetireEpoch = builtins.substring 0 8 (builtins.hashString "sha256"
     (builtins.readFile ./retire-copilot.py));
 
+  # NO epoch for the janus plugin pin, deliberately. Every other derived token in this
+  # file exists because a long-lived gateway process caches a file that activation
+  # rewrites. janus has no gateway unit: the gate hook runs `hermes --profile janus` per
+  # call and the dispatcher spawns a worker per card, so every janus process reads
+  # config.yaml fresh at startup and picks the pin up on its next run. An epoch here would
+  # be a token with no consumer -- it would look like it did something.
+
   # soulEpoch: hash of the SOUL.md sources, for the same reason as the two epochs
   # above. SOUL.md is listed in restartTriggers, but the activation script WRITES
   # the profile's SOUL.md at install time — after restartTriggers has taken its
@@ -878,6 +885,26 @@ in
     lib.stringAfter [ "users" "hermes-kanban-caps" ] ''
       ${pkgs.python3}/bin/python3 ${./retire-copilot.py} \
         /var/lib/hermes/.hermes/profiles/atlas/config.yaml || true
+    '';
+
+  # ── janus's plugins.enabled, pinned without ponytail ─────────────────────
+  # janus is the reviewer inside the commit gate. Ponytail is a per-turn ruleset
+  # injector: it writes "PONYTAIL MODE ACTIVE" into the system prompt of every turn,
+  # including the gate call, on top of a prompt that already asks for a one-line
+  # verdict. Verified 2026-12-06 by removing it and re-running the same gate call: the
+  # text disappeared, and 9router's own completion carries no PONYTAIL, so the profile
+  # plugin was the only source.
+  #
+  # Hand-disabling it in config.yaml is not durable -- worker config.yaml files are
+  # CLI-owned, so the next rewrite puts it back. This pins it declaratively instead.
+  #
+  # NOT `|| true`: a failure here leaves the injector enabled, which is the exact defect
+  # being fixed. The patcher is idempotent and prints "already pinned" when there is
+  # nothing to do, so a noisy success costs nothing and a silent failure is impossible.
+  system.activationScripts.hermes-janus-plugin-pin =
+    lib.stringAfter [ "users" "hermes-copilot-retire" ] ''
+      ${pkgs.python3}/bin/python3 ${./pin-plugins.py} \
+        /var/lib/hermes/.hermes/profiles/janus/config.yaml janus --disable ponytail
     '';
 
   # ── proactive-gate plugin install ────────────────────────────────────────
