@@ -377,6 +377,20 @@ def main() -> int:
     r = run(["git", "commit", "-F", str(msgfile)], cwd=CLONE, check=False)
     print(r.stdout.strip() or r.stderr.strip()[:1500])
     if r.returncode != 0:
+        # A blocked commit and a crash both exit nonzero, and under systemd the only visible
+        # difference was `status=1/FAILURE`. Observed 2026-12-06 17:47: a committed-looking
+        # run left 33 files staged and the unit "failed" with no explanation, because the
+        # PRIVATE gate's note tier is model-reviewed and not deterministic. Whatever the
+        # cause, an uncommitted sync must say so and must not look like a successful one.
+        print(
+            f"sync: COMMIT BLOCKED (git exit {r.returncode}). Nothing was pushed. The "
+            f"staging area holds {len(run(['git','diff','--cached','--name-only'], cwd=CLONE).stdout.split())} "
+            "file(s); the commit message or content needs fixing. Re-run to retry.",
+            file=sys.stderr)
+        action_notice(
+            f"**{BRANCH} sync blocked at commit** — nothing pushed. The commit was refused "
+            f"(git exit {r.returncode}); see journalctl --user -u hermes-live-sync. "
+            "Retrying is safe: the sync is idempotent.")
         return r.returncode
 
     sha = run(["git", "rev-parse", "HEAD"], cwd=CLONE).stdout.strip()
