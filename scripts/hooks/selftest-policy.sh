@@ -812,5 +812,34 @@ need_repo "$r" && {
   mv "$TMP/jev-score.py.bak2" "$HOOKDIR/jev-score.py"
 }
 
+# ── 18. a deletion is a reduction, never a disclosure.
+# jev cannot tell direction: a `-` line stating a personal value reads as "this
+# text states a personal value" and scored a pure deletion at 0.58. The gate must
+# never refuse the commit that SCRUBS data — otherwise the only way to remove a
+# leak is --no-verify, which is the reflex the gate exists to prevent. The hook
+# strips `-` lines before the classifier sees a slice, so the classifier judges
+# the tree AFTER the commit.
+#
+# The stub returns pii from the highest PII= marker anywhere in the state, so a
+# deletion carrying PII=0.9 exercises exactly this path: unfiltered it blocks,
+# filtered it passes.
+r="$(newrepo deletion-pub '')"
+need_repo "$r" && {
+  # commit the personal line first, bypassing the gate, so it is in HEAD
+  printf 'keep this\nPII=0.9 secret note here\n' > "$r/d.txt"
+  git -C "$r" add d.txt
+  git -C "$r" commit -qm "docs: seed" --no-verify >/dev/null 2>&1
+  # now DELETE that line — the resulting file holds no personal value
+  printf 'keep this\n' > "$r/d.txt"
+  git -C "$r" add d.txt
+  run "$r" && ok "18 deleting a personal line is allowed (nothing is disclosed)" ||
+    bad "18 the gate refused the commit that REMOVES personal data"
+  # and the reverse must still block: the same line ADDED back
+  printf 'keep this\nPII=0.9 secret note here\n' > "$r/d.txt"
+  git -C "$r" add d.txt
+  run "$r" && bad "18b re-adding the personal line passed — deletions are filtered too broadly" ||
+    ok "18b re-adding the personal line still BLOCKS"
+}
+
 echo
 if [ "$fail" = 0 ]; then echo "ALL PASS"; else echo "FAILURES"; exit 1; fi
