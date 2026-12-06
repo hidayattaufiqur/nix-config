@@ -1334,7 +1334,26 @@ in
               # (hermes-rebuild-notify), not a "-onfailure" name that resolves to nothing.
               # And DRY-RUN FIRST: a timer armed into a script that cannot run is worse
               # than no timer, because it looks guarded.
-              ${pkgs.systemd}/bin/systemd-run --quiet --collect --on-active=15min \
+              # THE FUSE. 15 minutes by default; a file can shorten it for a drill, so
+              # the rollback can be proved in three minutes instead of fifteen. This is
+              # the only way to test it without also testing the operator's patience.
+              #
+              # Validated rather than trusted: systemd-run takes an arbitrary --on-active
+              # string, and a malformed one fails the arm, which fails the switch. An
+              # unreadable or empty file falls back to the production value.
+              DELAY=15min
+              DELAY_FILE=/home/smolpanda/.hermes/rollback-delay
+              if [ -r "$DELAY_FILE" ]; then
+                CANDIDATE="$(cat "$DELAY_FILE" 2>/dev/null || true)"
+                case "$CANDIDATE" in
+                  [0-9]|[0-9][0-9]|[0-9]s|[0-9][0-9]s|[0-9]m|[0-9][0-9]m|[0-9]min|[0-9][0-9]min)
+                    DELAY="$CANDIDATE"
+                    echo "rollback fuse shortened to $DELAY by $DELAY_FILE" ;;
+                  "") : ;;
+                  *) echo "ignoring $DELAY_FILE (\"$CANDIDATE\" is not a duration); using $DELAY" ;;
+                esac
+              fi
+              ${pkgs.systemd}/bin/systemd-run --quiet --collect --on-active="$DELAY" \
                 --unit=hermes-rebuild-rollback \
                 -p OnFailure=hermes-rebuild-notify.service \
                 ${pkgs.bash}/bin/bash ${rollbackScript} --execute
