@@ -13,6 +13,21 @@ let
   # switch deploys a committed, fetched revision rather than a local working copy.
   harness = "${enigma}/hermes";
 
+  # ── Assembled SOUL.md, one per profile ───────────────────────────────────
+  # Every profile's SOUL is hermes/personas/_shared.md + a blank line + its own
+  # <profile>-SOUL.md. Assembled HERE rather than committed pre-joined so the
+  # shared block has exactly one source: if it lived in each file, seven copies
+  # would drift and nothing would notice.
+  #
+  # `install` copies these, so the mode/owner below still apply and the content
+  # stays byte-identical to what this derivation produced -- which is what the
+  # build proof compares against.
+  personas = "${harness}/personas";
+  sharedSoul = builtins.readFile "${personas}/_shared.md";
+  soulFor = name: builtins.toFile "SOUL-${name}.md"
+    (sharedSoul + "\n" + builtins.readFile "${personas}/${name}-SOUL.md");
+  soulProfiles = [ "atlas" "dossier" "eris" "janus" "nix" "pandr" ];
+
   # The Hindsight endpoint, defined once. The gateway config and the post-switch
   # verifier both read it from here, so "what the option says" and "what the check
   # expects" cannot drift -- which is the whole point of passing it as an argument
@@ -104,10 +119,13 @@ let
   # default-SOUL.md was missing from this hash until 2026-12-03, so an edit to it
   # never restarted the default gateway — the exact silent-stale-SOUL failure this
   # epoch exists to prevent. It installs to both the default and pandr profiles.
+  # Hashes the SOURCES of all eight files (the shared block plus every profile
+  # body), so an edit to _shared.md restarts every gateway that reads it -- the
+  # failure mode this epoch exists for, now that seven SOULs share one block.
   soulEpoch = builtins.substring 0 8 (builtins.hashString "sha256"
-    (builtins.readFile "${harness}/personas/atlas-SOUL.md"
-     + builtins.readFile "${harness}/personas/dossier-SOUL.md"
-     + builtins.readFile "${harness}/personas/default-SOUL.md"));
+    (sharedSoul
+     + builtins.readFile "${personas}/default-SOUL.md"
+     + lib.concatStrings (map (n: builtins.readFile "${personas}/${n}-SOUL.md") soulProfiles)));
 
   # researchSourcesEpoch: hash of the rsrc SKILL.md, for the same reason as
   # soulEpoch above. Adding a PACKAGE bumps no epoch, so without this a switch
@@ -383,6 +401,18 @@ in
       config.sops.templates."hermes-9router.env".path
       config.sops.templates."hermes-hindsight.env".path
     ];
+    # Auto-recall and auto-retain belong to MASTERMIND ONLY.
+    #
+    # They used to live in the shared hindsight template, which is rendered into
+    # .hermes/.env and therefore reachable by every profile -- so all seven had
+    # them armed and nobody had decided that. Declaring them here puts them in
+    # this unit's environment and in the .env this module seeds from
+    # cfg.environment, and in no worker's. Enabling the memory provider on a
+    # worker is now a separate, explicit decision instead of a silent side effect.
+    environment = {
+      HINDSIGHT_AUTO_RECALL = "true";
+      HINDSIGHT_AUTO_RETAIN = "true";
+    };
     settings = {
       # Global model: CommandCode Provider API — fully qualified
       # provider/model so bare 'ox-alpha' never fuzzy-matches onto
@@ -767,16 +797,22 @@ in
   # hosts/smolpanda/atlas-SOUL.md, not the profile dir (activation overwrites
   # it on every switch, and the epoch bump above restarts the gateway).
   # Content = the shared Hindsight policy + the D365FO evidence-first steer.
-  system.activationScripts.hermes-atlas-soul = lib.stringAfter [ "users" ] ''
-    install -o smolpanda -g users -m 0660 -D ${harness}/personas/atlas-SOUL.md /var/lib/hermes/.hermes/profiles/atlas/SOUL.md
-  '';
-
-  # Dossier's SOUL.md was hand-written in the profile dir and unmanaged until
-  # now (2026-10-10); hosts/smolpanda/dossier-SOUL.md is its current content
-  # plus the jev steer, so the flake OWNS it from here on.
-  system.activationScripts.hermes-dossier-soul = lib.stringAfter [ "users" ] ''
-    install -o smolpanda -g users -m 0660 -D ${harness}/personas/dossier-SOUL.md /var/lib/hermes/.hermes/profiles/dossier/SOUL.md
-  '';
+  # ── Every profile's SOUL.md, assembled from _shared + its own body ────────
+  # One script for all seven. Previously atlas and dossier had their own and
+  # default+pandr shared default-SOUL.md; that split predates the shared block
+  # and would now be seven near-copies of the assembly rule.
+  #
+  # eris/janus/nix/pandr were runtime files until 2026-12-06. They are flake-owned
+  # from here: a SOUL that activation overwrites cannot also be the mutable copy,
+  # and a worker whose personality is hand-edited in its profile dir is a worker
+  # the next switch silently reverts.
+  system.activationScripts.hermes-souls = lib.stringAfter [ "users" ] (
+    ''
+      install -o smolpanda -g users -m 0660 -D ${soulFor "default"} /var/lib/hermes/.hermes/SOUL.md
+    '' + lib.concatStrings (map (n: ''
+      install -o smolpanda -g users -m 0660 -D ${soulFor n} /var/lib/hermes/.hermes/profiles/${n}/SOUL.md
+    '') soulProfiles)
+  );
 
   # ── jev-gate plugin install ──────────────────────────────────────────────
   # The approval gate that replaced the human card (approvals.mode: off).
@@ -934,10 +970,6 @@ in
   # actually raises the hit rate. Edit hosts/smolpanda/default-SOUL.md, not the
   # profile dirs (activation overwrites them; the epoch bump restarts the
   # default gateway so the new content is read).
-  system.activationScripts.hermes-default-soul = lib.stringAfter [ "users" ] ''
-    install -o smolpanda -g users -m 0660 -D ${harness}/personas/default-SOUL.md /var/lib/hermes/.hermes/SOUL.md
-    install -o smolpanda -g users -m 0660 -D ${harness}/personas/default-SOUL.md /var/lib/hermes/.hermes/profiles/pandr/SOUL.md
-  '';
 
   # Run with full access to the smolpanda home so Hermes can drive the user's
   # opencode CLI (auth in ~/.local/share/opencode) and reach git/ssh configs.

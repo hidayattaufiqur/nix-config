@@ -59,13 +59,21 @@
       "hermes-gateway-atlas.service"
       "hermes-gateway-dossier.service"
     ];
+    # NO HINDSIGHT_AUTO_RECALL / HINDSIGHT_AUTO_RETAIN in this render, deliberately.
+    # The module seeds stateDir/.hermes/.env from it, and every profile's dotenv /
+    # get_secret() fall-through reaches it -- which is how the workers get the KEY
+    # without their own .env carrying one. Putting the auto-flags in the same file
+    # therefore armed auto-recall and auto-retain on every worker (found 2026-12-06);
+    # only mastermind should have them. They live in
+    # services.hermes-agent.environment instead.
+    #
+    # NOTE: `content` is a sops TEMPLATE, not Nix -- a `#` line inside the string
+    # lands in the rendered .env file. Comments go here, outside it.
     content = ''
       HINDSIGHT_MODE=cloud
       HINDSIGHT_API_URL=http://127.0.0.1:8888
       HINDSIGHT_API_KEY=${config.sops.placeholder."hindsight-access-key"}
       HINDSIGHT_BANK_ID=hermes-agent
-      HINDSIGHT_AUTO_RECALL=true
-      HINDSIGHT_AUTO_RETAIN=true
       HINDSIGHT_RECALL_BUDGET=mid
     '';
   };
