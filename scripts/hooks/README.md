@@ -56,7 +56,16 @@ credential the regex does not recognise — an opaque provider key, a DB URL wit
 inline password, a session cookie — reached enigma's remote with nothing having
 read for it. A regex is authoritative for the shapes it lists and blind to
 everything else; jev is the only tier that reads for a secret nobody enumerated.
-An unscored slice under this policy is a refusal, not a pass.
+An unscored slice is a refusal, not a pass.
+
+**Deletions are subtracted before the classifier sees a slice.** jev answers "does
+this text state a personal value" and has no notion of direction, so a `-` line
+stating one reads as YES — a pure deletion scored 0.58, and the gate refused the
+commit that would have removed the data. That inverts the gate: scrubbing a leak
+must never be the refused change, or the only way to remove one is `--no-verify`.
+Only the classifier's view changes; the regex tier scans the resulting file
+contents, so a credential or personal value still blocks on the bytes actually
+being committed.
 
 Janus is given an **already-public baseline** extracted from `HEAD` by
 `git grep` and `git log`, so it blocks *new* disclosures instead of
