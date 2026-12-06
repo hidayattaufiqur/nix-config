@@ -55,22 +55,73 @@ SUBJECT = "chore(hermes): sync runtime skills"
 # that leaked (d9s-worked-example.md, "# Worked example — excluded from this repo") does
 # not begin with the word "Excluded".
 # ---------------------------------------------------------------------------
-STUB_PATTERNS = [
-    r"^\s*#.*\bexcluded\b",          # "# Excluded: ...", "# ... — excluded from this repo"
-    r"^\s*#.*\bexcluded from this repo\b",
+# A stub heading: the whole file is a placeholder.
+STUB_RES = [
+    re.compile(r"^\s*#.*\bexcluded\b", re.IGNORECASE),
+    re.compile(r"^\s*#.*\bexcluded from this repo\b", re.IGNORECASE),
 ]
-STUB_RES = [re.compile(p, re.IGNORECASE) for p in STUB_PATTERNS]
+
+# A PARTIALLY redacted file: real prose, real structure, but the values were replaced in
+# place with placeholders. This is the second leak (2026-12-06): bank-statement-parsing and
+# personal-finance-modeling SKILL.md carry 202 and 62 `<amount>` markers in enigma, and the
+# sync copied the runtime versions with every figure filled in. A stub check cannot see
+# this class at all — the file is not a stub, it is a redacted document.
+#
+# The token list is deliberately narrow. Enigma uses hundreds of angle-bracket tokens as
+# ordinary documentation placeholders (`<repo>`, `<host>`, `<profile>`, `<port>`), and
+# treating those as redactions would block most of the repo. Only tokens that stand in for
+# a PERSONAL value are listed; a new one is added by editing this tuple, which is a visible
+# decision rather than a silent widening.
+REDACTION_TOKENS = (r"<amount>", r"<person>")
+_REMOVED_MARKER = "***REMOVED***"
+REDACTION_RES = [
+    *[re.compile(re.escape(tok), re.IGNORECASE) for tok in REDACTION_TOKENS],
+    # filter-repo's own marker, and any digit-masked value such as `+628****9696`.
+    #
+    # The `***` rule is stated narrowly on purpose. A bare `***` is dominated by two
+    # innocents: filter-repo's `***REMOVED***` placeholder, which two of the most actively
+    # edited skills (git-history-cleansing, repo-publication-cleanup) discuss at length,
+    # and markdown emphasis. Treating those as redactions would freeze exactly the skills
+    # that need to keep syncing -- a guard that blocks everything protects nothing well.
+    # What remains is what the guard actually needs to catch: a masked VALUE.
+    re.compile(r"(?<![*\w])\*\*\*(?![*\w])"),      # *** standing alone as a value
+    re.compile(r"\d\*{3,}\d"),                    # +628****9696
+    re.compile(r"\*{3,}[A-Za-z0-9]_[A-Za-z0-9]+"),  # ***_SECRET_STYLE
+]
+
+
+def redaction_hits(text: str) -> list[str]:
+    """Every distinct redaction marker in this text, with the ***REMOVED*** doc trap removed
+    from consideration first so that documentation about the marker is not itself a hit."""
+    probe = text.replace(_REMOVED_MARKER, "")
+    return [rx.search(probe).group(0) for rx in REDACTION_RES if rx.search(probe)]
 
 
 def stub_reason(text: str) -> str | None:
-    """Return the stub heading if this enigma file is an exclusion stub, else None."""
+    """Return why this enigma file must not be overwritten, or None if it is shareable.
+
+    Two classes, same answer:
+      * a stub heading  — the file is wholly a placeholder ("# Excluded: ...")
+      * a redaction     — the file is real but its personal values were replaced in place
+    """
     for line in text.splitlines():
         if not line.strip():
             continue
         for rx in STUB_RES:
             if rx.search(line):
                 return line.strip()
-        return None
+        break
+
+    hits = redaction_hits(text)
+    if hits:
+        probe = text.replace(_REMOVED_MARKER, "")
+        first = REDACTION_RES[0]
+        for rx in REDACTION_RES:
+            m = rx.search(probe)
+            if m:
+                start = max(0, m.start() - 25)
+                return (f"redacted content {', '.join(sorted(set(hits)))!r} in: "
+                        f"...{probe[start:m.end() + 25].strip()}...")
     return None
 
 
