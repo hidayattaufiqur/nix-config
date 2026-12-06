@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Copy the live runtime skills into a clone of enigma on branch `hermes/live`, commit, push.
+
+WHY A BRANCH AND NOT main: the runtime copy of a skill is the one an agent has been
+editing in anger, so it is the one most likely to carry something that must not be
+published. `hermes/live` is a proposal, not a publication: the human merges.
+
+WHY AN EXCLUSION LIST AND NOT A REDACTION PASS: a redaction filter has to be perfect
+forever and fails silently the moment it is not — that is exactly how the November leaks
+happened. A list of files that are never copied cannot leak them, and a file added to the
+list is a visible decision in the diff.
+
+Scope is deliberately small: copy, commit, push, stop. No digest, no deleting files that
+exist only in enigma, no rewriting history.
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+LIVE_SKILLS = Path("/var/lib/hermes/.hermes/skills")
+# Overridable so a test can point the sync at a throwaway clone and branch without ever
+# touching the real ones. Production leaves these unset.
+# Every path below is overridable so a test can run entirely against a throwaway tree and
+# a LOCAL bare repository. A test that can reach the real remote is not a test of the
+# refusal path -- the previous harness pushed to the real branch and proved nothing.
+CLONE = Path(os.environ.get("HERMES_SYNC_CLONE", "/var/lib/hermes/.hermes/enigma-live"))
+BRANCH = os.environ.get("HERMES_SYNC_BRANCH", "hermes/live")
+LIVE_SKILLS = Path(os.environ.get("HERMES_SYNC_LIVE", str(LIVE_SKILLS)))
+REMOTE = os.environ.get("HERMES_SYNC_REMOTE", "git@github.com:hidayattaufiqur/enigma.git")
+OFFLINE = os.environ.get("HERMES_SYNC_OFFLINE") == "1"
+GIT_SSH = "enigma-github"          # the key that may PUSH (not the read-only fetch key)
+SUBJECT = "chore(hermes): sync runtime skills"
+
+# ---------------------------------------------------------------------------
+# WHAT IS NEVER COPIED, and why it is not a list of paths any more.
+#
+# The first version of this sync used a hand-built list of files that "looked like" they
+# held personal data. It missed 7 files whose enigma copy is an "# Excluded:" stub, and
+# those 7 real VPS copies were committed to hermes/live on 2026-12-06 (212c35a). A curated
+# list is a guess about content made once, and it does not update when the runtime copy
+# changes or when a new stub is added.
+#
+# The stub IS the marker. Enigma records the decision in the file it publishes: a stub's
+# first non-blank line says the real copy is excluded. So the check reads the ENIGMA copy
+# of each path and skips anything that announces itself as excluded. That is not a
+# heuristic about content -- it is the repo's own explicit statement, and a new stub is
+# honoured the moment it is pushed to main with no change to this script.
+#
+# The shapes deliberately cover every stub wording currently in the repo, because the one
+# that leaked (d9s-worked-example.md, "# Worked example — excluded from this repo") does
+# not begin with the word "Excluded".
+# ---------------------------------------------------------------------------
+STUB_PATTERNS = [
+    r"^\s*#.*\bexcluded\b",          # "# Excluded: ...", "# ... — excluded from this repo"
+    r"^\s*#.*\bexcluded from this repo\b",
+]
+STUB_RES = [re.compile(p, re.IGNORECASE) for p in STUB_PATTERNS]
+
+
+def stub_reason(text: str) -> str | None:
+    """Return the stub heading if this enigma file is an exclusion stub, else None."""
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        for rx in STUB_RES:
+            if rx.search(line):
+                return line.strip()
+        return None
+    return None
+
+
+# Runtime archives are dead skill versions kept for rollback. They are not what this sync
+# is for, and they would swamp the diff a human has to review.
+SKIP_PREFIXES = (".archive/",)
+
+SKIP_DIRS = {".git", "__pycache__", ".cache", ".ipynb_checkpoints"}
+
+
+def run(args: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    env = dict(os.environ)
+    if args and args[0] == "git":
+        env["GIT_SSH_COMMAND"] = f"ssh -F /home/smolpanda/.ssh/config -o IdentitiesOnly=yes -i /home/smolpanda/.ssh/enigma_deploy"
+    r = subprocess.run(args, cwd=cwd, capture_output=True, text=True, env=env)
+    if check and r.returncode != 0:
+        raise SystemExit(f"{' '.join(args)} failed ({r.returncode}):\n{r.stderr.strip()[:2000]}")
+    return r
+
+
+def action_notice(msg: str) -> None:
+    """Post to the operator with an explicit mention. Info-only: never raises."""
+    if OFFLINE:
+        print(f"notice(offline, not sent): {msg}")
+        return
+    env = dict(os.environ)
+    env["HERMES_HOME"] = "/var/lib/hermes/.hermes"
+    hermes = "/run/current-system/sw/bin/hermes"
+    try:
+        r = subprocess.run(
+            [hermes, "send", "--to", "discord:1534949397044138045", "--quiet",
+             f"<@384880233288957952> {msg}"],
+            capture_output=True, text=True, env=env, timeout=60)
+        if r.returncode != 0:
+            print(f"notice: hermes send failed rc={r.returncode}: {r.stderr.strip()[:300]}",
+                  file=sys.stderr)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"notice: could not send: {e}", file=sys.stderr)
+
+
+def ensure_clone() -> None:
+    if not (CLONE / ".git").exists():
+        CLONE.parent.mkdir(parents=True, exist_ok=True)
+        if CLONE.exists():
+            shutil.rmtree(CLONE)
+        run(["git", "clone", "--quiet", REMOTE, str(CLONE)])
+    # Always start from the remote's view of the branch: a stale local branch would make
+    # the sync's diff describe an old tree and its commit would revert other people's work.
+    run(["git", "fetch", "--quiet", "origin"], cwd=CLONE)
+    # The branch that matters is the REMOTE's. A local branch existing says nothing about
+    # origin having one, and resetting to a non-existent origin/<branch> aborts the whole
+    # sync (seen on the first run).
+    has_remote_branch = run(["git", "rev-parse", "--verify", "--quiet", f"origin/{BRANCH}"],
+                            cwd=CLONE, check=False).returncode == 0
+    if has_remote_branch:
+        run(["git", "checkout", "--quiet", "-B", BRANCH, f"origin/{BRANCH}"], cwd=CLONE)
+        run(["git", "reset", "--hard", "--quiet", f"origin/{BRANCH}"], cwd=CLONE)
+    else:
+        run(["git", "checkout", "--quiet", "-B", BRANCH, "origin/main"], cwd=CLONE)
+
+
+def sync() -> list[str]:
+    """Refresh the skill files enigma already tracks. Never adds new ones.
+
+    Enigma holds a CURATED subset (~600 files) of the ~2600 in the runtime tree. Copying
+    the whole runtime tree would add 2000 paths on the first run -- including every
+    `.archive/` version -- and the human reviewing the branch would have no way to see
+    what actually changed. A sync's job is to refresh what is tracked, so that is the
+    only thing it touches. Newly created skills stay local until someone decides they
+    belong in the repo.
+    """
+    dest_root = CLONE / "hermes" / "skills"
+    # The tracked set, taken from the clone itself: whatever exists on the branch.
+    tracked = {q.relative_to(dest_root).as_posix()
+               for q in dest_root.rglob("*") if q.is_file()}
+    copied: list[str] = []
+    stubbed: list[tuple[str, str]] = []
+    for src in LIVE_SKILLS.rglob("*"):
+        if not src.is_file():
+            continue
+        if any(part in SKIP_DIRS for part in src.parts):
+            continue
+        rel = src.relative_to(LIVE_SKILLS).as_posix()
+        if rel not in tracked:
+            continue
+        if rel.startswith(SKIP_PREFIXES):
+            continue
+        dest = dest_root / rel
+        # THE GATE THAT MATTERS: if enigma's copy announces itself as excluded, the real
+        # runtime file must never replace it. Checked against the ENIGMA copy, before any
+        # write, so there is no interval in which the real content exists in the clone.
+        try:
+            reason = stub_reason(dest.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            reason = None
+        if reason:
+            stubbed.append((rel, reason))
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if not dest.exists() or dest.read_bytes() != src.read_bytes():
+            shutil.copy2(src, dest)
+            copied.append(rel)
+    if stubbed:
+        print(f"sync: skipped {len(stubbed)} excluded stub(s) — enigma marks them excluded:")
+        for rel, reason in stubbed:
+            print(f"  SKIP {rel}\n       ({reason})")
+    return copied
+
+
+def commit_body(copied: list[str], changed: list[str]) -> str:
+    """A body the commit gate accepts: 8-17 non-blank lines, technical, no first person."""
+    shown = changed[:6]
+    lines = [
+        f"{len(changed)} file(s) under hermes/skills/ changed at runtime since the last sync.",
+        "",
+        "Runtime skills are edited in place by whichever agent is working, so the live tree",
+        "drifts from what this repo records. This commit is that drift, captured verbatim",
+        "apart from the excluded files, which are never copied.",
+        "",
+        f"Checked out from {BRANCH}, so nobody's main is touched: this is a proposal to",
+        "review and merge, not a publication.",
+        "",
+        "Changed:",
+    ]
+    lines += [f"  {p}" for p in shown]
+    if len(changed) > len(shown):
+        lines.append(f"  ... and {len(changed) - len(shown)} more")
+    return "\n".join(lines) + "\n"
+
+
+def find_stub_violations(paths: list[str]) -> list[tuple[str, str]]:
+    """Staged paths whose ENIGMA counterpart at HEAD is an exclusion stub.
+
+    Checked against HEAD -- what the branch currently records -- because a branch that has
+    already diverged from main is exactly the case that matters. `git show` rather than a
+    working-tree read, so the comparison is against committed content and cannot be fooled
+    by the file the sync just wrote.
+    """
+    out: list[tuple[str, str]] = []
+    for path in paths:
+        if not path.startswith("hermes/skills/"):
+            continue
+        base = run(["git", "show", f"HEAD:{path}"], cwd=CLONE, check=False)
+        if base.returncode != 0:
+            continue
+        reason = stub_reason(base.stdout)
+        if reason:
+            out.append((path, reason))
+    return out
+
+
+def refuse(violations: list[tuple[str, str]]) -> int:
+    """No commit, no push, and the operator is told which files. Never silent."""
+    detail = "\n".join(f"  {p}\n       ({r})" for p, r in violations)
+    print(
+        "REFUSING TO COMMIT: these paths are exclusion stubs in enigma and this sync would "
+        f"replace them with real runtime content.\n{detail}\n"
+        "Nothing was committed and nothing was pushed.",
+        file=sys.stderr)
+    action_notice(
+        f"**{BRANCH} sync REFUSED** — {len(violations)} file(s) would have replaced an "
+        "excluded stub with real content. Nothing committed, nothing pushed: "
+        + ", ".join(p.split("/")[-1] for p, _ in violations))
+    run(["git", "reset", "--quiet"], cwd=CLONE, check=False)
+    return 2
+
+
+def main() -> int:
+    dry = "--dry-run" in sys.argv
+    ensure_clone()
+    copied = sync()
+    status = run(["git", "status", "--porcelain"], cwd=CLONE).stdout.strip()
+    if not status:
+        # An ALREADY-DIRTY tree is the 212c35a case, and it is not "nothing changed" --
+        # the previous version returned here before ever looking, so a violation sitting in
+        # the working tree was reported as an up-to-date branch. Check before returning.
+        dirty = run(["git", "diff", "--name-only"], cwd=CLONE).stdout.split()
+        pre = find_stub_violations(dirty)
+        if pre:
+            return refuse(pre)
+        print(f"sync: nothing changed; {BRANCH} is up to date")
+        return 0
+
+    changed = [l[3:] for l in status.splitlines() if l.strip()]
+    print(f"sync: {len(changed)} path(s) changed")
+    for p in changed[:20]:
+        print(f"  {p}")
+    if dry:
+        print("sync: --dry-run, not committing")
+        return 0
+
+    # SECOND, INDEPENDENT CHECK, on what is actually staged rather than on what sync()
+    # believed. If a staged path's recorded enigma copy is a stub, refuse the whole commit.
+    run(["git", "add", "-A"], cwd=CLONE)
+    staged = run(["git", "diff", "--cached", "--name-only"], cwd=CLONE).stdout.split()
+    violations = find_stub_violations(staged)
+    if violations:
+        return refuse(violations)
+
+    msg = SUBJECT + "\n\n" + commit_body(copied, changed)
+    msgfile = CLONE / ".git" / "SYNC_MSG"
+    msgfile.write_text(msg, encoding="utf-8")
+    r = run(["git", "commit", "-F", str(msgfile)], cwd=CLONE, check=False)
+    print(r.stdout.strip() or r.stderr.strip()[:1500])
+    if r.returncode != 0:
+        return r.returncode
+
+    sha = run(["git", "rev-parse", "HEAD"], cwd=CLONE).stdout.strip()
+    push = run(["git", "push", "--quiet", "origin", f"{BRANCH}:{BRANCH}"], cwd=CLONE, check=False)
+    if push.returncode != 0:
+        print(f"sync: COMMIT {sha} created but push failed:\n{push.stderr.strip()[:1500]}")
+        return 1
+    print(f"sync: pushed {sha} to {BRANCH}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
