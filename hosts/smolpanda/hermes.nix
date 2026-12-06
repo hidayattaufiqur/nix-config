@@ -1449,6 +1449,14 @@ in
   # appear and the oneshot applies the flake as root — the agent never needs
   # sudo (its unit runs NoNewPrivileges). The service deletes the trigger
   # first so each write fires exactly one rebuild.
+  # ── drill marker ─────────────────────────────────────────────────────────
+  # A harmless file whose CONTENT is committed. It exists so a drill switch produces a
+  # different store path from the generation it replaces: nixos-rebuild is reproducible,
+  # so a switch that changes nothing yields the identical toplevel, the rollback target
+  # equals the live generation, and the rollback correctly reports "already on the target
+  # — nothing to do". That is right behaviour and a useless drill. Seen 2026-12-06 14:58.
+  environment.etc."hermes-drill-marker".text = "drill-01\n";
+
   systemd.paths.hermes-rebuild = {
     description = "Watch for the Hermes rebuild trigger file";
     wantedBy = [ "multi-user.target" ];
