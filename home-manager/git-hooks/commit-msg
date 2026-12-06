@@ -153,12 +153,24 @@ if [ -r "$POLICY_FILE" ]; then
   # git@host:owner/repo.git | https://host/owner/repo.git | ssh://git@host/owner/repo.git
   REMOTE_SLUG="$(git config --get remote.origin.url 2>/dev/null |
                  sed -E 's#^[a-z+]+://[^/]*/##; s#^[^/@:]+@?[^/:]*:##; s#\.git$##; s#/$##')"
-  while IFS= read -r pat; do
+  # A policy line may be `owner/repo` (private) or `owner/repo credentials`
+  # (credential regex only). The second form exists because a repo can be private
+  # AND allowed to hold the operator's personal data as its actual subject matter,
+  # in which case jev and janus have nothing useful to say about it and only
+  # credentials matter. Parsed with read -r A B so the trailing word is optional.
+  while read -r pat mode; do
     case "$pat" in ''|'#'*) continue ;; esac
-    [ -n "$REMOTE_SLUG" ] && [ "$REMOTE_SLUG" = "$pat" ] && GATE_POLICY="private"
+    [ -n "$REMOTE_SLUG" ] && [ "$REMOTE_SLUG" = "$pat" ] || continue
+    case "${mode:-}" in
+      credentials) GATE_POLICY="credentials" ;;
+      *)           GATE_POLICY="private" ;;
+    esac
   done < "$POLICY_FILE"
 fi
-[ "$GATE_POLICY" = "private" ] && note "gate: private policy for $REPO_NAME — data warns, credentials block"
+case "$GATE_POLICY" in
+  private)     note "gate: private policy for $REPO_NAME — data warns, credentials block" ;;
+  credentials) note "gate: credentials-only policy for $REPO_NAME — regex blocks, no jev, no janus" ;;
+esac
 
 # Warn instead of blocking. Under the public policy this is a plain block; the
 # helper keeps every caller honest about which policy it is running under.
@@ -217,7 +229,11 @@ path_tier() { # $1 = ERE, $2 = label, $3 = hard|soft
 }
 
 path_tier "$CRED_PATH" "credential file" hard
-path_tier "$PERSONAL_PATH" "personal/runtime path" soft
+# Personal paths are a content judgement about what belongs in git, so they yield
+# under both relaxed policies. The credential path tier above never yields.
+if [ "$GATE_POLICY" = "public" ]; then
+  path_tier "$PERSONAL_PATH" "personal/runtime path" soft
+fi
 
 # Content classes, stated as VALUES rather than category nouns. A bare
 # `diagnos` matches "two defects diagnosed" in an ordinary engineering comment,
@@ -269,7 +285,10 @@ if [ -n "$HITS" ]; then
        Regex tier, no model involved. Remove it, rotate it if it was real."
 fi
 
-HITS="$(scan_content "$PERSONAL_RE")"
+# credentials-only: no content review at all. This repo's subject matter IS the
+# personal data, so a PII regex has nothing to protect it from.
+HITS=""
+[ "$GATE_POLICY" = "credentials" ] || HITS="$(scan_content "$PERSONAL_RE")"
 if [ -n "$HITS" ]; then
   printf '%s\n' "$HITS" >&2
   warn_or_fail "personal data" "personal data found in staged content (see above).
@@ -296,7 +315,7 @@ if [ -n "$MSG" ]; then
     printf '%s\n' "$MSG" | grep -nEi "$MSG_CRED_RE" | sed 's/^/  /' >&2
     fail "commit message contains a credential shape."
   fi
-  if printf '%s' "$MSG" | grep -qEi "$MSG_PERSONAL_RE"; then
+  if [ "$GATE_POLICY" != "credentials" ] && printf '%s' "$MSG" | grep -qEi "$MSG_PERSONAL_RE"; then
     printf '%s\n' "$MSG" | grep -nEi "$MSG_PERSONAL_RE" | sed 's/^/  /' >&2
     warn_or_fail "personal data in message" "commit message names personal data. Describe the mechanism, not the person." "$MSG"
   fi
@@ -317,6 +336,20 @@ if [ -n "$MSG" ]; then
     fail "message narrates the author ('I used', 'I noticed'). A commit is a fact
          about the code. State the mechanism instead."
   fi
+fi
+
+# ── early exit: credentials-only ────────────────────────────────────────────
+# Everything from here on is a CONTENT judgement — jev scores disclosure, and
+# janus reads the slice jev could not decide. A repo whose subject matter is the
+# operator's own personal data has nothing to gain from either: the classifier
+# would flag the very material the repo exists to hold, and a reviewer reading it
+# would be asked to referee its own subject. Credentials have already been
+# checked above and still block. Message shape is enforced above too, because
+# that is style, not privacy.
+if [ "$GATE_POLICY" = "credentials" ]; then
+  mark "ran"
+  note "gate: credentials-only for $REPO_NAME — credential regex passed, no content review"
+  exit 0
 fi
 
 # ── 2. jev tier ─────────────────────────────────────────────────────────────
