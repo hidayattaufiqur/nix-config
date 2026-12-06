@@ -34,12 +34,24 @@ ARG="${1:-}"
 STATE=/run/hermes-rebuild
 TARGET_FILE="$STATE/rollback-target"
 HEALTHY="$STATE/healthy"
+OK_PROMPT_FILE="$STATE/ok-prompt-at"
 LOG=/var/log/hermes-rebuild-rollback.log
 CHANNEL="${GATE_NOTICE_CHANNEL:-1534949397044138045}"
 # Absolute paths: a systemd timer gives this a minimal PATH, and the point of a
 # rollback is that it works when everything else is in an unknown state.
 HERMES=/run/current-system/sw/bin/hermes
 COREUTILS=/run/current-system/sw/bin
+HERMES_HOME_DIR=/var/lib/hermes/.hermes
+# Operator mentions, read from the gateway's own discord.allow_from so "who is allowed to
+# talk to the bot" and "who gets pinged when it needs a human" cannot drift apart. A
+# hardcoded id would keep working after the account changed and ping nobody.
+operator_mentions() {
+  "$COREUTILS/sed" -n '/^discord:/,/^[^ ]/p' "$HERMES_HOME_DIR/config.yaml" 2>/dev/null \
+    | "$COREUTILS/sed" -n '/allow_from:/,/^[[:space:]]*[a-z_]*:/p' \
+    | "$COREUTILS/sed" -n "s/^[[:space:]]*-[[:space:]]*['\"]\{0,1\}\([0-9]\{5,\}\)['\"]\{0,1\}[[:space:]]*$/\1/p" \
+    | "$COREUTILS/tr" '\n' ' ' \
+    | "$COREUTILS/sed" 's/\([0-9][0-9]*\)/<@\1>/g'
+}
 # Validated here, not above: this is the first point where printf is reachable.
 case "$ARG" in
   ""|--dry-run|--execute) ;;
@@ -124,18 +136,28 @@ if [ -e "$HEALTHY" ]; then
         exit 0
       fi
       say "healthy marker names $STAMP but live is $LIVE — a DIFFERENT switch was confirmed; rolling back"
+      ROLLBACK_CAUSE=unconfirmed
       ;;
     *)
       say "healthy marker is not in generation format (\"${STAMP:-empty}\") — treating as NOT confirmed; rolling back"
+      ROLLBACK_CAUSE=unconfirmed
       ;;
   esac
 else
   say "no healthy marker — nothing confirmed this generation; rolling back"
+  # Distinguish "nobody said ok" from "the check failed". The post-check writes the prompt
+  # timestamp exactly when it is asking for an ok; if that file exists, the switch passed
+  # and only the go is missing. If it does not, the verification itself failed.
+  if [ -s "$OK_PROMPT_FILE" ]; then
+    ROLLBACK_CAUSE=unconfirmed
+  else
+    ROLLBACK_CAUSE=check-failed
+  fi
 fi
 
 if [ ! -s "$TARGET_FILE" ]; then
   say "no recorded rollback target — nothing to do"
-  notify "rollback timer fired but **no target was recorded**; the switch state is unknown."
+  notify "$(operator_mentions) rollback timer fired but **no target was recorded**; the switch state is unknown."
   exit 1
 fi
 
@@ -157,20 +179,28 @@ fi
 say "rolling back: $CURRENT -> $TARGET"
 if ! "$NIXENV" -p /nix/var/nix/profiles/system --set "$TARGET" >>"$LOG" 2>&1; then
   say "FAILED to set the system profile to $TARGET"
-  notify "**rollback FAILED** — could not set the system profile to \`$("$COREUTILS/basename" "$TARGET")\`. A reboot would still boot the broken generation. Manual recovery needed."
+  notify "$(operator_mentions) **rollback failed** — could not set the system profile to \`$("$COREUTILS/basename" "$TARGET")\`. A reboot would still boot the broken generation. Manual recovery needed."
   exit 1
 fi
 say "system profile now points at $TARGET"
 
 if ! "$TARGET/bin/switch-to-configuration" switch >>"$LOG" 2>&1; then
   say "FAILED to switch back to $TARGET — manual recovery needed"
-  notify "**rollback FAILED** — still on \`$(/run/current-system/sw/bin/basename "$CURRENT")\`, wanted \`$(/run/current-system/sw/bin/basename "$TARGET")\`. Manual recovery needed."
+  notify "$(operator_mentions) **rollback failed** — still on \`$(/run/current-system/sw/bin/basename "$CURRENT")\`, wanted \`$(/run/current-system/sw/bin/basename "$TARGET")\`. Manual recovery needed."
   exit 1
 fi
 
 NOW="$(/run/current-system/sw/bin/readlink -f /run/current-system)"
 say "now on $NOW"
-notify "**rolled back** after a failed switch: \`$(/run/current-system/sw/bin/basename "$CURRENT")\` → \`$(/run/current-system/sw/bin/basename "$NOW")\`. Check the gateways."
+# "failed switch" was wrong for both causes and the operator called it out: the switch
+# usually LANDED and it was the confirmation that did not arrive, or the verification
+# itself failed. Say which, because they need different responses.
+case "$ROLLBACK_CAUSE" in
+  unconfirmed)
+    notify "$(operator_mentions) **rolled back** — the switch was not confirmed within 15 min, so \`$(/run/current-system/sw/bin/basename "$CURRENT")\` → \`$(/run/current-system/sw/bin/basename "$NOW")\`. Nothing is broken; it was never approved. The same commit can be switched again." ;;
+  *)
+    notify "$(operator_mentions) **rolled back** — the post-check failed, so \`$(/run/current-system/sw/bin/basename "$CURRENT")\` → \`$(/run/current-system/sw/bin/basename "$NOW")\`. The generation itself is suspect; read \`journalctl -u hermes-rebuild\` before retrying." ;;
+esac
 
 # Leave a trace the next run can see, and disarm the health marker so a later timer
 # cannot read a stale success from before this rollback.

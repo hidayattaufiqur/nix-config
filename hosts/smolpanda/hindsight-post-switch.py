@@ -51,6 +51,7 @@ import re
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 HERMES = "/run/current-system/sw/bin/hermes"
@@ -375,6 +376,63 @@ NEEDS_OK = Path("/home/smolpanda/.hermes/switch-needs-ok")
 STATE_RESTARTED = Path("/run/hermes-rebuild/gateways-restarted")
 HEALTHY = Path("/run/hermes-rebuild/healthy")
 NOTICE_CHANNEL = "1534949397044138045"
+# When the "reply ok" prompt was posted. confirm-switch.sh refuses an ok whose Discord
+# timestamp is not newer than this, so a rolled-back switch cannot be confirmed with the
+# go that belonged to it.
+OK_PROMPT_AT = Path("/run/hermes-rebuild/ok-prompt-at")
+# Fallback only: the authoritative list is the gateway's own discord.allow_from. Kept as a
+# tuple so the code still pings somebody if the config cannot be read; a hardcoded ID
+# would rot the moment the account changes, which is why it is a fallback and not the source.
+MENTION_FALLBACK_IDS = ("384880233288957952",)
+
+
+def operator_mentions() -> str:
+    """Discord mention strings for the operator(s), from discord.allow_from.
+
+    The user asked for the ID to come from the existing allow_from config rather than a
+    literal in the script. Read from the generated config.yaml, which is the same file the
+    gateway uses to decide who may talk to it -- so "who gets pinged" and "who is allowed"
+    cannot drift apart.
+    """
+    ids: list[str] = []
+    # Deliberately NOT `import yaml`: this script runs on /run/current-system/sw/bin/python3,
+    # which has no PyYAML, so a hard import would kill the post-check before it restarted a
+    # single gateway. The block is a flat list of quoted ids under `discord: allow_from:`,
+    # which a four-line scan reads correctly and cannot fail on.
+    try:
+        lines = (PROFILES_DIR / "config.yaml").read_text(encoding="utf-8").splitlines()
+        in_discord = in_allow = False
+        for line in lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(line) - len(line.lstrip())
+            if indent == 0:
+                in_discord = stripped.startswith("discord:")
+                in_allow = False
+                continue
+            if in_discord and stripped.startswith("allow_from:"):
+                inline = stripped.split(":", 1)[1].strip()
+                if inline.startswith("["):
+                    ids = [x.strip("'\" ") for x in inline.strip("[]").split(",") if x.strip()]
+                    continue
+                in_allow = True
+                continue
+            if in_allow:
+                if stripped.startswith("- "):
+                    ids.append(stripped[2:].strip().strip("'\" "))
+                else:
+                    in_allow = False
+    except Exception as e:  # noqa: BLE001 — a notice must never fail on config parsing
+        log(f"could not read discord.allow_from ({e}); falling back to the built-in id")
+    if not ids:
+        ids = list(MENTION_FALLBACK_IDS)
+    return " ".join(f"<@{i}>" for i in ids)
+
+
+def action_notice(msg: str) -> None:
+    """A notice that NEEDS the operator: ping them. Info messages stay unmentioned."""
+    notify(f"{operator_mentions()} {msg}")
 RENDERED = Path("/run/secrets/rendered/hermes-hindsight.env")
 
 
@@ -486,9 +544,10 @@ def disarm_rollback(reason: str | None) -> int:
     """
     if reason:
         log(f"post-check FAILED: {reason} — rollback timer left ARMED")
-        notify(f"**post-switch check FAILED** ({reason}). "
-               f"Rollback to the previous generation is armed for 15 min and will fire "
-               f"unless someone cancels it. Gateways: see `journalctl -u hermes-rebuild`.")
+        action_notice(
+            f"**post-check failed** ({reason}). The switch itself landed; the verification "
+            f"did not. Rollback to the previous generation is armed for 15 min and fires "
+            f"unless something cancels it. `journalctl -u hermes-rebuild`.")
         return 1
 
     restarted = STATE_RESTARTED.read_text().strip() if STATE_RESTARTED.exists() else ""
@@ -505,9 +564,20 @@ def disarm_rollback(reason: str | None) -> int:
             NEEDS_OK.unlink()   # one switch, one go
         except OSError:
             pass
-        notify(f"switch verified ({restarted or 'nothing restarted'}). **Rollback is armed "
-               f"for 15 min because this switch needed your go.** Reply `ok` to confirm, "
-               f"or say nothing and the previous generation comes back.")
+        # Record WHEN this prompt goes out, before it goes out. confirm-switch.sh
+        # compares the operator's Discord message time against this, so the ordering has
+        # to be prompt-first: an ok timestamped before this file existed cannot belong to
+        # this prompt. Writing it after the send would race the reply.
+        try:
+            OK_PROMPT_AT.parent.mkdir(parents=True, exist_ok=True)
+            OK_PROMPT_AT.write_text(datetime.now().astimezone().isoformat(), encoding="utf-8")
+            log(f"ok prompt posted at {OK_PROMPT_AT.read_text(encoding='utf-8').strip()}")
+        except OSError as e:
+            log(f"could not record the ok-prompt timestamp ({e}) — confirm will refuse")
+        action_notice(
+            f"switch verified ({restarted or 'nothing restarted'}). **Rollback is armed for "
+            f"15 min because this switch needed your go.** Reply `ok` to confirm this "
+            f"generation, or say nothing and the previous generation comes back.")
         return 0
 
     if restarted:
@@ -515,9 +585,16 @@ def disarm_rollback(reason: str | None) -> int:
         # Tell them HOW to answer, because "ok" has to reach root somehow and there is
         # no sudo on this host: their reply is turned into a file by the gateway, and a
         # root .path unit does the cancelling.
-        notify(f"switch verified: gateways restarted ({restarted}), recall and config checks "
-               f"passed. **Rollback is armed for 15 min.** Reply `ok` to confirm this "
-               f"generation; if you say nothing, the previous generation comes back.")
+        try:
+            OK_PROMPT_AT.parent.mkdir(parents=True, exist_ok=True)
+            OK_PROMPT_AT.write_text(datetime.now().astimezone().isoformat(), encoding="utf-8")
+            log(f"ok prompt posted at {OK_PROMPT_AT.read_text(encoding='utf-8').strip()}")
+        except OSError as e:
+            log(f"could not record the ok-prompt timestamp ({e}) — confirm will refuse")
+        action_notice(
+            f"switch verified: gateways restarted ({restarted}), recall and config checks "
+            f"passed. **Rollback is armed for 15 min.** Reply `ok` to confirm this "
+            f"generation; if you say nothing, the previous generation comes back.")
         # Left armed on purpose, and NO healthy marker: silence must be able to roll back.
         return 0
 
