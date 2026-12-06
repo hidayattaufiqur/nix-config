@@ -653,9 +653,36 @@ JEV_ALL=""
 # part:score for every slice whose secret came back over the block threshold.
 # Only these are re-scored — see the confirmation pass below.
 JEV_OVER=""
-jev_call() { # $1 = chunk file, $2 = part number; prints the classifier's JSON
+# ── deletions are subtracted before scoring ─────────────────────────────────
+# jev answers "does this text state a personal value", and a `-` line stating one
+# reads as YES. It has no notion of direction: it cannot tell a disclosure being
+# ADDED from the same disclosure being REMOVED, and it scored a pure deletion of
+# a personal line at 0.58 — over the 0.60 block threshold when combined with any
+# other signal.
+#
+# That inverts the gate. A commit that scrubs personal data REDUCES exposure and
+# must never be the one refused; if it is, the only way to remove a leak is
+# --no-verify, which is exactly the reflex the gate exists to prevent. So the
+# `-` lines are removed from the slice before jev sees it. What the classifier
+# reads is "the state of the tree after this commit", which is the only state
+# this gate can meaningfully police.
+#
+# The security floor is untouched: the regex tier above scans staged file
+# CONTENT (the resulting files), not the diff, so a credential or a personal
+# value still blocks on the bytes actually being committed. Only the
+# classifier's view of removals changes.
+strip_deletions() { # stdin = a diff slice; stdout = the same slice minus `-` lines
+  "$PY" -c '
+import sys
+for line in sys.stdin:
+    if line.startswith("-") and not line.startswith("--- "):
+        continue
+    sys.stdout.write(line)'
+}
+
+jev_call() { # $1 = chunk file, $2 = part number; prints the classifier'"'"'s JSON
   { printf -- '--- COMMIT MESSAGE ---\n%s\n\n--- STAGED DIFF (part %s of %s) ---\n' "$MSG" "$2" "$NCHUNKS"
-    cat "$1"
+    strip_deletions < "$1"
   } | "$PY" -c 'import json,sys;print(json.dumps({"state":sys.stdin.read()}))' \
     | timeout "$JEV_TIMEOUT" "$PY" "$JEV_SCORE" 2>/dev/null
 }

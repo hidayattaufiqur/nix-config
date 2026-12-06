@@ -33,7 +33,7 @@ Use the host or component being changed:
 
 | Scope | Covers |
 |-------|--------|
-| `server` | `hosts/server/` — general server config |
+| `server` | retired — `hosts/server/` was removed 2026-12-06 (the VPS IP now belongs to another party) |
 | `smolpanda` | `hosts/smolpanda/` — the primary host |
 | `nginx` | `services/apps/nginx/` |
 | `flake` | `flake.nix`, `flake.lock` |

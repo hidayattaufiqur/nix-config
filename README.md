@@ -9,7 +9,7 @@ I'm also interested and fascinated by the world of Nix and NixOS in general, and
 ## What this repo manages
 
 - `flake.nix` / `flake.lock` — flake inputs and pinned revisions
-- `hosts/` — per-host NixOS configurations (`nixos`, `nixos-box`, `nixos-server`, and a dormant GCE instance)
+- `hosts/` — per-host NixOS configurations (`nixos`, `nixos-box`, `smolpanda`, and a dormant GCE instance)
 - `home-manager/` — reusable user-level configuration (shell, editor, dotfiles)
 - `services/` — service definitions (nginx vhosts, systemd units, cloudflared)
 - `secrets/` — encrypted secrets managed via `sops-nix`
@@ -36,7 +36,7 @@ Writing about this stuff on my blog:
 # Rebuild and switch a host
 sudo nixos-rebuild switch --flake .#nixos        # laptop
 sudo nixos-rebuild switch --flake .#nixos-box    # desktop
-sudo nixos-rebuild switch --flake .#nixos-server # VPS
+sudo nixos-rebuild switch --flake .#smolpanda    # primary host
 
 # Apply home-manager changes
 home-manager switch --flake .#nixos

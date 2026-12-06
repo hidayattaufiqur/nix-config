@@ -186,26 +186,6 @@ outputs = { self, home-manager, nixpkgs, nixpkgs-unstable, nixpkgs-6e99f2a2, dis
           ];
        };
 
-       nixos-server = nixpkgs.lib.nixosSystem {
-        specialArgs = specialArgs // { inherit sops-install-secrets; };
-        system = system;
-        modules = [
-          disko.nixosModules.disko
-          sops-nix.nixosModules.sops
-          ./hosts/server
-          home-manager.nixosModules.home-manager
-          {
-            home-manager = {
-              backupFileExtension = "backup";
-              useUserPackages = true;
-              useGlobalPkgs = true; 
-              extraSpecialArgs = specialArgs;
-              users.nixos-server = import ./hosts/server/home.nix;
-            };
-          }
-        ];
-        };
-
        smolpanda = nixpkgs.lib.nixosSystem {
          specialArgs = specialArgs // { inherit sops-install-secrets; };
          system = system;
