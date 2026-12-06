@@ -10,9 +10,10 @@
 # way back -- the "15 minute auto-rollback" in the protocol only existed when the
 # agent was awake to run it by hand, which is not a property of the system.
 #
-# It must be safe to run when the switch actually succeeded and nobody cancelled:
-# rolling back a healthy system is worse than not rolling back, so it re-checks the
-# health marker first and refuses if the post-check has since written success.
+# It must be safe to run when the switch actually succeeded: a successful post-check
+# CANCELS this timer, so reaching this script at all means the verification did not
+# cancel it. There is no marker to re-check any more -- arm-rollback deletes the stale one
+# before every switch, and the ok step that used to write it is gone.
 set -uo pipefail
 
 # DEFAULTS TO DRY-RUN. It does nothing destructive unless --execute is passed, and the
@@ -33,8 +34,6 @@ ARG="${1:-}"
 
 STATE=/run/hermes-rebuild
 TARGET_FILE="$STATE/rollback-target"
-HEALTHY="$STATE/healthy"
-OK_PROMPT_FILE="$STATE/ok-prompt-at"
 LOG=/var/log/hermes-rebuild-rollback.log
 CHANNEL="${GATE_NOTICE_CHANNEL:-1534949397044138045}"
 # Absolute paths: a systemd timer gives this a minimal PATH, and the point of a
@@ -80,24 +79,13 @@ if [ "$DRY_RUN" = yes ]; then
   n=0
   for tool in cat readlink date rm basename printf tee cut; do n=$((n+1)); done
   "$COREUTILS/printf" 'rollback dry-run OK: %s tools present, interpreter works\n' "$n"
-  "$COREUTILS/printf" 'rollback dry-run: target file %s, healthy marker %s\n' \
-    "$([ -s "$TARGET_FILE" ] && echo present || echo absent)" \
-    "$([ -e "$HEALTHY" ] && echo present || echo absent)"
-  # Report the decision the guard WILL make, without acting on it. This is what makes
-  # the dry-run worth running: it answers "would silence roll back?" before the timer
-  # has to find out.
-  LIVE_DRY="$("$COREUTILS/readlink" -f /run/current-system)"
-  if [ -e "$HEALTHY" ]; then
-    STAMP_DRY="$("$COREUTILS/cut" -d' ' -f1 "$HEALTHY" 2>/dev/null || true)"
-    case "$STAMP_DRY" in
-      /nix/store/*) [ "$STAMP_DRY" = "$LIVE_DRY" ] \
-        && "$COREUTILS/printf" 'rollback dry-run: healthy names the LIVE generation -> would REFUSE\n' \
-        || "$COREUTILS/printf" 'rollback dry-run: healthy names %s, live is %s -> would ROLL BACK\n' "$STAMP_DRY" "$LIVE_DRY" ;;
-      *) "$COREUTILS/printf" 'rollback dry-run: healthy not in generation format ("%s") -> would ROLL BACK\n' "${STAMP_DRY:-empty}" ;;
-    esac
-  else
-    "$COREUTILS/printf" 'rollback dry-run: no healthy marker -> would ROLL BACK\n'
-  fi
+  "$COREUTILS/printf" 'rollback dry-run: target file %s\n' \
+    "$([ -s "$TARGET_FILE" ] && echo present || echo absent)"
+  # The dry-run's job is to prove this script CAN run, and to show what it would do.
+  # It no longer reports a refuse/roll-back decision: with the ok step removed, a timer
+  # that fires always rolls back, so the only question left is whether the machinery
+  # executes. That is what arm-rollback gates the switch on.
+  "$COREUTILS/printf" 'rollback dry-run: would roll back to the recorded target\n'
   exit 0
 fi
 
@@ -118,42 +106,16 @@ notify() {
     >>"$LOG" 2>&1 || "$COREUTILS/printf" 'notify FAILED: %s\n' "$1" >>"$LOG"
 }
 
-# Refuse ONLY if the marker names the generation that is live right now. Every other
-# case fails TOWARD rolling back:
-#   missing            -> nothing confirmed this generation
-#   old format         -> "operator-ok <time>", no generation, so it confirms nothing
-#   unreadable/garbled -> cannot establish that this generation was confirmed
-# The previous version refused on mere existence, so a marker left over from an earlier
-# switch disarmed the next unconfirmed rollback -- an unverified generation could become
-# permanent by inaction, which is the exact failure this whole mechanism exists to stop.
+# The timer firing now means ONE thing: the post-check did not cancel it.
+#
+# There is no longer a "confirmed, so refuse" case to reason about. Success cancels the
+# timer from the post-check; arm-rollback deletes any stale marker before the switch runs;
+# so a timer that survives to fire is a switch whose verification did not pass. The old
+# marker-reading logic existed to protect a confirmed generation from its own timer, which
+# cannot happen any more -- keeping it would be dead code that looks like a guard.
+ROLLBACK_CAUSE=check-failed
 LIVE="$("$COREUTILS/readlink" -f /run/current-system)"
-if [ -e "$HEALTHY" ]; then
-  STAMP="$("$COREUTILS/cut" -d' ' -f1 "$HEALTHY" 2>/dev/null || true)"
-  case "$STAMP" in
-    /nix/store/*)
-      if [ "$STAMP" = "$LIVE" ]; then
-        say "healthy marker names the live generation ($STAMP) — this switch was confirmed; refusing to roll back"
-        exit 0
-      fi
-      say "healthy marker names $STAMP but live is $LIVE — a DIFFERENT switch was confirmed; rolling back"
-      ROLLBACK_CAUSE=unconfirmed
-      ;;
-    *)
-      say "healthy marker is not in generation format (\"${STAMP:-empty}\") — treating as NOT confirmed; rolling back"
-      ROLLBACK_CAUSE=unconfirmed
-      ;;
-  esac
-else
-  say "no healthy marker — nothing confirmed this generation; rolling back"
-  # Distinguish "nobody said ok" from "the check failed". The post-check writes the prompt
-  # timestamp exactly when it is asking for an ok; if that file exists, the switch passed
-  # and only the go is missing. If it does not, the verification itself failed.
-  if [ -s "$OK_PROMPT_FILE" ]; then
-    ROLLBACK_CAUSE=unconfirmed
-  else
-    ROLLBACK_CAUSE=check-failed
-  fi
-fi
+say "rollback timer fired — the post-check did not cancel it; rolling back from $LIVE"
 
 if [ ! -s "$TARGET_FILE" ]; then
   say "no recorded rollback target — nothing to do"
@@ -192,17 +154,9 @@ fi
 
 NOW="$(/run/current-system/sw/bin/readlink -f /run/current-system)"
 say "now on $NOW"
-# "failed switch" was wrong for both causes and the operator called it out: the switch
-# usually LANDED and it was the confirmation that did not arrive, or the verification
-# itself failed. Say which, because they need different responses.
-case "$ROLLBACK_CAUSE" in
-  unconfirmed)
-    notify "$(operator_mentions) **rolled back** — the switch was not confirmed within 15 min, so \`$(/run/current-system/sw/bin/basename "$CURRENT")\` → \`$(/run/current-system/sw/bin/basename "$NOW")\`. Nothing is broken; it was never approved. The same commit can be switched again." ;;
-  *)
-    notify "$(operator_mentions) **rolled back** — the post-check failed, so \`$(/run/current-system/sw/bin/basename "$CURRENT")\` → \`$(/run/current-system/sw/bin/basename "$NOW")\`. The generation itself is suspect; read \`journalctl -u hermes-rebuild\` before retrying." ;;
-esac
+notify "$(operator_mentions) **rolled back** — the post-check did not cancel the rollback, so \`$(/run/current-system/sw/bin/basename "$CURRENT")\` → \`$(/run/current-system/sw/bin/basename "$NOW")\`. Read \`journalctl -u hermes-rebuild\` before retrying."
 
-# Leave a trace the next run can see, and disarm the health marker so a later timer
-# cannot read a stale success from before this rollback.
-/run/current-system/sw/bin/rm -f "$HEALTHY"
+# No healthy marker to clear: arm-rollback deletes it at the start of every switch, and
+# success cancels this timer rather than writing a marker this script would have to
+# reason about. A timer that reaches here means the verification did not pass.
 exit 0

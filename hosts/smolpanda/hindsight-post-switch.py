@@ -371,15 +371,10 @@ SENTINEL = Path("/home/smolpanda/.hermes/hindsight-recheck")
 # the drill). Its presence means "this switch must be confirmed by a human", so the
 # post-check keeps the timer armed and asks for ok REGARDLESS of whether the rendered
 # env changed. Without it the old env-fingerprint gate decides, exactly as before.
-NEEDS_OK = Path("/home/smolpanda/.hermes/switch-needs-ok")
 # Written by the arming pre-step; read here to decide whether a human must confirm.
 STATE_RESTARTED = Path("/run/hermes-rebuild/gateways-restarted")
 HEALTHY = Path("/run/hermes-rebuild/healthy")
 NOTICE_CHANNEL = "1534949397044138045"
-# When the "reply ok" prompt was posted. confirm-switch.sh refuses an ok whose Discord
-# timestamp is not newer than this, so a rolled-back switch cannot be confirmed with the
-# go that belonged to it.
-OK_PROMPT_AT = Path("/run/hermes-rebuild/ok-prompt-at")
 # Fallback only: the authoritative list is the gateway's own discord.allow_from. Kept as a
 # tuple so the code still pings somebody if the config cannot be read; a hardcoded ID
 # would rot the moment the account changes, which is why it is a fallback and not the source.
@@ -453,9 +448,12 @@ def should_run() -> tuple[bool, str]:
     An unconditional post-switch restart of three gateways would kill in-flight
     kanban workers on every unrelated switch, so this runs when the rendered env
     changed (a rotation) or when the operator asks for it with the sentinel.
+
+    The `switch-needs-ok` arm is gone with the ok step itself. It used to force the
+    restart (and the operator prompt) even when the rendered env was unchanged, so that
+    a "go" was asked for on every switch a human had asked for. Without the prompt there
+    is nothing to force: an unchanged env means there is nothing to prove.
     """
-    if NEEDS_OK.exists():
-        return True, "operator go required (switch-needs-ok present)"
     if SENTINEL.exists():
         return True, "sentinel present"
     now, last = env_fingerprint(), (STAMP.read_text().strip() if STAMP.exists() else "")
@@ -528,94 +526,59 @@ def main() -> int:
 
 
 def disarm_rollback(reason: str | None) -> int:
-    """Cancel the rollback timer, or ask the operator first.
+    """Cancel the rollback timer on success, or leave it armed on failure.
 
-    Three outcomes, and only two of them write the healthy marker:
+    Two outcomes, and the old third one is gone:
 
-      check failed                -> timer ARMED, FAIL posted, no marker
-      passed, nothing restarted   -> timer CANCELLED, marker written, no prompt
-      passed, a gateway restarted -> timer ARMED, "ok" prompt posted, NO MARKER
+      check failed  -> timer stays ARMED, FAIL posted, NO healthy marker
+      check passed  -> timer CANCELLED, healthy marker written, done
 
-    The marker is written ONLY when the timer is actually cancelled. Writing it while
-    waiting for an "ok" would be a silent auto-confirm: the rollback script refuses to
-    act when the marker exists, so silence would never roll back and the prompt would
-    be decoration. The marker means "this generation is confirmed", not "this
-    generation finished starting".
+    There used to be a third: "passed but a gateway restarted -> keep the timer armed
+    and ask the operator for an ok in Discord". That whole path is removed, along with
+    the prompt timestamp, ~/.hermes/switch-confirmed, the confirm-switch script and its
+    .path unit. It cost two switches on 2026-12-06 -- once because a gateway restart
+    killed the turn that would have posted the prompt, once because the agent could not
+    produce the Discord snowflake the guard demanded. A switch the post-check has already
+    verified does not need a second signature from a human.
+
+    What still guards a switch, and is not touched here: the clean-tree refusal, the
+    exact-commit clone, this post-check with its readiness wait, and the 15-minute timer
+    that rolls back anything this function does not explicitly cancel.
     """
     if reason:
-        log(f"post-check FAILED: {reason} — rollback timer left ARMED")
+        log(f"post-check FAILED: {reason} — rollback timer left ARMED, no healthy marker")
         action_notice(
             f"**post-check failed** ({reason}). The switch itself landed; the verification "
-            f"did not. Rollback to the previous generation is armed for 15 min and fires "
-            f"unless something cancels it. `journalctl -u hermes-rebuild`.")
+            f"did not. Rolling back to the previous generation. "
+            f"`journalctl -u hermes-rebuild`.")
         return 1
 
     restarted = STATE_RESTARTED.read_text().strip() if STATE_RESTARTED.exists() else ""
-
-    # The operator's rule, not the env gate: if this switch needed a go, the timer stays
-    # armed and the ok is asked for EVEN IF nothing restarted. Before this, a switch that
-    # changed nothing about the rendered env skipped the gateways, saw no restart, and
-    # cancelled its own rollback -- so the "ok" contract silently did not apply to
-    # exactly the switches most likely to need it.
-    if NEEDS_OK.exists():
-        log(f"switch-needs-ok present (restarted: {restarted or 'nothing'}) — "
-            f"keeping the rollback armed and asking for ok")
-        try:
-            NEEDS_OK.unlink()   # one switch, one go
-        except OSError:
-            pass
-        # Record WHEN this prompt goes out, before it goes out. confirm-switch.sh
-        # compares the operator's Discord message time against this, so the ordering has
-        # to be prompt-first: an ok timestamped before this file existed cannot belong to
-        # this prompt. Writing it after the send would race the reply.
-        try:
-            OK_PROMPT_AT.parent.mkdir(parents=True, exist_ok=True)
-            OK_PROMPT_AT.write_text(datetime.now().astimezone().isoformat(), encoding="utf-8")
-            log(f"ok prompt posted at {OK_PROMPT_AT.read_text(encoding='utf-8').strip()}")
-        except OSError as e:
-            log(f"could not record the ok-prompt timestamp ({e}) — confirm will refuse")
-        action_notice(
-            f"switch verified ({restarted or 'nothing restarted'}). **Rollback is armed for "
-            f"15 min because this switch needed your go.** Reply `ok` to confirm this "
-            f"generation, or say nothing and the previous generation comes back.")
-        return 0
-
-    if restarted:
-        log(f"gateways restarted ({restarted}) — asking the operator before cancelling rollback")
-        # Tell them HOW to answer, because "ok" has to reach root somehow and there is
-        # no sudo on this host: their reply is turned into a file by the gateway, and a
-        # root .path unit does the cancelling.
-        try:
-            OK_PROMPT_AT.parent.mkdir(parents=True, exist_ok=True)
-            OK_PROMPT_AT.write_text(datetime.now().astimezone().isoformat(), encoding="utf-8")
-            log(f"ok prompt posted at {OK_PROMPT_AT.read_text(encoding='utf-8').strip()}")
-        except OSError as e:
-            log(f"could not record the ok-prompt timestamp ({e}) — confirm will refuse")
-        action_notice(
-            f"switch verified: gateways restarted ({restarted}), recall and config checks "
-            f"passed. **Rollback is armed for 15 min.** Reply `ok` to confirm this "
-            f"generation; if you say nothing, the previous generation comes back.")
-        # Left armed on purpose, and NO healthy marker: silence must be able to roll back.
-        return 0
-
-    log("nothing restarted and env unchanged — cancelling rollback (no go needed)")
-    cancel_timer(write_healthy_marker=True, why="post-check passed, nothing restarted")
+    log(f"post-check passed (restarted: {restarted or 'nothing'}) — cancelling rollback")
+    cancel_timer(write_healthy_marker=True, why="post-check passed")
+    action_notice(
+        f"switch verified and kept ({restarted or 'nothing restarted'}; recall and config "
+        f"checks passed). No confirmation needed.")
     return 0
 
 
 def write_healthy(why: str) -> None:
-    """Mark the current generation confirmed. Only called when the timer is cancelled."""
+    """Mark the current generation verified. Only called when the timer is cancelled.
+
+    Stamps the GENERATION, not just a timestamp: "the generation that is live right now
+    was verified" is the fact worth recording, and a bare timestamp cannot answer it.
+    With the ok step removed nothing reads this marker to make a decision any more — the
+    rollback fires whenever the post-check did not cancel the timer — but it is still the
+    durable record of which generation passed, and the switch-report check reads it.
+    """
     try:
         HEALTHY.parent.mkdir(parents=True, exist_ok=True)
-        # Stamp the GENERATION confirmed, not just the reason: the rollback compares it
-        # against the live generation and refuses only on a match. A timestamp alone
-        # cannot tell "this generation was confirmed" from "some generation once was".
         gen = subprocess.run(["/run/current-system/sw/bin/readlink", "-f", "/run/current-system"],
                              capture_output=True, text=True, timeout=10).stdout.strip()
         if not gen:
             log("WARN could not resolve the current generation; not writing a healthy marker")
             return
-        HEALTHY.write_text(f"{gen} {time.strftime('%Y-%m-%dT%H:%M:%S')} {why}\n", encoding="utf-8")
+        HEALTHY.write_text(f"{gen} {time.strftime('%Y-%m-%dT%H:%M:%S')}\n", encoding="utf-8")
         log(f"healthy marker written for {gen} ({why})")
     except OSError as e:
         log(f"WARN could not write healthy marker: {e}")

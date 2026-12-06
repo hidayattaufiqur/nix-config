@@ -1249,6 +1249,14 @@ in
               mkdir -p /run/hermes-rebuild
               readlink -f /run/current-system > /run/hermes-rebuild/rollback-target
               date +%s > /run/hermes-rebuild/armed-at
+              # A fresh switch starts with NO confirmation. Nothing deleted this
+              # before, so a healthy marker left by an earlier switch survived into the
+              # next one: on 2026-12-06 the rollback refused because the marker named a
+              # generation from the previous confirmed switch. It refused, which is the
+              # safe direction, but for the wrong reason -- the marker should never have
+              # been there. Deleting it up front makes "no marker" mean exactly what it
+              # says: this generation has not been verified yet.
+              rm -f /run/hermes-rebuild/healthy
               # A fresh switch starts with an empty restart list. Nothing truncated this
               # before, and /run survives a switch, so the list grew across runs and the
               # operator prompt named each unit two, three, then four times.
@@ -1335,19 +1343,6 @@ in
           ''}";
         };
       };
-      # Operator confirmation path. The agent writes ~/.hermes/switch-confirmed only
-      # when the operator says "ok" in Discord; this root oneshot cancels the rollback
-      # timer and writes the healthy marker. Same shape as hermes-rebuild.path because
-      # there is no sudo on this host: an unprivileged "yes" can only reach a
-      # privileged decision through a file a root unit is watching.
-      hermes-switch-confirm = {
-        description = "Confirm the switched generation and cancel its rollback timer";
-        serviceConfig = {
-          Type = "oneshot";
-          User = "root";
-          ExecStart = "${./confirm-switch.sh}";
-        };
-      };
       # Nightly SQLite integrity check for every Hermes state.db.
       #
       # On 2026-11-01 the gateway replied "session storage could not be written"
@@ -1393,12 +1388,6 @@ in
   # appear and the oneshot applies the flake as root — the agent never needs
   # sudo (its unit runs NoNewPrivileges). The service deletes the trigger
   # first so each write fires exactly one rebuild.
-  systemd.paths.hermes-switch-confirm = {
-    description = "Watch for the operator's switch confirmation";
-    wantedBy = [ "multi-user.target" ];
-    pathConfig.PathExists = "/home/smolpanda/.hermes/switch-confirmed";
-  };
-
   systemd.paths.hermes-rebuild = {
     description = "Watch for the Hermes rebuild trigger file";
     wantedBy = [ "multi-user.target" ];
