@@ -487,7 +487,21 @@ def main() -> int:
     run, why = should_run()
     log(f"=== post-switch Hindsight verification === ({why})")
     if not run:
-        log("skipping: nothing changed, not restarting gateways")
+        # NOT a bare `return 0`. This unit's ExecStartPost is the only thing that
+        # cancels the rollback timer that arm-rollback just armed, so returning here
+        # without cancelling turns "nothing changed, so there is nothing to verify" into
+        # "the switch rolls back in 15 minutes". Live defect on 2026-12-06 14:07: the
+        # switch landed correctly and the timer was left running because this branch
+        # returned early.
+        #
+        # A switch that had nothing to verify is still a switch that succeeded, so it gets
+        # the same treatment as one that was fully verified: timer cancelled, healthy
+        # marker written. `should_run` decides whether the GATEWAY RESTARTS are needed, not
+        # whether the switch succeeded -- conflating the two is what armed a rollback
+        # against a good generation.
+        log("skipping gateway restarts: nothing changed")
+        log("cancelling the rollback timer anyway — the switch itself succeeded")
+        cancel_timer(write_healthy_marker=True, why="post-check passed (no restart needed)")
         return 0
     url, src = resolved_url("default")
     log(f"configured api_url before restart: {url or '(unset)'} from {src}")
@@ -498,7 +512,7 @@ def main() -> int:
     # risks taking a working gateway down for no information.
     if not restart_and_check("hermes-agent.service", "default", expect_provider=True, expect_url=expect_url, expect_bank=expect_bank):
         log("STOPPING: hermes-agent failed. Not restarting any other unit.")
-        return 1
+        return disarm_rollback("hermes-agent failed its post-switch check")
 
     for unit, prof in (("hermes-gateway-atlas.service", "atlas"),
                        ("hermes-gateway-dossier.service", "dossier")):
@@ -512,8 +526,7 @@ def main() -> int:
     for unit in ("hermes-agent.service", "hermes-gateway-atlas.service",
                  "hermes-gateway-dossier.service"):
         if unit_prop(unit, "ActiveState") != "active":
-            log(f"FAIL {unit} is not active — leaving the rollback timer armed")
-            return 1
+            return disarm_rollback(f"{unit} is not active after the restart")
 
     fp = env_fingerprint()
     if fp:
