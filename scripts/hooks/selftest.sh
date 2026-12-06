@@ -66,5 +66,39 @@ echo "== MSG_PERSONAL_RE: must stay CLEAN (describes mechanism, the house style)
 check "$MSG_PERSONAL_RE" clean 'feat(git): gate commits against personal data and essay messages'
 check "$MSG_PERSONAL_RE" clean 'docs(soul): record the commit gate in the always-loaded slot'
 
+# ── the life-narrative class ────────────────────────────────────────────────
+# These patterns name events in the operator's own life, so they are NOT in this
+# repo: the pattern would be the disclosure. They are appended to PERSONAL_RE at
+# runtime from $HERMES_HOME/context/gate-patterns.txt.
+#
+# Two assertions, both necessary:
+#   1. the phrases are ABSENT from the tracked hook sources (or the repo is
+#      publishing them again and the whole exercise was pointless);
+#   2. with the runtime file present, the composed pattern still CATCHES them —
+#      a gate that stopped enforcing them while reporting a clean review is
+#      worse than no gate, because it is trusted.
+echo "== life patterns: absent from the repo, enforced from runtime =="
+for _p in 'career setback' 'a silent period'; do
+  if grep -rqF "$_p" "$(dirname "$HOOK")" "$(dirname "$0")/pre-commit" 2>/dev/null; then
+    printf 'FAIL  "%s" is still in the tracked hook sources\n' "$_p"; fail=1
+  else
+    printf 'ok    absent from repo  %s\n' "$_p"
+  fi
+done
+
+LIFE_RE_FILE="${HERMES_HOME:-/var/lib/hermes/.hermes}/context/gate-patterns.txt"
+if [ -r "$LIFE_RE_FILE" ]; then
+  COMPOSED="$PERSONAL_RE"
+  while IFS= read -r _frag; do
+    case "$_frag" in ''|'#'*) continue ;; esac
+    COMPOSED+="|$_frag"
+  done < "$LIFE_RE_FILE"
+  check "$COMPOSED" catch 'career setback my job'
+  check "$COMPOSED" catch 'a silent period for weeks'
+  check "$COMPOSED" clean 'ordinary prose about jobs and dark mode'
+else
+  printf 'ok    (skip) %s absent — loader warns at commit time\n' "$LIFE_RE_FILE"
+fi
+
 echo
 [ "$fail" -eq 0 ] && echo "ALL PASS" || { echo "FAILURES ABOVE"; exit 1; }

@@ -54,6 +54,20 @@ mkdir -p "$HOOKDIR"
 cp "$SRC/commit-msg" "$SRC/post-commit" "$SRC/gate-repos.conf" "$HOOKDIR/"
 chmod +x "$HOOKDIR/commit-msg" "$HOOKDIR/post-commit"
 
+# Two policy fixtures, because the conf has two non-public policies and they are
+# NOT interchangeable:
+#
+#   enigma  -> `credentials`  regex + jev secret block; no disclosure review
+#   PRIV_*  -> `private`      data warns; credentials still block; janus reviews
+#
+# The suite needs both. Enigma used to double as the private fixture, which is
+# why the whole private lane silently stopped being tested the moment the conf
+# changed: every "private" assertion was really exercising credentials.
+PRIV_REMOTE="git@github.com:hidayattaufiqur/nix-config-private-fixture.git"
+PRIV_DIRNAME="privfixture"
+grep -qxF "hidayattaufiqur/nix-config-private-fixture" "$HOOKDIR/gate-repos.conf" ||
+  printf '%s\n' "hidayattaufiqur/nix-config-private-fixture" >> "$HOOKDIR/gate-repos.conf"
+
 fail=0
 ok()  { printf 'ok    %s\n' "$1"; }
 bad() { printf 'FAIL  %s\n' "$1"; fail=1; }
@@ -232,8 +246,13 @@ r="$(newrepo pub-personal '')"
 fixture "$r" a.txt 'PII=0.9 note'
 run "$r" && bad "1 public+personal should BLOCK" || ok "1 public+personal BLOCK"
 
-# ── 2. private repo, personal data ──────────────────────────────────────────
-r="$(newrepo 'enigma' 'git@github.com:hidayattaufiqur/enigma.git')"
+# ── 2. PRIVATE repo (data warns), personal data ─────────────────────────────
+# enigma is NOT the private-policy fixture any more: it moved to `credentials`
+# (regex + jev secret block, no disclosure review). Testing the private policy
+# through enigma's remote would now assert the wrong tier and, worse, pass for
+# the wrong reason. PRIV_REMOTE is a repo listed in gate-repos.conf WITHOUT the
+# trailing word, which is the only shape that still yields `private`.
+r="$(newrepo "$PRIV_DIRNAME" "$PRIV_REMOTE")"
 fixture "$r" a.txt 'PII=0.9 note'
 run "$r" && ok "2 private+personal ALLOW" || bad "2 private+personal should ALLOW"
 grep -q 'jev pii=' "$TMP/cache/janus-commit-gate/warnings.log" 2>/dev/null &&
@@ -245,7 +264,7 @@ fixture "$r" b.txt 'SECRETMARK'
 run "$r" && bad "3 public+credential should BLOCK" || ok "3 public+credential BLOCK"
 
 # ── 4. private repo, credential ─────────────────────────────────────────────
-r="$(newrepo 'enigma2' 'git@github.com:hidayattaufiqur/enigma.git')"
+r="$(newrepo "$PRIV_DIRNAME-2" "$PRIV_REMOTE")"
 fixture "$r" b.txt 'SECRETMARK'
 run "$r" && bad "4 private+credential MUST STILL BLOCK" || ok "4 private+credential BLOCK"
 
@@ -287,6 +306,11 @@ mkdir -p "$TMP/store" "$TMP/deploy"
 cp "$SRC/commit-msg" "$TMP/store/hm_commitmsg"
 ln -s "$TMP/store/hm_commitmsg" "$TMP/deploy/commit-msg"
 cp "$SRC/gate-repos.conf" "$TMP/deploy/"
+# Same fixture line the in-tree copy got, so the deployed layout exercises the
+# same policy. A conf that matched in one layout and not the other would make this
+# block green for the wrong reason.
+grep -qxF "hidayattaufiqur/nix-config-private-fixture" "$TMP/deploy/gate-repos.conf" ||
+  printf '%s\n' "hidayattaufiqur/nix-config-private-fixture" >> "$TMP/deploy/gate-repos.conf"
 cp "$HOOKDIR/jev-score.py" "$TMP/deploy/"
 # A scratch HOME for this block, or the hook's $HOME fallback would find the
 # developer's real ~/.config/git/hooks/gate-repos.conf and make a broken
@@ -295,7 +319,7 @@ mkdir -p "$TMP/home"
 export HOME_REAL="$HOME" HOME="$TMP/home"
 export XDG_CACHE_HOME="$TMP/cache-deploy"
 
-r="$(newrepo deploy1 'git@github.com:hidayattaufiqur/enigma.git' "$TMP/deploy")"
+r="$(newrepo deploy1 "$PRIV_REMOTE" "$TMP/deploy")"
 fixture "$r" a.txt 'PII=0.9 note'
 run "$r" && grep -q 'private policy' "$TMP/out" &&
   ok "4f deployed symlink: conf found, private warns and commits" ||
@@ -517,11 +541,15 @@ PYEOF
   mv "$TMP/jev-score.py.bak" "$HOOKDIR/jev-score.py"
 }
 
-# ── 14. an unreadable answer is not a verdict, in any repo.
+# ── 14. an unreadable answer is not a verdict, in any repo that HAS a reviewer.
 # Under the private policy this used to be warn_or_fail: an error page or a usage
 # banner counted as clearance for a slice nobody judged. Same rule as no verdict.
 # PII=0.30 lifts it past the speed skip so the agent is actually consulted.
-for _pol in "enigma:git@github.com:hidayattaufiqur/enigma.git" "garbage-public:"; do
+#
+# enigma is deliberately NOT in this loop any more. Its `credentials` policy has
+# no reviewer tier at all, so "the reviewer's answer was unreadable" cannot arise
+# there — the jev-secret refusals are asserted in the credentials block below.
+for _pol in "priv:$PRIV_REMOTE" "garbage-public:"; do
   _name="${_pol%%:*}"; _remote="${_pol#*:}"
   r="$(newrepo "garbage-$_name" "$_remote")"
   need_repo "$r" && {
@@ -533,13 +561,13 @@ for _pol in "enigma:git@github.com:hidayattaufiqur/enigma.git" "garbage-public:"
   }
 done
 
-# ── 11. CREDENTIAL is not downgraded by the private policy.
+# ── 11. CREDENTIAL is not downgraded by a relaxed policy.
 # Under the private policy a FLAG and a BLOCK both become warnings; CREDENTIAL must
 # not. To reach the agent at all the slice has to get past the speed skip, so the
 # fixture scores PII=0.30 — above ESCALATE_LOW (0.25), below BLOCK_PII (0.60) — which
 # is the "jev undecided, ask the agent" lane. Without that the skip fires and janus
 # is never consulted, which is test 12's separate concern.
-r="$(newrepo 'enigma-cred2' 'git@github.com:hidayattaufiqur/enigma.git')"
+r="$(newrepo "$PRIV_DIRNAME-cred2" "$PRIV_REMOTE")"
 need_repo "$r" && {
   fixture "$r" c.txt 'PII=0.30 CREDMARK'
   run "$r" && bad "11 CREDENTIAL under private policy must still BLOCK" ||
@@ -553,10 +581,13 @@ need_repo "$r" && {
 # than its distance from the 0.50 threshold, so a lone sample cannot be the
 # evidence for "this commit contains a credential".
 #
-# 15a: straddles — 0.52 then 0.04, exactly the noise pattern. Must PASS, and must
-# reach the agent (NEEDS_AGENT), because an unconfirmed score is undecided, not
-# clean. This is the regression the card is about.
-r="$(newrepo 'enigma-once' 'git@github.com:hidayattaufiqur/enigma.git')"
+# 15a: straddles — 0.52 then 0.04, exactly the noise pattern. Under a policy that
+# HAS a reviewer tier (private here) it must PASS and reach the agent, because an
+# unconfirmed score is undecided, not clean. Under `credentials` there is no agent
+# to hand it to, so the same tie must REFUSE — asserted separately in 17d. Both
+# halves matter: neither "a coin flip is a credential" nor "a coin flip is
+# clearance" is acceptable.
+r="$(newrepo 'priv-once' "$PRIV_REMOTE")"
 need_repo "$r" && {
   rm -f "$HOOKDIR/once.count"; rm -f "$TMP"/prompt.*
   fixture "$r" c.txt 'SECRETONCE'
@@ -603,8 +634,9 @@ need_repo "$r" && {
 
 # 16a: a BLOCK with no parseable reason is unreadable, not a refusal — and it must
 # still refuse the commit, because unreadable is not a verdict either. The refusal
-# has to say so; a bare tier name leaves nothing to adjudicate.
-r="$(newrepo 'reasonless' 'git@github.com:hidayattaufiqur/enigma.git')"
+# has to say so; a bare tier name leaves nothing to adjudicate. Private policy,
+# because that is the one that consults a reviewer at all.
+r="$(newrepo 'reasonless' "$PRIV_REMOTE")"
 need_repo "$r" && {
   fixture "$r" c.txt 'PII=0.30 REASONLESSMARK'
   run "$r" && bad "16a a reasonless BLOCK passed — an unauditable refusal became clearance" ||
@@ -708,6 +740,77 @@ git -C "$r" commit -qm "chore: gated" >/dev/null 2>&1
 sleep 2
 [ -s "$TMP/send.log" ] && bad "8 gated commit produced a bypass notice" || ok "8 gated commit silent"
 
+
+# ── 17. the `credentials` policy: what it still guarantees, and what it skips.
+# enigma's tier. The contract is narrow and every row of it is asserted here,
+# because the whole failure mode was a policy that LOOKED like it checked
+# credentials and in fact never asked the classifier at all.
+#
+#   regex credential        BLOCK
+#   jev secret (confirmed)  BLOCK
+#   jev secret (unconfirmed) REFUSE  — no reviewer tier exists to break the tie
+#   jev unavailable          REFUSE  — an unscored slice is not a cleared one
+#   personal data            PASS    — the repo's subject matter
+#   janus                    never consulted
+CRED_REMOTE="git@github.com:hidayattaufiqur/enigma.git"
+
+# 17a: personal data passes. This is the reason the policy exists.
+r="$(newrepo cred-personal "$CRED_REMOTE")"
+need_repo "$r" && {
+  fixture "$r" n.txt 'PII=0.9 salary note'
+  run "$r" && ok "17a personal data passes under credentials" ||
+    bad "17a personal data was blocked — the policy is not doing its job"
+  grep -q 'credentials-only policy' "$TMP/out" && ok "17a2 the policy was actually selected" ||
+    bad "17a2 the repo did not resolve to the credentials policy"
+  [ -s "$TMP"/prompt.* ] 2>/dev/null && bad "17a3 a reviewer was consulted" ||
+    ok "17a3 no reviewer consulted (no janus under credentials)"
+}
+
+# 17b: a regex credential blocks, no model involved.
+r="$(newrepo cred-shape "$CRED_REMOTE")"
+need_repo "$r" && {
+  fixture "$r" c.txt 'token ghp_0000000000000000000000000000000000'
+  run "$r" && bad "17b credential shape passed under credentials" ||
+    ok "17b credential shape blocks under credentials"
+}
+
+# 17c: the confirmed jev secret blocks. SECRETMARK is the stub's 0.90 on both
+# samples, which is the "two consecutive reads agree" case.
+r="$(newrepo cred-jev "$CRED_REMOTE")"
+need_repo "$r" && {
+  rm -f "$HOOKDIR/once.count"
+  fixture "$r" c.txt 'SECRETMARK opaque-provider-key'
+  run "$r" && bad "17c confirmed jev secret passed under credentials" ||
+    ok "17c confirmed jev secret blocks under credentials"
+  grep -qi 'jev' "$TMP/out" && ok "17c2 the refusal names the jev tier" ||
+    bad "17c2 refused without reaching the classifier"
+}
+
+# 17d: an UNCONFIRMED score must refuse, not pass. This is the case the earlier
+# edition of this policy got wrong: jev_confirm() sets NEEDS_AGENT on a tie, and
+# with no agent tier the refusal fell through to exit 0.
+r="$(newrepo cred-tie "$CRED_REMOTE")"
+need_repo "$r" && {
+  rm -f "$HOOKDIR/once.count"
+  fixture "$r" c.txt 'SECRETONCE'
+  run "$r" && bad "17d unconfirmed credential score passed under credentials" ||
+    ok "17d unconfirmed credential score is refused, not cleared"
+  grep -qi 'not confirm' "$TMP/out" && ok "17d2 the refusal says it was unconfirmed" ||
+    bad "17d2 refused for some other reason"
+}
+
+# 17e: jev unavailable refuses. An unscored slice is unverified, and in this repo
+# there is no second tier that could ever look at it.
+r="$(newrepo cred-down "$CRED_REMOTE")"
+need_repo "$r" && {
+  mv "$HOOKDIR/jev-score.py" "$TMP/jev-score.py.bak2"
+  printf '#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n' > "$HOOKDIR/jev-score.py"
+  chmod +x "$HOOKDIR/jev-score.py"
+  fixture "$r" c.txt 'anything at all'
+  run "$r" && bad "17e jev outage passed under credentials" ||
+    ok "17e jev outage refuses under credentials"
+  mv "$TMP/jev-score.py.bak2" "$HOOKDIR/jev-score.py"
+}
 
 echo
 if [ "$fail" = 0 ]; then echo "ALL PASS"; else echo "FAILURES"; exit 1; fi

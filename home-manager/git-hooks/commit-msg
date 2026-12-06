@@ -169,7 +169,7 @@ if [ -r "$POLICY_FILE" ]; then
 fi
 case "$GATE_POLICY" in
   private)     note "gate: private policy for $REPO_NAME — data warns, credentials block" ;;
-  credentials) note "gate: credentials-only policy for $REPO_NAME — regex blocks, no jev, no janus" ;;
+  credentials) note "gate: credentials-only policy for $REPO_NAME — regex + jev secret block, no disclosure review, no janus" ;;
 esac
 
 # Warn instead of blocking. Under the public policy this is a plain block; the
@@ -249,10 +249,37 @@ PERSONAL_RE+='|[0-9]+[.,]?[0-9]*[[:space:]]*(M|juta|jt)[[:space:]]*(IDR|Rp)?[^.]
 PERSONAL_RE+='|\bMB-?[0-9]{3}\b[^.]{0,30}(expire|renew|retake)'
 PERSONAL_RE+='|(birthday|bday|date of birth|DOB)[^.]{0,25}[0-9]{1,4}[-/][0-9]{1,2}'
 PERSONAL_RE+='|(behaviour|behavior)[[:space:]]+rules|personal model|psychological model'
-PERSONAL_RE+='|career setback (the|my) job|a silent period for weeks'
 PERSONAL_RE+='|(prescrib|dosage|mg daily|therapy session|therapist|antidepress|psychiatr|diagnosis of|medical condition|sick leave|mental health)'
 PERSONAL_RE+='|(apartment|rumah|alamat|address)[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Z][a-z]+'
 PERSONAL_RE+='|hidayattaufiqur@gmail\.com'
+
+# ── life-narrative patterns, read at runtime ────────────────────────────────
+# Everything above names a CATEGORY of data, and publishing a category discloses
+# nothing about a person: "salary+figure" is a shape, and the repo has to carry it
+# to block it. A pattern naming an EVENT IN THIS OPERATOR'S LIFE is the opposite —
+# it is itself the disclosure, and committing it to a public flake publishes the
+# very thing the gate exists to stop.
+#
+# So those live in $HERMES_HOME/context/gate-patterns.txt: one ERE fragment per
+# line, appended to PERSONAL_RE here and to CONTENT_RE in scripts/hooks/pre-commit.
+# That directory is the runtime home for personal data on this host, and the path
+# tier below already refuses to stage `context/` in any repo.
+#
+# Fail VISIBLY, never silently. A missing file must not read as "no life patterns
+# exist": the gate would then pass every one of them while reporting a clean
+# review. It is a NOTE plus a warning log, not a block — the runtime file is
+# operator-owned, and a gate that refused to commit at all because a personal file
+# was absent would get --no-verify'd, which protects even less.
+LIFE_RE_FILE="${HERMES_HOME:-/var/lib/hermes/.hermes}/context/gate-patterns.txt"
+if [ -r "$LIFE_RE_FILE" ]; then
+  while IFS= read -r _frag; do
+    case "$_frag" in ''|'#'*) continue ;; esac
+    PERSONAL_RE+="|$_frag"
+  done < "$LIFE_RE_FILE"
+else
+  note "gate: no $LIFE_RE_FILE — life-narrative patterns are NOT active"
+  log_warn "life patterns absent" "gate-patterns.txt missing; life-narrative class unreviewed"
+fi
 
 scan_content() { # $1 = ERE; prints file:line:text
   printf '%s\n' "$NAMES" | while IFS= read -r f; do
@@ -339,18 +366,23 @@ if [ -n "$MSG" ]; then
 fi
 
 # ── early exit: credentials-only ────────────────────────────────────────────
-# Everything from here on is a CONTENT judgement — jev scores disclosure, and
-# janus reads the slice jev could not decide. A repo whose subject matter is the
-# operator's own personal data has nothing to gain from either: the classifier
-# would flag the very material the repo exists to hold, and a reviewer reading it
-# would be asked to referee its own subject. Credentials have already been
-# checked above and still block. Message shape is enforced above too, because
-# that is style, not privacy.
-if [ "$GATE_POLICY" = "credentials" ]; then
-  mark "ran"
-  note "gate: credentials-only for $REPO_NAME — credential regex passed, no content review"
-  exit 0
-fi
+# Everything below is a CONTENT judgement — jev scores disclosure, and janus reads
+# the slice jev could not decide. A repo whose subject matter is the operator's own
+# personal data has nothing to gain from either: the classifier would flag the very
+# material the repo exists to hold, and a reviewer reading it would be asked to
+# referee its own subject.
+#
+# But "no disclosure review" is NOT "no review". This branch used to exit HERE,
+# before the classifier ran at all, which meant jev's secret question never fired
+# in the one repo that commits most often — a credential shape the regex does not
+# know (an opaque provider key, a DB URL with an inline password, a session
+# cookie) reached the remote on the strength of a regex miss. The regex tier is
+# authoritative for the shapes it lists and blind to everything else; jev is the
+# only tier that reads for a secret it was not told about.
+#
+# So this policy now runs the SECRET half of the jev tier below and skips the
+# rest: no PII block, no blind-shape escalation, no janus. The early exits are
+# moved down to just after the credential confirmation.
 
 # ── 2. jev tier ─────────────────────────────────────────────────────────────
 # A calibrated classifier over the message + diff, ~1s per slice, no agent
@@ -702,6 +734,42 @@ if [ -n "$JEV_CONFIRMED" ]; then
   printf '\n\033[31mjev\033[0m %s\n' "$JEV_ALL" >&2
   fail "this commit contains a credential (jev: $JEV_CONFIRMED — two consecutive calls at or over $JEV_BLOCK_SECRET).
        Remove it, and rotate it if it was ever real."
+fi
+
+# ── credentials-only: the classifier has now read for a secret ───────────────
+# Everything past this point is DISCLOSURE review, which this policy deliberately
+# skips. It is placed here, not at the top, so the jev secret question actually
+# runs: the regex tier catches the shapes it was told about, and this is the tier
+# that catches a secret shape nobody enumerated.
+#
+# An UNSCORED slice is not a cleared slice. If jev could not answer at all, the
+# secret check did not happen, so the commit is refused rather than let through on
+# a classifier outage — the same rule the agent tier applies in every other repo,
+# and the reason a provider error can never silently stand in for a review.
+if [ "$GATE_POLICY" = "credentials" ]; then
+  if [ -n "$JEV_FAILED" ]; then
+    fail "gate: credentials-only for $REPO_NAME, but jev failed on $JEV_FAILED of
+       $NCHUNKS slices, so the credential check did not run on them. Refusing to
+       commit unreviewed. Retry, or: JANUS_GATE=off git commit ... (posts a notice)."
+  fi
+  # An UNCONFIRMED score is the other half of the same rule, and it is easy to
+  # miss: jev_confirm() above answers a lone over-threshold sample by setting
+  # NEEDS_AGENT and logging "not confirmed", because in a public or private repo
+  # the agent tier then reads the slice. This policy has no agent tier, so
+  # without this check the tie would fall straight through to `exit 0` — a
+  # credential refused in every other repo would be committed here on the
+  # strength of one noisy sample. Undecided with no higher tier to decide it is
+  # a REFUSAL, which is what the operator is told.
+  if [ "${NEEDS_AGENT:-0}" -eq 1 ]; then
+    printf '\n\033[31mjev\033[0m %s\n' "$JEV_ALL" >&2
+    fail "gate: credentials-only for $REPO_NAME, and jev could not confirm its
+       secret score (one over-threshold sample, not two). This policy has no
+       reviewer tier to decide an unresolved credential, so it refuses rather
+       than treat a tie as clearance. Re-run; the classifier is not deterministic."
+  fi
+  mark "ran"
+  note "gate: credentials-only for $REPO_NAME — regex + jev secret passed, no disclosure review"
+  exit 0
 fi
 
 if [ "$JEV_SCORED" -gt 0 ] && ge "$JEV_PII" "$JEV_BLOCK_PII"; then

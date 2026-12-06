@@ -27,6 +27,37 @@ message checks silently never ran. Verified: `argc=0 argv1=[<none>]`.
    what regex structurally cannot: a full name in a Nix attribute, a home
    location in a comment, a family circumstance in prose.
 
+**Life-narrative patterns are not in this repo.** Salary, birthdays, medical
+vocabulary and credential shapes name *categories*, and publishing a category
+discloses nothing — the repo has to carry the shape to block it. A pattern naming
+an event in the operator's own life is the reverse: the pattern itself is the
+disclosure. Those live in `$HERMES_HOME/context/gate-patterns.txt` (one ERE
+fragment per line) and are appended to `PERSONAL_RE` here and to `CONTENT_RE` in
+`scripts/hooks/pre-commit` at runtime. A missing file is announced, never silent:
+a gate that quietly has no life patterns reports a clean review of content it
+never knew to look for.
+
+### The `credentials` policy
+
+Repos listed in `gate-repos.conf` with the trailing word `credentials` (enigma) skip
+*disclosure* review and keep *credential* review. The split:
+
+| tier | public | private | credentials |
+|---|---|---|---|
+| credential regex (paths, content) | block | block | **block** |
+| jev secret (2 consecutive samples) | block | block | **block** |
+| personal-data regex | block | warn | skipped |
+| jev pii / hint | block | warn | skipped |
+| janus | block | warn | skipped |
+| message shape | block | block | block |
+
+The jev secret row is why the policy no longer exits early. It used to, so a
+credential the regex does not recognise — an opaque provider key, a DB URL with an
+inline password, a session cookie — reached enigma's remote with nothing having
+read for it. A regex is authoritative for the shapes it lists and blind to
+everything else; jev is the only tier that reads for a secret nobody enumerated.
+An unscored slice under this policy is a refusal, not a pass.
+
 Janus is given an **already-public baseline** extracted from `HEAD` by
 `git grep` and `git log`, so it blocks *new* disclosures instead of
 relitigating paths and author emails that are already in the public history.
