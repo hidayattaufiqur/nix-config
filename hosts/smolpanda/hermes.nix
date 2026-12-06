@@ -1205,6 +1205,31 @@ in
           # clone of HEAD, so they cannot affect what is deployed, and refusing over
           # them would block a switch for a stray scratch file.
           ExecStartPre = [
+            # ONE SWITCH AT A TIME, and an already-armed rollback is not yours to cancel.
+            #
+            # If the timer is active, a previous switch is still unverified. Re-entering
+            # here would overwrite its rollback target and, worse, its arm-rollback would
+            # stop that timer and fail to re-arm (transient name taken) -- leaving a failed
+            # switch with nothing to undo it. That is exactly what happened at 14:33 on
+            # 2026-12-06: a queued second start ran after the first failed, disarmed the
+            # pending rollback and died on the name collision, so the generation stayed.
+            "${pkgs.writeShellScript "refuse-while-armed" ''
+              set -eu
+              if ${pkgs.systemd}/bin/systemctl is-active --quiet hermes-rebuild-rollback.timer; then
+                echo "REFUSING: a rollback timer is already armed — a previous switch is"
+                echo "still unverified. Let it fire or expire before switching again."
+                exit 1
+              fi
+              echo "no rollback armed; this switch owns the timer"
+            ''}"
+            # CONSUME THE TRIGGER FIRST, before anything heavy runs. It used to be deleted
+            # as the last ExecStartPre, so for the ~90 seconds a switch takes, the trigger
+            # was still present. hermes-rebuild has no --on-failure=keep-going, so when the
+            # post-check failed and the unit was torn down, the .path unit saw the file and
+            # queued the whole switch AGAIN -- re-running arm-rollback, which stopped the
+            # timer that was supposed to fire and failed to re-arm it (its transient name
+            # was still taken). Result: a failed switch with NOTHING armed, the exact
+            # opposite of what the timer exists for. Seen live 2026-12-06 14:33.
             "${pkgs.coreutils}/bin/rm -f /home/smolpanda/.hermes/rebuild-trigger"
             "${pkgs.coreutils}/bin/rm -rf /root/.hermes-rebuild-flake"
             "${pkgs.writeShellScript "refuse-dirty-tree" ''
@@ -1278,7 +1303,9 @@ in
               # runs immediately before the switch, and that symlink is exactly what
               # the switch repoints. Using the pinned store paths removes the race
               # and the "command not found" that a half-switched PATH would produce.
-              ${pkgs.systemd}/bin/systemctl stop hermes-rebuild-rollback.timer 2>/dev/null || true
+              # Only clear the SERVICE's failed state. Do NOT stop the timer here: the
+              # guard above has already established that none is armed, and stopping one
+              # was how a re-entrant run disarmed a pending rollback.
               ${pkgs.systemd}/bin/systemctl reset-failed hermes-rebuild-rollback.service 2>/dev/null || true
               # DRY RUN THE INSTALLED SCRIPT FIRST. This runs the same file the timer
               # will run, as the same user, with the same interpreter -- so a script
@@ -1297,6 +1324,16 @@ in
               # OnFailure on the transient unit: a rollback that fails must reach the
               # operator. Without it the timer fires, the unit dies, and nobody is
               # told -- which is precisely how the 17:05 attempt was missed.
+              # The .timer and the .service share a base name by design, so the collision
+              # message at 14:33 ("...service was already loaded or has a fragment file")
+              # was a leftover SERVICE, not the timer. Clear that service explicitly by
+              # reset-failed above, and give the run a unique scope so a stale unit from a
+              # previous switch can never block the new one.
+              #
+              # OnFailure points at the notice unit that actually exists
+              # (hermes-rebuild-notify), not a "-onfailure" name that resolves to nothing.
+              # And DRY-RUN FIRST: a timer armed into a script that cannot run is worse
+              # than no timer, because it looks guarded.
               ${pkgs.systemd}/bin/systemd-run --quiet --collect --on-active=15min \
                 --unit=hermes-rebuild-rollback \
                 -p OnFailure=hermes-rebuild-notify.service \
@@ -1353,11 +1390,17 @@ in
           # which is exactly why no FAIL notice arrived on 2026-12-05 16:17. The
           # shell wrapper is load-bearing, not decoration.
           ExecStart = "${pkgs.writeShellScript "rebuild-notify-onfailure" ''
-            set -u
+            # NO `set -u` here. The ExecStopPost script that this was copied from reads
+            # $SERVICE_RESULT and $EXIT_STATUS, which systemd exports to ExecStopPost but
+            # NOT to an OnFailure unit -- so under `set -u` the script died with
+            # "EXIT_STATUS: unbound variable" at 14:33 and the notice never went out.
+            # A notice script must not be able to fail on its own diagnostics.
             echo "rebuild-notify-onfailure: invoked at $(${pkgs.coreutils}/bin/date -Is)"
+            # Do not assert the timer is armed: this unit cannot see that, and at 14:33 it
+            # was not. Say what is true and point at the log.
             ${pkgs.coreutils}/bin/env HERMES_HOME=/var/lib/hermes/.hermes \
               "${hermesPkg}/bin/hermes" send ${hermesSend} \
-              "**hermes-rebuild FAILED** (OnFailure). The rollback timer is armed; journalctl -u hermes-rebuild -n 50" || true
+              "**hermes-rebuild FAILED** (OnFailure). Check whether a rollback is armed before retrying; journalctl -u hermes-rebuild -n 50" || true
           ''}";
         };
       };
