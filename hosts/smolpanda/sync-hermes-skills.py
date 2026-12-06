@@ -97,6 +97,18 @@ def redaction_hits(text: str) -> list[str]:
     return [rx.search(probe).group(0) for rx in REDACTION_RES if rx.search(probe)]
 
 
+def stub_heading(text: str) -> str | None:
+    """The stub heading line if this file opens by announcing itself excluded, else None."""
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        for rx in STUB_RES:
+            if rx.search(line):
+                return line.strip()
+        return None
+    return None
+
+
 def stub_reason(text: str) -> str | None:
     """Return why this enigma file must not be overwritten, or None if it is shareable.
 
@@ -104,13 +116,9 @@ def stub_reason(text: str) -> str | None:
       * a stub heading  — the file is wholly a placeholder ("# Excluded: ...")
       * a redaction     — the file is real but its personal values were replaced in place
     """
-    for line in text.splitlines():
-        if not line.strip():
-            continue
-        for rx in STUB_RES:
-            if rx.search(line):
-                return line.strip()
-        break
+    heading = stub_heading(text)
+    if heading:
+        return heading
 
     hits = redaction_hits(text)
     if hits:
@@ -273,17 +281,53 @@ def find_stub_violations(paths: list[str]) -> list[tuple[str, str]]:
     return out
 
 
-def refuse(violations: list[tuple[str, str]]) -> int:
+def find_stub_regressions() -> list[tuple[str, str]]:
+    """Paths this branch has turned INTO a stub or redaction since it diverged from main.
+
+    The mirror of find_stub_violations, and the dangerous one. That check catches real
+    content about to land on a stub; this catches a stub that is already committed here,
+    which silently freezes the path: sync() skips a protected file for as long as the
+    protection exists, so a stub created over a real file deletes it and stops refreshing
+    it, with no error anywhere (#e1521cc: a 232-line skill became a 3-line stub).
+
+    A file ADDED as a stub at the tip is a new exclusion decision and is left alone. Only
+    a modified path that was real at the merge base counts, and "real" is measured: the
+    base must carry more than twice as much text. A redaction done in place replaces
+    values, not the document, so it does not trip this -- that is a content decision, not
+    a deletion.
+    """
+    base = run(["git", "merge-base", "HEAD", "origin/main"], cwd=CLONE, check=False)
+    if base.returncode != 0:
+        return []
+    base = base.stdout.strip()
+    changed = run(["git", "diff", "--diff-filter=M", "--name-only", base, "HEAD",
+                   "--", "hermes/skills/"], cwd=CLONE, check=False)
+    out: list[tuple[str, str]] = []
+    for path in changed.stdout.split():
+        now = run(["git", "show", f"HEAD:{path}"], cwd=CLONE, check=False)
+        reason = stub_reason(now.stdout) if now.returncode == 0 else None
+        if not reason:
+            continue
+        before = run(["git", "show", f"{base}:{path}"], cwd=CLONE, check=False)
+        if before.returncode != 0 or stub_reason(before.stdout):
+            continue
+        if len(before.stdout) > max(2 * len(now.stdout), 200):
+            out.append((path, f"{reason} — was {len(before.stdout)} bytes at the merge base,"
+                              f" now {len(now.stdout)}"))
+    return out
+
+
+def refuse(violations: list[tuple[str, str]], problem: str = "") -> int:
     """No commit, no push, and the operator is told which files. Never silent."""
     detail = "\n".join(f"  {p}\n       ({r})" for p, r in violations)
+    problem = problem or ("these paths are exclusion stubs in enigma and this sync would "
+                          "replace them with real runtime content")
     print(
-        "REFUSING TO COMMIT: these paths are exclusion stubs in enigma and this sync would "
-        f"replace them with real runtime content.\n{detail}\n"
+        f"REFUSING TO COMMIT: {problem}.\n{detail}\n"
         "Nothing was committed and nothing was pushed.",
         file=sys.stderr)
     action_notice(
-        f"**{BRANCH} sync REFUSED** — {len(violations)} file(s) would have replaced an "
-        "excluded stub with real content. Nothing committed, nothing pushed: "
+        f"**{BRANCH} sync REFUSED** — {problem}: "
         + ", ".join(p.split("/")[-1] for p, _ in violations))
     run(["git", "reset", "--quiet"], cwd=CLONE, check=False)
     return 2
@@ -292,6 +336,12 @@ def refuse(violations: list[tuple[str, str]]) -> int:
 def main() -> int:
     dry = "--dry-run" in sys.argv
     ensure_clone()
+    # BEFORE the copy, because the copy is what makes a stubbed path look current: once a
+    # stub is at HEAD, sync() skips it and nothing further ever notices. Checked on the
+    # branch, not on the diff of this run, so a regression committed by anyone is caught.
+    regressed = find_stub_regressions()
+    if regressed:
+        return refuse(regressed, "this branch has replaced real skill files with stubs")
     copied = sync()
     status = run(["git", "status", "--porcelain"], cwd=CLONE).stdout.strip()
     if not status:
