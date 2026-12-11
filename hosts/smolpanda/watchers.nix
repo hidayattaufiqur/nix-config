@@ -447,6 +447,10 @@ in
   # checkout the flake input tracks (it resolves hermes/PROOF.md from its own
   # location, but naming the checkout keeps the intent readable and cwd-correct
   # if that ever stops being true).
+  #
+  # If the checkout predates the script, python exits 2 and the unit goes red
+  # saying so. Left loud on purpose: a ConditionPathExists here would turn "the
+  # gate cannot run" into a silent skip, which is the habit this card kills.
   systemd.services.hermes-proof-table = {
     description = "Check that PROOF.md's generated sha table matches the nix install rules";
     serviceConfig = {
