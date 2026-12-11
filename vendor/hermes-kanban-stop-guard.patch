@@ -1,0 +1,258 @@
+diff --git a/agent/kanban_stop.py b/agent/kanban_stop.py
+index e7c2eae..c5df287 100644
+--- a/agent/kanban_stop.py
++++ b/agent/kanban_stop.py
+@@ -14,10 +14,22 @@ loop continues instead of exiting.
+ from __future__ import annotations
+ 
+ import os
++import sqlite3
+ from typing import Any, Iterable, Optional
+ 
+ 
+-_TERMINAL_KANBAN_TOOLS = frozenset({"kanban_complete", "kanban_block"})
++# Every tool that ends the caller's own run. ``request_review`` /
++# ``request_changes`` are handoffs: they call ``_end_run`` and hand the task to
++# the other side of the review cycle. Omitting them made the guard nudge a
++# worker to "call kanban_complete" on a run that had just ended — and the
++# follow-up ``kanban_complete`` correctly refused, which read like a kernel
++# bug (fired on every review handoff; t_67094f74).
++_TERMINAL_KANBAN_TOOLS = frozenset({
++    "kanban_complete",
++    "kanban_block",
++    "kanban_request_review",
++    "kanban_request_changes",
++})
+ 
+ _DEFAULT_MAX_ATTEMPTS = 2
+ 
+@@ -66,6 +78,36 @@ def session_called_kanban_terminal(messages: Iterable[dict] | None) -> bool:
+     return False
+ 
+ 
++def _own_run_already_ended(task_id: str) -> bool:
++    """True when this worker's own ``task_runs`` row already reached a terminal outcome.
++
++    The message scan above only sees the tools *this session* called. A worker
++    that resumes, compacts, or is nudged after the handoff already happened
++    still has its run row — and that row is the authority on "does my run need
++    a lifecycle call". A task re-claimed by the other side of the review cycle
++    is not ours to finish, so any nudge is a lie. Fails open (``False``) on a
++    DB/config error: a broken probe must never wedge a worker.
++    """
++    raw = (os.environ.get("HERMES_KANBAN_RUN_ID") or "").strip()
++    if not raw:
++        return False
++    try:
++        run_id = int(raw)
++        from hermes_cli import kanban_db as _kb
++
++        conn = sqlite3.connect(_kb.kanban_db_path().resolve().as_uri() + "?mode=ro", uri=True)
++        try:
++            row = conn.execute(
++                "SELECT ended_at, outcome FROM task_runs WHERE id = ? AND task_id = ?",
++                (run_id, task_id),
++            ).fetchone()
++        finally:
++            conn.close()
++    except Exception:
++        return False
++    return bool(row) and (row[0] is not None or row[1] is not None)
++
++
+ def build_kanban_stop_nudge(
+     *,
+     messages: Iterable[dict] | None = None,
+@@ -76,7 +118,7 @@ def build_kanban_stop_nudge(
+     """Return a synthetic follow-up when a kanban worker exits without a terminal tool.
+ 
+     Returns ``None`` when the guard should not fire (not a kanban worker,
+-    already completed/blocked, or nudge budget exhausted).
++    already completed/blocked/handed off, or nudge budget exhausted).
+     """
+     if not kanban_stop_nudge_enabled():
+         return None
+@@ -86,6 +128,8 @@ def build_kanban_stop_nudge(
+         return None
+ 
+     tid = (task_id or os.environ.get("HERMES_KANBAN_TASK") or "").strip() or "this task"
++    if _own_run_already_ended(tid):
++        return None
+     return (
+         "[System: You are a Hermes kanban worker. A plain-text reply is NOT a "
+         "terminal state for the board.\n\n"
+diff --git a/tests/agent/test_kanban_stop.py b/tests/agent/test_kanban_stop.py
+index dbe371d..aff6f79 100644
+--- a/tests/agent/test_kanban_stop.py
++++ b/tests/agent/test_kanban_stop.py
+@@ -13,11 +13,34 @@ from agent.kanban_stop import (
+ 
+ @pytest.fixture
+ def clear_kanban_env(monkeypatch):
+-    for var in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_STOP_NUDGE"):
++    for var in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_STOP_NUDGE", "HERMES_KANBAN_RUN_ID"):
+         monkeypatch.delenv(var, raising=False)
+     return monkeypatch
+ 
+ 
++@pytest.mark.parametrize(
++    "tool_name",
++    ["kanban_complete", "kanban_block", "kanban_request_review", "kanban_request_changes"],
++)
++def test_review_handoffs_count_as_terminal(clear_kanban_env, tool_name):
++    """A handoff ends the caller's run; nudging it to complete is a lie (t_67094f74)."""
++    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_abc")
++    messages = [
++        {
++            "role": "assistant",
++            "content": "",
++            "tool_calls": [
++                {
++                    "id": "1",
++                    "type": "function",
++                    "function": {"name": tool_name, "arguments": "{}"},
++                }
++            ],
++        },
++        {"role": "tool", "name": tool_name, "tool_call_id": "1", "content": '{"ok": true}'},
++    ]
++    assert session_called_kanban_terminal(messages) is True
++    assert build_kanban_stop_nudge(messages=messages) is None
+ 
+ 
+ 
+@@ -74,6 +97,41 @@ def test_no_nudge_after_kanban_complete(clear_kanban_env):
+     assert build_kanban_stop_nudge(messages=messages) is None
+ 
+ 
++def _seeded_db(tmp_path, run_id, ended_at, outcome):
++    import sqlite3
++
++    path = tmp_path / "kanban.db"
++    conn = sqlite3.connect(path)
++    conn.execute(
++        "CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT,"
++        " ended_at INTEGER, outcome TEXT)"
++    )
++    conn.execute(
++        "INSERT INTO task_runs VALUES (?, 't_abc', ?, ?)", (run_id, ended_at, outcome)
++    )
++    conn.commit()
++    conn.close()
++    return path
++
++
++def test_no_nudge_when_own_run_already_ended(clear_kanban_env, tmp_path):
++    """The run row is the authority, not the message scan (survives compaction/resume)."""
++    db = _seeded_db(tmp_path, 592, 1797003407, "review_requested")
++    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_abc")
++    clear_kanban_env.setenv("HERMES_KANBAN_RUN_ID", "592")
++    clear_kanban_env.setenv("HERMES_KANBAN_DB", str(db))
++    assert build_kanban_stop_nudge(messages=[]) is None
++
++
++def test_nudge_when_own_run_still_live(clear_kanban_env, tmp_path):
++    db = _seeded_db(tmp_path, 594, None, None)
++    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_abc")
++    clear_kanban_env.setenv("HERMES_KANBAN_RUN_ID", "594")
++    clear_kanban_env.setenv("HERMES_KANBAN_DB", str(db))
++    assert build_kanban_stop_nudge(messages=[]) is not None
++
++
++
+ 
+ 
+ 
+diff --git a/tests/tools/test_kanban_tools.py b/tests/tools/test_kanban_tools.py
+index b9d2a52..3c6d8aa 100644
+--- a/tests/tools/test_kanban_tools.py
++++ b/tests/tools/test_kanban_tools.py
+@@ -621,6 +621,32 @@ def test_worker_complete_rejects_foreign_task_id(worker_env):
+         conn.close()
+ 
+ 
++def test_complete_after_review_handoff_explains_own_run_ended(worker_env, monkeypatch):
++    """kanban_complete must not bucket "my run already ended" with "unknown id".
++
++    After kanban_request_review the task is re-claimed by the reviewer, so a
++    second lifecycle call fails. The old message ("unknown id or already
++    terminal") reads like a kernel bug and invites kanban_block, which would
++    pull a live card out from under the reviewer (t_67094f74).
++    """
++    from hermes_cli import kanban_db as kb
++    from tools import kanban_tools as kt
++
++    conn = kb.connect()
++    try:
++        run_id = kb.latest_run(conn, worker_env).id
++        kb.request_review(conn, worker_env, summary="handing off", expected_run_id=run_id)
++    finally:
++        conn.close()
++    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
++
++    d = json.loads(kt._handle_complete({"summary": "again"}))
++    assert d.get("ok") is not True
++    assert f"run {run_id} already ended" in d.get("error", "")
++    assert "review_requested" in d.get("error", "")
++    assert "do NOT call kanban_block" in d.get("error", "")
++
++
+ def test_worker_can_comment_on_foreign_task(worker_env):
+     """Cross-task commenting must remain unrestricted (#19713 policy).
+ 
+diff --git a/tools/kanban_tools.py b/tools/kanban_tools.py
+index d49b53a..074fe5e 100644
+--- a/tools/kanban_tools.py
++++ b/tools/kanban_tools.py
+@@ -166,6 +166,35 @@ def _worker_run_id(task_id: str) -> Optional[int]:
+         return None
+ 
+ 
++def _own_run_terminal_outcome(task_id: str) -> Optional[str]:
++    """Return this worker's own run outcome if it already ended, else ``None``.
++
++    Used to explain a refused ``kanban_complete``: after a review handoff the
++    caller's run is terminal and the task belongs to the other side of the
++    cycle, so "unknown id or already terminal" reads like a kernel bug and
++    invites a wrong correction such as ``kanban_block`` (t_67094f74).
++    """
++    run_id = _worker_run_id(task_id)
++    if run_id is None:
++        return None
++    try:
++        from hermes_cli import kanban_db as _kb
++
++        conn = _kb.connect()
++        try:
++            row = conn.execute(
++                "SELECT outcome, ended_at FROM task_runs WHERE id = ?",
++                (run_id,),
++            ).fetchone()
++        finally:
++            conn.close()
++    except Exception:
++        return None
++    if not row or (row["outcome"] is None and row["ended_at"] is None):
++        return None
++    return str(row["outcome"] or "ended")
++
++
+ def _stamp_worker_session_metadata(
+     task_id: str, metadata: Optional[dict]
+ ) -> Optional[dict]:
+@@ -800,6 +829,15 @@ def _handle_complete(args: dict, **kw) -> str:
+                     f"created_cards=[] to skip the card-claim check entirely."
+                 )
+             if not ok:
++                own_outcome = _own_run_terminal_outcome(tid)
++                if own_outcome is not None:
++                    return tool_error(
++                        f"run {_worker_run_id(tid)} already ended with "
++                        f"outcome={own_outcome}; nothing to complete. Your "
++                        f"lifecycle call for this run already succeeded and "
++                        f"the task now belongs to whoever picked it up next — "
++                        f"do NOT call kanban_block to silence this."
++                    )
+                 return tool_error(
+                     f"could not complete {tid} (unknown id or already terminal)"
+                 )

@@ -41,6 +41,18 @@ inputs = {
   #    no text-selection quoting; a 1900-char wall was one indivisible unit.
   #    Falls back untouched for a single oversized section, a fence-crossing
   #    split, or >6 sections (2026-11-29).
+  #  - vendor/hermes-kanban-stop-guard.patch: agent/kanban_stop.py counted only
+  #    kanban_complete/kanban_block as terminal, so the turn-end guard nudged a
+  #    worker that had just called kanban_request_review / kanban_request_changes
+  #    to "call kanban_complete" on its own already-ended run. That fired on
+  #    every review handoff (nix + janus on t_f6fdd4f2, three times in one night),
+  #    and the follow-up complete correctly refused with "unknown id or already
+  #    terminal", which reads like a kernel bug and invites the wrong correction
+  #    (kanban_block, pulling a live card out from under the reviewer). The guard
+  #    now (a) treats both handoff tools as terminal and (b) gates on this
+  #    worker's own task_runs row (`ended_at`/`outcome`) rather than on the task,
+  #    and kanban_complete names the caller's terminal outcome instead of
+  #    bucketing it (2026-12-11; card t_67094f74).
   # The vendored tree == upstream @ 1b1975781 plus these patches.
   hermes-agent.url = "path:/home/smolpanda/nix-config/vendor/hermes-agent";
   # git+file:// (not path:) — path: inputs copy the whole dir and ignore
