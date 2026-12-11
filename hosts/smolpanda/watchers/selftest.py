@@ -413,6 +413,48 @@ def test_t3_rung_exists_and_precedes_t24():
         cd.emit = real_emit
 
 
+def test_notion_rung_boundary_and_reschedule_are_pinned():
+    """Two behaviours that had NO coverage: the rung boundary and a slipped due date.
+
+    Widening the T-24h window to `hours <= 48` left the suite GREEN while the lane
+    paged two days early, and making the event key a constant left it GREEN while a
+    rescheduled deadline never re-fired. Both are "green for the wrong reason" — the
+    defect class this whole change exists to kill.
+    """
+    import importlib
+    from datetime import datetime, timedelta, timezone
+
+    cd = importlib.import_module("check_deadlines")
+    now = datetime.now(w.WIB).replace(hour=8, minute=0, second=0, microsecond=0)
+    created = (now - timedelta(days=5)).astimezone(timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%S.000Z")
+    state = {}
+    emitted = []
+    real_emit = cd.emit
+    cd.emit = lambda channel, text: emitted.append(text)
+
+    def run(at, due):
+        emitted.clear()
+        cd.notion_deadlines(state, at.strftime("%Y-%m-%d"), at,
+                            [f"tb|boundary row|Do Today|{due.isoformat()}||{created}"])
+        return [e.split(":")[0] for e in emitted]
+
+    try:
+        assert run(now, now + timedelta(hours=30)) == [], (
+            "30h out is outside the T-24h window, so it must stay silent; a page "
+            "here means the rung boundary grew and he gets nagged two days early")
+        assert run(now, now + timedelta(hours=23)) == ["T-24h"], (
+            f"23h out is inside T-24h: {emitted}")
+
+        # The event key is the DEADLINE's day, so moving a deadline re-arms the
+        # rung. A constant scope would mark it sent once and never speak again.
+        assert run(now + timedelta(days=7), now + timedelta(days=7, hours=23)) == ["T-24h"], (
+            "a deadline rescheduled to a later day must page T-24h again at its new "
+            f"due date; a constant event scope swallows that: {emitted}")
+    finally:
+        cd.emit = real_emit
+
+
 def test_missing_env_returns_no_token_instead_of_raising():
     """N1: a missing/unreadable .env must not escape as FileNotFoundError.
 
@@ -458,6 +500,9 @@ def test_backdated_deadline_pages_once_then_waits_for_the_next_week():
     real_emit = cd.emit
     cd.emit = lambda channel, text: emitted.append((channel, text))
     state = {}
+    # Same week scope the lane derives: the Monday of that ISO week.
+    def _iso_week(d):
+        return (d - timedelta(days=d.weekday())).date()
     try:
         due = (now - timedelta(days=2)).isoformat()
         # created an hour ago, i.e. after the deadline had already passed
@@ -475,19 +520,24 @@ def test_backdated_deadline_pages_once_then_waits_for_the_next_week():
         cd.notion_deadlines(state, day1, now, row)
         assert emitted == [], f"it must not re-page within the day: {emitted}"
 
-        # NEXT DAY -> still silent. OVERDUE is a standing condition, not an event.
+        # NEXT DAY -> silent, but only within the same ISO week. OVERDUE is keyed
+        # to the week, so a Sunday's "tomorrow" is next week's Monday and the page
+        # there is CORRECT — asserting silence unconditionally made this suite red
+        # every Sunday (57 of 400 swept days), which reads as a code regression.
         emitted.clear()
         tomorrow = now + timedelta(days=1)
-        cd.notion_deadlines(state, tomorrow.strftime("%Y-%m-%d"), tomorrow, row)
-        assert emitted == [], (
-            "an OVERDUE page must not repeat the next day — that is 43 pages over "
-            f"44 days for one missed deadline, got: {emitted}")
+        if _iso_week(tomorrow) == _iso_week(now):
+            cd.notion_deadlines(state, tomorrow.strftime("%Y-%m-%d"), tomorrow, row)
+            assert emitted == [], (
+                "an OVERDUE page must not repeat within one ISO week — that is 43 "
+                f"pages over 44 days for one missed deadline, got: {emitted}")
 
-        # NEXT ISO WEEK -> exactly one more page.
+        # NEXT ISO WEEK -> exactly one more page. Anchor on next week's Monday
+        # rather than now+7d, which on a Sunday lands back in the week just paged.
         emitted.clear()
-        next_week = now + timedelta(days=7)
-        cd.notion_deadlines(state, (next_week - timedelta(
-            days=next_week.weekday())).strftime("%Y-%m-%d"), next_week, row)
+        next_week = now + timedelta(days=7 - now.weekday())
+        assert _iso_week(next_week) != _iso_week(now), "next week must be a new ISO week"
+        cd.notion_deadlines(state, next_week.strftime("%Y-%m-%d"), next_week, row)
         assert len(emitted) == 1, (
             f"a new ISO week must re-page an OVERDUE once, got {len(emitted)}: {emitted}")
     finally:
