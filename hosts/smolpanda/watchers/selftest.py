@@ -724,6 +724,35 @@ def test_chat_lane_emits_one_rung_not_two_per_deadline():
         assert emitted == ["OVERDUE (said in chat)"], (
             f"chat OVERDUE over 3 days inside one ISO week paged {emitted}. "
             "Keyed to the run day it repeats daily; it must repeat weekly.")
+
+        # Both event rungs must survive each other on ONE state: T-24h must not
+        # mark a key that T-3h later reads as already_sent. Digit-free rung names
+        # exist for this and the B4 rename is what exposed the missing elif.
+        state = {}
+        due = base + timedelta(hours=20)                     # 16:00 next day
+        emitted = arm(due)
+        for at in (due - timedelta(hours=12), due - timedelta(hours=2)):
+            cd.chat_deadlines(state, at.strftime("%Y-%m-%d"), at)
+        cd.emit = real_emit
+        assert emitted == ["T-24h", "T-3h"], (
+            f"one deadline paged {emitted}, expected ['T-24h', 'T-3h']. One page "
+            "means the two rungs hash to the same key — the near-deadline "
+            "reminder is being swallowed by the day-ahead one.")
+
+        # A deadline he pushes out is a new event: the T-24h reminder must fire
+        # again for the new date. A constant scope passes everything above and
+        # goes permanently silent the first time he reschedules.
+        state = {}
+        first = base + timedelta(hours=12)
+        emitted = arm(first)
+        cd.chat_deadlines(state, "2027-03-03", base)
+        second = arm(first + timedelta(days=7))
+        cd.chat_deadlines(state, "2027-03-10", base + timedelta(days=7))
+        cd.emit = real_emit
+        assert emitted + second == ["T-24h", "T-24h"], (
+            f"a deadline moved a week out paged {emitted + second}, expected two "
+            "T-24h pages. One means the rung key ignores the date, so the "
+            "reminder for the new date was treated as already sent.")
     finally:
         cd.emit = real_emit
         w.JOBS_DIR = saved_dir
