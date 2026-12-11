@@ -373,4 +373,50 @@ in
       Unit = "hermes-proactive-watchers.service";
     };
   };
+
+  # ── The watcher suite, run by something other than memory ───────────────
+  # selftest.py gated every review of the deadline-lane change by hand, and the
+  # 43-pages-in-44-days defect shipped past it anyway because nobody ran it on a
+  # schedule. Green meant someone remembered. Same shape as hermes-db-integrity:
+  # oneshot + timer, silent when green, and a non-zero exit surfaces in
+  # `systemctl --failed` instead of scrolling past in a journal.
+  #
+  # Tests the harness content the flake will install, using the suite's own
+  # resolution order (WATCHERS_BIN, then $ENIGMA/hermes/scripts/nix-installed,
+  # then alongside, then deployed). Do NOT pin WATCHERS_BIN at binDir here: the
+  # suite says in its own header that source-first is on purpose, because a gate
+  # that tests the deployed copies tests yesterday's code. Pointing it at binDir
+  # would go red for the whole window between a commit and the switch, which is
+  # a true-but-useless signal and exactly the "trains him to scroll past"
+  # failure this card exists to kill.
+  systemd.services.hermes-watchers-selftest = {
+    description = "Run the proactive-watcher test suite against the harness enigma ships";
+    serviceConfig = {
+      Type = "oneshot";
+      User = role.user;
+      Group = "users";
+      WorkingDirectory = watchersDir;
+      TimeoutStartSec = "5min";
+      Environment = [
+        "ENIGMA=${enigma}"
+        "HERMES_HOME=/var/lib/hermes/.hermes"
+        "PATH=/run/current-system/sw/bin"
+      ];
+      # The suite lives in this repo (it is a developer gate, not harness
+      # content); only the code under test comes from enigma.
+      ExecStart = "${pkgs.python3}/bin/python3 ${./watchers/selftest.py}";
+      Restart = "no";
+    };
+  };
+
+  systemd.timers.hermes-watchers-selftest = {
+    description = "Nightly watcher test suite";
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnCalendar = "*-*-* 04:37:00";
+      Persistent = true;
+      RandomizedDelaySec = "5m";
+      Unit = "hermes-watchers-selftest.service";
+    };
+  };
 }
