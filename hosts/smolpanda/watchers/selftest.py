@@ -665,23 +665,27 @@ def test_chat_lane_emits_one_rung_not_two_per_deadline():
     from datetime import datetime, timedelta
 
     cd = importlib.import_module("check_deadlines")
-    now = datetime.now(w.WIB).replace(hour=8, minute=0, second=0, microsecond=0)
     saved_dir = w.JOBS_DIR
+    real_emit = cd.emit
     tmp = tempfile.mkdtemp(prefix="watchers-chat-")
     w.JOBS_DIR = __import__("pathlib").Path(tmp)
-    real_emit = cd.emit
+
+    def arm(due):
+        for f in w.JOBS_DIR.glob("*.json"):
+            f.unlink()
+        (w.JOBS_DIR / "probe.json").write_text(json.dumps(
+            {"slug": "probe", "title": "probe", "type": "deadline",
+             "due": due.isoformat()}))
+        emitted = []
+        cd.emit = lambda ch, t: emitted.append(t.split(":")[0])
+        return emitted
+
     try:
+        now = datetime.now(w.WIB).replace(hour=8, minute=0, second=0, microsecond=0)
         # One rung per window, never two for the same deadline.
         for hours_out, expected in ((2, "T-3h"), (3, "T-3h"), (5, "T-24h"),
                                     (23, "T-24h"), (30, None)):
-            for f in w.JOBS_DIR.glob("*.json"):
-                f.unlink()
-            due = now + timedelta(hours=hours_out)
-            (w.JOBS_DIR / "probe.json").write_text(json.dumps(
-                {"slug": "probe", "title": "probe", "type": "deadline",
-                 "due": due.isoformat()}))
-            emitted = []
-            cd.emit = lambda ch, t: emitted.append(t.split(":")[0])
+            emitted = arm(now + timedelta(hours=hours_out))
             cd.chat_deadlines({}, now.strftime("%Y-%m-%d"), now)
             cd.emit = real_emit
             labels = [e for e in emitted]
@@ -694,6 +698,32 @@ def test_chat_lane_emits_one_rung_not_two_per_deadline():
             else:
                 assert labels == [expected], (
                     f"{hours_out}h out must emit exactly ['{expected}'], got {labels}")
+
+        # The rung key follows the DEADLINE, not the tick that noticed it. Two
+        # ticks on two calendar days inside one T-24h window are one event.
+        # A fixed base date on purpose: every offset below is relative, so this
+        # cannot go red on a calendar date the way the 44-day test did.
+        base = datetime(2027, 3, 3, 20, 0, tzinfo=w.WIB)
+        state = {}
+        emitted = arm(base + timedelta(hours=12))            # due 08:00 next day
+        cd.chat_deadlines(state, "2027-03-03", base)         # 12h out
+        cd.chat_deadlines(state, "2027-03-04", base + timedelta(hours=5))  # 7h out
+        cd.emit = real_emit
+        assert emitted == ["T-24h"], (
+            f"chat T-24h crossed midnight and paged {emitted}. Keyed to the run "
+            "day it fires once per calendar day for one event; the key must be "
+            "due.date().")
+
+        # OVERDUE is a standing condition: weekly, not daily.
+        state = {}
+        emitted = arm(base - timedelta(days=1))
+        for d in range(3):
+            cd.chat_deadlines(state, (base + timedelta(days=d)).strftime("%Y-%m-%d"),
+                              base + timedelta(days=d))
+        cd.emit = real_emit
+        assert emitted == ["OVERDUE (said in chat)"], (
+            f"chat OVERDUE over 3 days inside one ISO week paged {emitted}. "
+            "Keyed to the run day it repeats daily; it must repeat weekly.")
     finally:
         cd.emit = real_emit
         w.JOBS_DIR = saved_dir
