@@ -28,6 +28,10 @@ let
   secretFile = "${watchersDir}/webhook-secret";
   subsFile = "/var/lib/hermes/.hermes/webhook_subscriptions.json";
 
+  # The two live checkouts the PROOF.md table gate reads working trees from.
+  enigmaCheckout = "${role.homeDir}/Fun/Projects/enigma";
+  nixConfigDir = "${role.homeDir}/nix-config";
+
   # Route definitions consumed by the webhook adapter's dynamic-route loader
   # (webhook_subscriptions.json is hot-reloaded on every POST, so a route
   # change needs no gateway restart — only platforms.webhook.enable does).
@@ -417,6 +421,54 @@ in
       Persistent = true;
       RandomizedDelaySec = "5m";
       Unit = "hermes-watchers-selftest.service";
+    };
+  };
+
+  # ── PROOF.md's sha table, checked by something other than memory ────────
+  # proof_table.py derives the table from the `install -D` rules in this host's
+  # hermes.nix/watchers.nix and exits 1 when hermes/PROOF.md disagrees. Written
+  # to kill the hand-copied table, but nothing ran it, so a stale row was still
+  # only a red build if a human remembered — the failure the generator exists to
+  # kill. Same shape as hermes-watchers-selftest: oneshot + timer, prints one
+  # line when green, and a non-zero exit surfaces in `systemctl --failed`.
+  #
+  # BOTH repos are the LIVE working trees, deliberately, and the script is run
+  # out of the enigma checkout rather than a store copy:
+  #   - it reads nix-config's install rules, so it has to see the file he just
+  #     edited, before the switch and before the lock bump;
+  #   - --check compares against the enigma bytes those rules point at, so a
+  #     table committed stale goes red in the commit-to-switch window. That is
+  #     the correct signal, which is exactly why this must not depend on a switch.
+  # A store-path copy would test the last locked revision against itself and stay
+  # green through the drift it is here to catch.
+  #
+  # Paths are passed explicitly instead of defaulting to ~: `--nix-config` is the
+  # only argument the script takes, and the WorkingDirectory is the enigma
+  # checkout the flake input tracks (it resolves hermes/PROOF.md from its own
+  # location, but naming the checkout keeps the intent readable and cwd-correct
+  # if that ever stops being true).
+  systemd.services.hermes-proof-table = {
+    description = "Check that PROOF.md's generated sha table matches the nix install rules";
+    serviceConfig = {
+      Type = "oneshot";
+      User = role.user;
+      Group = "users";
+      WorkingDirectory = enigmaCheckout;
+      TimeoutStartSec = "2min";
+      Environment = [ "PATH=/run/current-system/sw/bin" ];
+      ExecStart = "${pkgs.python3}/bin/python3 ${enigmaCheckout}/hermes/scripts/proof_table.py --check --nix-config ${nixConfigDir}";
+      Restart = "no";
+    };
+  };
+
+  systemd.timers.hermes-proof-table = {
+    description = "Nightly PROOF.md table consistency check";
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnCalendar = "*-*-* 04:47:00";
+      Persistent = true;
+      RandomizedDelaySec = "5m";
+      Unit = "hermes-proof-table.service";
     };
   };
 }
