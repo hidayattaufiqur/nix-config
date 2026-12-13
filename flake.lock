@@ -146,8 +146,8 @@
         "uv2nix": "uv2nix"
       },
       "locked": {
-        "lastModified": 1797005816,
-        "narHash": "sha256-FbDERbSxRLnUw7sRqZqHG9JPWhYJW+AbvBfhHqlyhyU=",
+        "lastModified": 1797169653,
+        "narHash": "sha256-x2zhxD22oaTP03Ot38kKb70bDj2Bc/ZZlqda8Dvn3JU=",
         "path": "/home/smolpanda/nix-config/vendor/hermes-agent",
         "type": "path"
       },
