@@ -1273,6 +1273,37 @@ in
               echo "deploying $deployed"
             ''}"
             "${pkgs.coreutils}/bin/chown -R root:root /root/.hermes-rebuild-flake"
+            # KEEP THE INPUT SOURCES IN THE STORE, REVISION-AWARE.
+            #
+            # nix has no setting that roots flake *source* inputs (keep-outputs and
+            # keep-derivations only cover build outputs/derivations), and a GC root
+            # names one store path -- so a bump of flake.lock unroots the new
+            # revision. Hence re-derive the roots from the flake on EVERY switch
+            # rather than pinning today's paths once.
+            #
+            # This is the reason the 00:03 switch on 2026-12-15 failed: nix-gc had
+            # deleted jev-mcp's source at 00:00:22, so nix had to open the live
+            # clone, and root's git refused it as dubiously owned. Re-rooting here
+            # means the store copy is already present and that path is never taken.
+            #
+            # Runs AS THE OWNER on purpose. Root cannot open git+file:// clones in
+            # /home/smolpanda until base.nix's scoped /etc/gitconfig is installed --
+            # and that file is written by this very switch, so depending on it here
+            # would fail the first time it matters. The committed HEAD is what gets
+            # cloned above, so the owner's checkout has the same flake.lock.
+            #
+            # Not fatal: if rooting fails the switch is no worse off than before it
+            # existed, so warn instead of refusing a deploy over a cache warm-up.
+            "${pkgs.writeShellScript "root-flake-inputs" ''
+              set -u
+              # HOME explicitly: nix needs it to find the owner's ~/.gitconfig, and
+              # runuser's PAM HOME is not something to bet a deploy path on.
+              ${pkgs.util-linux}/bin/runuser -u smolpanda -- \
+                ${pkgs.coreutils}/bin/env HOME=/home/smolpanda \
+                ${pkgs.bash}/bin/bash ${./root-flake-inputs.sh} \
+                  ${hermesDir} /home/smolpanda/.hermes/flake-input-roots \
+                || echo "root-flake-inputs: failed; continuing unrooted" >&2
+            ''}"
             # ARM THE ROLLBACK before the switch can change anything.
             #
             # This unit IS the switch path, so without this every switch is

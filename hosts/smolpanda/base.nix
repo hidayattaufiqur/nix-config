@@ -161,6 +161,35 @@ in
     publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
   };
 
+  # THE ROOT SWITCH HAS TO OPEN THE USER-OWNED INPUT CLONES.
+  #
+  # hermes-rebuild evaluates /root/.hermes-rebuild-flake as root, and that flake
+  # has two `git+file://` inputs pointing into /home/smolpanda (flake.nix:
+  # d365fo-mcp, jev-mcp). Those repos belong to smolpanda, and libgit2 refuses
+  # them -- `repository path '...' is not owned by current user`.
+  #
+  # The unit's own git calls pass `-c safe.directory='*'`, which is why the clone
+  # step works, but nix opens the INPUT with plain git_repository_open() and that
+  # path ignores GIT_CONFIG_*: libgit2 then loads only the system config file
+  # (verified in libgit2 1.9.2 repository.c -- use_env is false, so config_path_system
+  # takes the git_config__find_system branch, i.e. exactly this /etc/gitconfig).
+  # This file is the only lever.
+  #
+  # It has to be TWO EXPLICIT PATHS, never `*`: the wildcard would disable git's
+  # ownership check for every repository, for every user, on the whole box.
+  # d365fo-mcp and jev-mcp are the whole requirement.
+  #
+  # Failure it fixes (2026-12-15 00:03): nix-gc deleted the store copy of jev-mcp
+  # at 00:00:22, so the switch had to open the live clone and root could not; the
+  # same switch only succeeded at 00:19 because the inputs had been manually
+  # re-rooted in the store. Nothing else reads /etc/gitconfig on this host
+  # (no system-level programs.git, no other environment.etc entry).
+  environment.etc."gitconfig".text = ''
+    [safe]
+        directory = /home/smolpanda/Fun/Projects/d365fo-mcp
+        directory = /home/smolpanda/Fun/Projects/jev-mcp
+  '';
+
   # A dedicated alias for the read-only key. The alias exists so the key path comes
   # from sops rather than from a home directory root does not have, and so
   # IdentityFile is unambiguous: libgit2 does not reliably honour GIT_SSH_COMMAND,
