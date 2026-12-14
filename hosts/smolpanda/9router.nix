@@ -1,6 +1,6 @@
 { config, lib, pkgs, ... }:
 
-# 9Router v0.5.119. v0.5.119 has a real git tag, so the build checks out the tag
+# 9Router v0.6.2. v0.6.2 has a real git tag, so the build checks out the tag
 # rather than a raw SHA. 9router-build.service builds it; 9router.service runs it
 # with the persistent /var/lib/9router/data bind.
 #
@@ -10,15 +10,16 @@
 #    connection is inactive and no combo leg references it). The old 193-line
 #    overlay replaced upstream's custom-server.js wholesale, so every bump
 #    silently reverted upstream changes to that file.
-#  - combo-400-fallthrough: upstream adopted it. v0.5.119's
+#  - combo-400-fallthrough: upstream adopted it. v0.6.2's
 #    open-sse/services/accountFallback.js:69-71 returns
 #    { shouldFallback: false, cooldownMs: 0, requestScoped: true } for unmatched
-#    4xx, and combo.js:580-600 advances to the next member on requestScoped with
-#    no account cooldown, returning the first request-scoped failure only after
-#    every member rejected the request. 9router-combo-fallback-check.mjs is kept
-#    as a post-build guard on that upstream behaviour.
+#    4xx, and combo.js:604-643 advances to the next member on requestScoped with
+#    no account cooldown, returning the first request-scoped failure (line 641)
+#    only after every member rejected the request. 9router-combo-fallback-check.mjs
+#    is kept as a post-build guard on that upstream behaviour.
 #
-# SCHEMA_VERSION is still 2 at v0.5.119, so the SQLite file needs no migration;
+# SCHEMA_VERSION is still 2 at v0.6.2, so the SQLite file needs no migration
+# (v0.6.2 only adds nullable apiKeys columns, built by syncSchemaFromTables on boot);
 # take a backup before switching anyway.
 # Use the reachable CN package mirrors explicitly during image build.
 
@@ -31,13 +32,15 @@ let
     #!${pkgs.bash}/bin/bash
     set -euo pipefail
 
-    VERSION="v0.5.119"
+    VERSION="v0.6.2"
     # Image tag carries the only remaining local edit (the version stamp below):
     # the "already built, skip" guard keys on the tag, so a content change needs
     # a new tag or the stale image is silently reused.
-    IMAGE_VERSION="v0.5.119-verstamp"
-    # Real git tag (commit 1855aa44), matching npm gitHead for 0.5.119.
-    REF="refs/tags/v0.5.119"
+    IMAGE_VERSION="v0.6.2-verstamp"
+    # Real git tag (commit 467e8ed7). npm gitHead for 0.6.2 (0518d09c) is its
+    # parent; the tag commit adds only CHANGELOG + version bumps + one provider
+    # registry line.
+    REF="refs/tags/v0.6.2"
     IMAGE="9router-local:$IMAGE_VERSION"
 
     # Skip if image already built
@@ -55,10 +58,10 @@ let
     git fetch -q --depth 1 origin "$REF"
     git checkout -q FETCH_HEAD
 
-    # Upstream's tag bumps cli/package.json to 0.5.119 but leaves root package.json
-    # at 0.5.116, and /api/version answers with pkg.version — so a pristine v0.5.119
-    # tag advertises itself as 0.5.116. Stamp the pinned version (derived from
-    # $VERSION, so a bump needs no edit here). Fails closed if the field is gone.
+    # /api/version answers with root package.json's pkg.version. v0.6.2's tag already
+    # carries 0.6.2 there (the previous tag lagged behind), so this sed is a no-op now —
+    # kept because it is derived from $VERSION (a bump needs no edit here) and it
+    # fails closed if upstream ever moves the field again.
     PLAIN_VERSION=''${VERSION#v}
     ${pkgs.gnused}/bin/sed -i -E "0,/^  \"version\": \"[0-9.]+\",\$/s//  \"version\": \"$PLAIN_VERSION\",/" "$SRC/repo/package.json"
     grep -q "\"version\": \"$PLAIN_VERSION\"" "$SRC/repo/package.json" || {
@@ -93,8 +96,8 @@ let
     # into the image the container runs. Drop the tag so the "already exists, skip"
     # guard cannot serve an image that reports the wrong version.
     if ! ${pkgs.docker}/bin/docker run --rm --entrypoint sh "$IMAGE" \
-         -c 'grep -q "\"version\": \"0.5.119\"" /app/package.json'; then
-      echo "FAIL: in-image package.json does not report 0.5.119 (/api/version would lie)"
+         -c 'grep -q "\"version\": \"0.6.2\"" /app/package.json'; then
+      echo "FAIL: in-image package.json does not report 0.6.2 (/api/version would lie)"
       ${pkgs.docker}/bin/docker rmi -f "$IMAGE" >/dev/null 2>&1 || true
       exit 1
     fi
@@ -118,9 +121,9 @@ in
     "d /var/lib/9router/build-src 0755 root root -"
   ];
 
-  # Build 9router v0.5.119 image from source (runs once, cached in nix store path)
+  # Build 9router v0.6.2 image from source (runs once, cached in nix store path)
   systemd.services."9router-build" = {
-    description = "Build 9router v0.5.119 from source";
+    description = "Build 9router v0.6.2 from source";
     after = [ "network.target" "docker.service" ];
     requires = [ "docker.service" ];
     wantedBy = [ "multi-user.target" ];
@@ -144,7 +147,7 @@ in
       Type = "simple";
       EnvironmentFile = config.sops.templates."9router.env".path;
       ExecStartPre = "-${pkgs.docker}/bin/docker rm -f 9router";
-      ExecStart = "${pkgs.docker}/bin/docker run --rm --name 9router --network host --env INITIAL_PASSWORD -v /var/lib/9router/data:/app/data 9router-local:v0.5.119-verstamp";
+      ExecStart = "${pkgs.docker}/bin/docker run --rm --name 9router --network host --env INITIAL_PASSWORD -v /var/lib/9router/data:/app/data 9router-local:v0.6.2-verstamp";
       ExecStop = "-${pkgs.docker}/bin/docker stop 9router";
       Restart = "always";
       RestartSec = 10;
