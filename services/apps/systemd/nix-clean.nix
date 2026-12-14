@@ -19,7 +19,11 @@
         # Keep the 3 most recent generations (current + 2 rollback).
         "${pkgs.nix}/bin/nix-env --delete-generations +3 -p /nix/var/nix/profiles/system"
         "${pkgs.nix}/bin/nix-store --optimise"
-        "${pkgs.nix}/bin/nix-collect-garbage -d"
+        # Plain collect-garbage, NEVER `-d`/--delete-old: -d deletes every old
+        # generation of every profile, so it throws away the rollback
+        # generations the +3 above just kept (observed: 3 kept -> 1 left).
+        # Without -d it only reclaims unreferenced store paths.
+        "${pkgs.nix}/bin/nix-collect-garbage"
         "${pkgs.systemd}/bin/journalctl --vacuum-size=100M"
       ];
     };
