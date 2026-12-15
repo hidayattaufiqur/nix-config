@@ -107,6 +107,10 @@ let
         heading, not under "Not in the facts".
       '';
       skills = [ "proactive-wire" "proactive-copy" ];
+      # The brief is the only route that must call hindsight_recall, and the
+      # provider's tools are only exposed when "memory" is in the resolved
+      # toolset list. hermes-webhook keeps the safe core (web/vision/clarify).
+      toolsets = [ "hermes-webhook" "memory" ];
       deliver = "discord";
       deliverChatId = "1534949397044138045";
     };
@@ -168,6 +172,10 @@ let
             "deliver_extra": {"chat_id": cfg["deliverChatId"]},
             "enabled": True,
         }
+        # Per-route toolset override; omitted when the route does not set one so
+        # the route keeps the constrained hermes-webhook default.
+        if cfg.get("toolsets"):
+            subs[name]["toolsets"] = cfg["toolsets"]
 
     # The file holds per-route HMAC secrets — 0600, atomic replace, never a
     # loose umask window.
