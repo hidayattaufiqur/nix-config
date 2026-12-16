@@ -837,6 +837,48 @@ in
     '') soulProfiles)
   );
 
+  # ── state.db recovery swap (one-shot, 2026-12-17) ─────────────────────────
+  # state.db's messages_fts_trigram_data b-tree was corrupt (integrity_check:
+  # "invalid page number", "2nd reference to page"): the gateway could not write
+  # a turn ("session storage could not be written"), INSERT failed with
+  # "database disk image is malformed". sqlite .recover rebuilt the file;
+  # verified on a copy: quick_check ok, 127138 messages (87 stragglers re-inserted
+  # from the live DB), FTS trigram rebuilt, write probe passes.
+  #
+  # WHY HERE: the swap needs the gateway to not be writing, and the root switch
+  # is the only place that reliably applies to /var/lib/hermes before the unit
+  # restarts. Runs as root during activation, before switch-to-configuration
+  # restarts hermes-agent.
+  #
+  # Idempotent: hash-pinned to the exact recovered file. Once the live file is
+  # healthy, this is a no-op forever, and the recovered copy can be deleted.
+  # Backup of the corrupt original is kept beside it.
+  #
+  # NOT gated on builtins.pathExists: the recovered file lives outside the flake
+  # tree, and a path literal outside the repo is an evaluation error in pure
+  # eval mode. The bash side checks existence at activation time instead.
+  system.activationScripts.hermes-state-db-swap = ''
+    set -u
+    H=/var/lib/hermes/.hermes
+    NEW=/home/smolpanda/hermes-work/state-recovered-20261217.db
+    BK="/var/lib/hermes/.hermes/backups/state.db-corrupt-20261217"
+    want=51804f283d0be4edf28382ee05dfec87e7954df12bb0056d3140b63f004e35ed
+    if [ -f "$NEW" ] && [ "$(sha256sum "$NEW" | cut -d' ' -f1)" = "$want" ]; then
+      if ! python3 -c "
+import sqlite3,sys
+c=sqlite3.connect('file:$H/state.db?mode=ro',uri=True)
+sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
+" 2>/dev/null; then
+        mkdir -p "$H/backups"
+        cp -a "$H/state.db" "$BK" 2>/dev/null || true
+        rm -f "$H/state.db-wal" "$H/state.db-shm"
+        cp "$NEW" "$H/state.db"
+        chmod 0660 "$H/state.db"; chown smolpanda:users "$H/state.db"
+        echo "hermes-state-db-swap: swapped in recovered state.db"
+      fi
+    fi
+  '';
+
   # ── jev-gate plugin install ──────────────────────────────────────────────
   # The approval gate that replaced the human card (approvals.mode: off).
   # Plugins live in the profile's state dir, which the CLI owns, so the flake
