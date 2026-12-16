@@ -173,7 +173,7 @@ let
   #    work it does.
   auxCompression = {
     provider = "9router";
-    model = "ocg/deepseek-v4.1-flash";
+    model = "cmc/deepseek/deepseek-v4.1-flash";
     reasoning_effort = "none";
     # Must clear think-free latency at full window: measured TTFT 4.2 s at
     # ~100k and 12.5 s at ~1.2M tokens on this box.
@@ -191,14 +191,26 @@ let
     context_total_ceiling_seconds = 600;
   };
 
+  # auxiliary.vision: hoisted so the epoch below covers it too. Pinned to a
+  # CONCRETE cmc leg, not the combo alias or a dead ocg leg (see the comment at
+  # the settings site for the history and measurements).
+  auxVision = {
+    provider = "9router";
+    model = "cmc/meta/muse-spark-1.3";
+  };
+
   # compressionEpoch: hash of the two blocks above, for the same reason as
   # dispatchGateEpoch — settings are written into config.yaml at ACTIVATION, after
   # restartTriggers has taken its hashes, so a settings-only change would rewrite
   # the file and leave every running gateway on the old compression model
   # forever. Without this, the fix below would ship silently and the warning
   # would keep appearing. Derived, never a hand counter.
+  #
+  # auxVision is folded in for the same reason: it was the ocg->cmc repin of
+  # 2026-12-17, and a vision model swap that never restarts ships as silently as
+  # a compression one.
   compressionEpoch = builtins.substring 0 8 (builtins.hashString "sha256"
-    (builtins.toJSON { inherit auxCompression compressionTimeouts; }));
+    (builtins.toJSON { inherit auxCompression compressionTimeouts auxVision; }));
   # ── Worker gateways (per-profile systemd services) ──────────────────────
   # The 6 worker profiles each run their own gateway so they can connect to
   # Discord as their own bot (mastermind = default profile, managed by
@@ -703,10 +715,14 @@ in
       # once CommandCode credits hit zero (2026-11-15, $0.75 left, resets 22 Nov)
       # and vision failed with _AuxProbeClientStub — a Hermes internal guard, not
       # an auth error, which is why "check hermes doctor" was a dead end.
-      auxiliary.vision = {
-        provider = "9router";
-        model = "ocg/muse-spark-1.3-contributor";
-      };
+      #
+      # 2026-12-17: was ocg/muse-spark-1.3-contributor. The user updated 9router
+      # and the ocg/* (OpenCode Go) legs are gone — the combo is cmc/* only now,
+      # and the opencode-go connection is deactivated. Every vision call failed with
+      # "No active credentials for provider: opencode-go". Repinned to the cmc
+      # equivalent, verified to read a text-heavy screenshot correctly on
+      # 2026-12-17 while the old pin was failing.
+      auxiliary.vision = auxVision;
       # ── Auxiliary context compression (2026-11-30) ──────────────────────
       # Fixes the recurring "⚠ Context compression timed out after 30.0s with no
       # output from the summary model". The blocks live in the `let` above
