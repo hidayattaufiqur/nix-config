@@ -170,6 +170,11 @@ def state(label: str) -> str:
     """Compare the live file to the snapshot and the post-switch baseline."""
     pre = read_manifest("manifest.sha256").get(label)
     post = read_manifest("after.sha256").get(label)
+    if not pre and not post:
+        # No snapshot (or one written by the older, hash-less version): there is
+        # nothing to compare against, and saying "changed after the switch" here
+        # would be a lie -- that state only exists once a snapshot was taken.
+        return "nosnap"
     for lbl, live, _ in targets():
         if lbl != label:
             continue
@@ -196,6 +201,10 @@ def restore() -> int:
         st = state(label)
         if st == "snapshot":
             continue  # already back where it started
+        if st == "nosnap":
+            print(f"restore: SKIP {live} — no snapshot entry for this file (re-run snapshot first)")
+            skipped += 1
+            continue
         if st == "unknown" and not force:
             print(f"restore: SKIP {live} — changed after the switch by something else "
                   f"(matches neither the snapshot nor the post-switch baseline); use --force to override")
@@ -220,7 +229,7 @@ def restore() -> int:
 
 
 def verify() -> int:
-    counts = {"snapshot": 0, "after": 0, "unknown": 0, "missing": 0}
+    counts = {"snapshot": 0, "after": 0, "unknown": 0, "missing": 0, "nosnap": 0}
     for label, live, _ in targets():
         st = state(label)
         counts[st] += 1
@@ -229,8 +238,11 @@ def verify() -> int:
                   f"(matches neither the snapshot nor the post-switch baseline)")
         elif st == "missing":
             print(f"verify: {live} is missing")
+        elif st == "nosnap":
+            print(f"verify: {live} has no snapshot entry — take a snapshot before the switch")
     print(f"verify: {counts['snapshot']} at snapshot state, {counts['after']} at post-switch state, "
-          f"{counts['unknown']} changed by another cause, {counts['missing']} missing")
+          f"{counts['unknown']} changed by another cause, {counts['missing']} missing, "
+          f"{counts['nosnap']} not in the snapshot")
     return 0 if counts["unknown"] == 0 and counts["missing"] == 0 else 1
 
 
