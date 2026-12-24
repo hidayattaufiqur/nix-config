@@ -10,10 +10,10 @@
         ]
       },
       "locked": {
-        "lastModified": 1798071780,
+        "lastModified": 1798100484,
         "narHash": "sha256-9Obbp74szS6205hUZuLj4tncSoYfTldMnd8D3/4VROM=",
-        "ref": "refs/heads/fix/posix-paths-and-crlf-fixtures",
-        "rev": "edce62a1f0d53a9d21b7dcfade74e299be9269b8",
+        "ref": "refs/heads/main",
+        "rev": "35a91f8c4c6033a2eb4e53f84b255d0c0368357b",
         "revCount": 103,
         "type": "git",
         "url": "file:///home/smolpanda/Fun/Projects/d365fo-mcp"
@@ -69,11 +69,11 @@
     "enigma": {
       "flake": false,
       "locked": {
-        "lastModified": 1797355654,
-        "narHash": "sha256-DUAKFTzRkJ9ENej4Bo32E26zqf2b5uwVF/p5ppshM1E=",
+        "lastModified": 1798100503,
+        "narHash": "sha256-s6Swxz/LnJ5gQ817wK4naHLBT0e9b4Drs8N9VJvNgJM=",
         "ref": "main",
-        "rev": "6e5d8079bbbfbfc022617881caecd20b25feb488",
-        "revCount": 73,
+        "rev": "d507dd8e0bbcb67547e040dac276b505d9db9b67",
+        "revCount": 103,
         "type": "git",
         "url": "ssh://git@enigma-read/hidayattaufiqur/enigma"
       },

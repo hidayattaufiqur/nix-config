@@ -59,6 +59,8 @@ HERMES = "/run/current-system/sw/bin/hermes"
 # surface as "provider not configured" -- a false FAIL blamed on the wrong thing.
 RUNUSER = "/run/current-system/sw/bin/runuser"
 PROFILES_DIR = Path("/var/lib/hermes/.hermes")
+# The fixed path every profile's skills.external_dirs must name (hermes.nix).
+SHARED_SKILLS_DIR = "/etc/hermes/shared-skills"
 TIMEOUT_START = 60
 SETTLE = 12
 RECALL_TIMEOUT = 180
@@ -153,6 +155,49 @@ def config_json_absent(profile: str) -> tuple[bool, str]:
     legacy = Path(env["HOME"]) / ".hindsight" / "config.json"
     found = [str(x) for x in (p, legacy) if x.exists()]
     return (not found), ("absent" if not found else "PRESENT: " + ", ".join(found))
+
+
+def ariadne_config_ok() -> tuple[bool, str]:
+    """Read every profile's REAL config.yaml and check what the ariadne switch set.
+
+    Why this check exists: the activation patchers run with `|| true` so a bad
+    config shape cannot roll the switch back, which means a failed patch would
+    otherwise be silent. Reading the file the gateway will actually load is the
+    only assertion that cannot be faked by the patcher's own exit code.
+
+    Deliberately not `import yaml` (this script runs on the system python3 which
+    has no PyYAML — see operator_mentions): both settings are flat and a line
+    scan reads them exactly.
+    """
+    problems: list[str] = []
+    profiles = ["default", "atlas", "dossier", "eris", "janus", "nix", "pandr"]
+    for prof in profiles:
+        cfg = PROFILES_DIR / "config.yaml" if prof == "default" else PROFILES_DIR / "profiles" / prof / "config.yaml"
+        if not cfg.exists():
+            problems.append(f"{prof}: config.yaml missing")
+            continue
+        text = cfg.read_text(encoding="utf-8")
+        if SHARED_SKILLS_DIR not in text:
+            problems.append(f"{prof}: skills.external_dirs has no {SHARED_SKILLS_DIR}")
+        if prof in ("default", "atlas"):
+            # the d365fo MCP entry must read enabled: false in the block the gateway loads
+            lines = text.splitlines()
+            on = None
+            for i, line in enumerate(lines):
+                if line.rstrip() == "  d365fo:":
+                    on = i
+                    break
+            if on is None:
+                problems.append(f"{prof}: no mcp_servers.d365fo block")
+            else:
+                block = []
+                for line in lines[on + 1:]:
+                    if line.strip() and (len(line) - len(line.lstrip())) <= 2:
+                        break
+                    block.append(line)
+                if not any(l.strip() == "enabled: false" for l in block):
+                    problems.append(f"{prof}: mcp_servers.d365fo is not enabled: false")
+    return (not problems), ("; ".join(problems) if problems else "all 7 profiles: external_dirs + d365fo off")
 
 
 def resolved_url(profile: str) -> tuple[str, str]:
@@ -484,6 +529,14 @@ def parse_args() -> str:
 
 def main() -> int:
     expect_url, expect_bank = parse_args()
+    # Checked FIRST and regardless of whether anyone restarts: the activation
+    # patchers run with `|| true`, so this is the only thing that proves the
+    # patched settings actually landed. A failure leaves the rollback timer armed.
+    ok, detail = ariadne_config_ok()
+    if not ok:
+        log(f"ariadne profile config check FAILED: {detail}")
+        return disarm_rollback(f"ariadne profile config: {detail}")
+    log(f"ariadne profile config check passed: {detail}")
     run, why = should_run()
     log(f"=== post-switch Hindsight verification === ({why})")
     if not run:

@@ -35,6 +35,22 @@ let
     done
   '';
 
+  # A FIXED path, not the store path, is what goes into external_dirs. The store
+  # path changes on every rebuild of this tree, and the worker profiles' config
+  # files are CLI-owned — a store path written into them would be a literal that
+  # drifts every time the skill changes. /etc/hermes/shared-skills is a symlink
+  # that Nix repoints on switch, so the value in every config stays correct
+  # across rebuilds. The Hermes loader resolves it and checks is_dir, so a symlink
+  # is followed like any other path.
+  sharedSkillsPath = "/etc/hermes/shared-skills";
+
+  # sharedSkillsEpoch: hash of the shared skills tree, so a new version of a skill
+  # restarts the gateways the same way a new binary or SOUL does. A gateway reads
+  # the skill index at session start; without this, an updated skill would only
+  # be seen by sessions that start after somebody happened to restart it.
+  sharedSkillsEpoch = builtins.substring 0 8
+    (builtins.baseNameOf (builtins.unsafeDiscardStringContext "${sharedSkills}"));
+
   # ── Assembled SOUL.md, one per profile ───────────────────────────────────
   # Every profile's SOUL is hermes/personas/_shared.md + a blank line + its own
   # <profile>-SOUL.md. Assembled HERE rather than committed pre-joined so the
@@ -364,7 +380,7 @@ let
       # only thing that makes the running dispatcher re-read it.
       # 2026-11-29: the hand counter is gone — soulEpoch is derived from the
       # SOUL.md sources, so a SOUL edit forces the restart by itself.
-      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}";
+      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}";
 
     }
     // lib.optionalAttrs (name == "dossier") {
@@ -385,7 +401,7 @@ let
       # actually forces the restart.
       # 2026-11-29 (later): the literal is gone — soulEpoch is derived from the
       # SOUL.md sources, so a SOUL edit now forces the restart by itself.
-      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}";
+      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}";
     };
     serviceConfig = {
       Type = "simple";
@@ -499,7 +515,7 @@ in
       # Shared, Nix-built skill tree (enigma input). Local skills win on a name
       # collision, so no profile may hold a local copy of a name in
       # sharedSkillNames — see the Phase 3 migration note at the top of this file.
-      skills.external_dirs = [ sharedSkills ];
+      skills.external_dirs = [ sharedSkillsPath ];
 
       skills.disabled = [
         "claude-design"
@@ -1018,16 +1034,31 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
   #    every future update to the Nix-built tree.
   system.activationScripts.hermes-ariadne-profile-patches =
     lib.stringAfter [ "users" "hermes-copilot-retire" ] ''
+      set -u
+      patch_fail=0
       for p in atlas janus eris nix pandr dossier; do
         cfg=/var/lib/hermes/.hermes/profiles/$p/config.yaml
         [ -f "$cfg" ] || continue
-        # `|| true`: a profile whose config has no `skills:` block (or an
-        # unexpected shape) makes a patcher exit 1, and under `set -e` that
-        # would fail the whole activation and roll the switch back. The patcher
-        # already prints why; a non-zero here must not be fatal.
-        ${pkgs.python3}/bin/python3 ${./disable-mcp-in-profile.py} "$cfg" d365fo || true
-        ${pkgs.python3}/bin/python3 ${./add-external-skill-dir.py} "$cfg" ${sharedSkills} || true
+        # A non-zero exit must NOT kill the switch (the switch has already landed
+        # by the time activation runs), but it MUST be visible: the failing
+        # profile and the patcher's own message go to the journal, and the
+        # post-switch check reads the real config.yaml and fails if the setting
+        # is not there. Recording the failure here is what makes the `|| true`
+        # honest -- without the echo, a silent skip would look like success.
+        if ! out=$(${pkgs.python3}/bin/python3 ${./disable-mcp-in-profile.py} "$cfg" d365fo 2>&1); then
+          echo "ariadne-profile-patches: FAILED disable-mcp $p: $out" >&2
+          patch_fail=1
+        fi
+        if ! out=$(${pkgs.python3}/bin/python3 ${./add-external-skill-dir.py} "$cfg" ${sharedSkillsPath} 2>&1); then
+          echo "ariadne-profile-patches: FAILED external-dirs $p: $out" >&2
+          patch_fail=1
+        fi
       done
+      # The old d365fo-mcp skill stops being indexed and the live related_skills
+      # stop naming a server that is off. Runtime files, so this is activation's
+      # job; ariadne-undo.py restores them on rollback.
+      ${pkgs.python3}/bin/python3 ${./archive-d365fo-skill.py} >&2 || echo "ariadne-skill-archive: FAILED" >&2
+      exit 0
     '';
 
   # ── proactive-gate plugin install ────────────────────────────────────────
@@ -1224,7 +1255,7 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
         # would leave the listener absent and every watcher POST refused.
         # 2026-11-29: hand counter replaced by soulEpoch, derived from the
         # SOUL.md sources — see the comment near d365foEpoch.
-        environment.HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}";
+        environment.HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}";
         serviceConfig.ReadWritePaths = [ "/home/smolpanda" ];
         # Cgroup memory caps (2026-11-24). Previously BOTH were infinity, which
         # is why the kernel OOM killer picked victims host-wide instead of
@@ -1629,6 +1660,11 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
   # equals the live generation, and the rollback correctly reports "already on the target
   # — nothing to do". That is right behaviour and a useless drill. Seen 2026-12-06 14:58.
   environment.etc."hermes-drill-marker".text = "drill-02\n";
+
+  # The ONE fixed path every profile's skills.external_dirs names. It is a symlink
+  # Nix repoints on every switch, so a config that the CLI owns never carries a
+  # store path that changes on rebuild.
+  environment.etc."hermes/shared-skills".source = sharedSkills;
 
   systemd.paths.hermes-rebuild = {
     description = "Watch for the Hermes rebuild trigger file";

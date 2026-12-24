@@ -15,12 +15,11 @@ members are `disabled` and `external_dirs`, which this parses exactly.
 
 Idempotent: if the entry is already present the file is not rewritten.
 
-REPLACE, not append: a rebuild of the skill tree puts it in a NEW store path with
-the same basename (`NNNN-hermes-skills-shared`). Hermes scans `external_dirs` in
-order and keeps the FIRST match per skill name, so appending would leave the old
-store path in front — every worker profile would keep serving the previous
-SKILL.md until `nix-gc` deletes it (up to three days). Any entry whose basename is
-the shared tree's is therefore dropped and the wanted path takes its place.
+The wanted path is FIXED: the tree is exposed at /etc/hermes/shared-skills, a
+symlink Nix repoints on every switch. Nothing here depends on a store hash, so
+the plain "already listed?" check is the whole of it — see the earlier attempt
+that appended store paths, which put a stale tree in front of the loader
+(Hermes keeps the FIRST match per skill name) until nix-gc removed it.
 
 Exit codes: 0 = present or already correct, 1 = could not patch (no `skills:` block,
 or a shape this does not understand), so a silent no-op cannot pass as success.
@@ -31,18 +30,6 @@ import sys
 from pathlib import Path
 
 KEY = "external_dirs"
-
-
-def tree_id(path: str) -> str:
-    """The tree's name without the Nix store hash prefix.
-
-    `/nix/store/<32-char-hash>-hermes-skills-shared` and a rebuilt copy of the same
-    derivation differ only in the hash, so the hash must not take part in the
-    identity: two entries are the same shared tree iff this returns the same string.
-    """
-    name = Path(path).name
-    head, _, tail = name.partition("-")
-    return tail if len(head) == 32 and tail else name
 
 
 def indent_of(line: str) -> int:
@@ -105,7 +92,6 @@ def main(argv: list[str]) -> int:
             if want in items:
                 print(f"ariadne-external-skills: {path} already lists {want} — unchanged")
                 return 0
-            items = [x for x in items if tree_id(x) != tree_id(want)]
             block[key_i] = f"{' ' * indent_of(block[key_i])}{KEY}: [{', '.join(items + [want])}]"
         else:
             # block list: scan its children
@@ -119,12 +105,9 @@ def main(argv: list[str]) -> int:
             if want in kids:
                 print(f"ariadne-external-skills: {path} already lists {want} — unchanged")
                 return 0
-            # drop older store paths of the same tree, then append the wanted one
-            keep = [i for i, kid in enumerate(kids) if tree_id(kid) != tree_id(want)]
             pad = " " * (indent_of(block[key_i]) + 2)
-            new_kids = [kids[i] for i in keep] + [want]
-            head = block[:key_i + 1]
-            block = head + [f"{pad}- {kid}" for kid in new_kids]
+            insert_at = k if k <= len(block) else len(block)
+            block = block[:insert_at] + [f"{pad}- {want}"] + block[insert_at:]
     else:
         pad = " " * (indent_of(lines[start]) + 2)
         pad2 = " " * (indent_of(lines[start]) + 4)

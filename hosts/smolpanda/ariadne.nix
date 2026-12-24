@@ -29,6 +29,13 @@ in
       export ARIADNE_CONFIG=${configPath}
       exec ${ariadnePkg}/bin/ariadne "$@"
     '')
+    # The undo command for the switch: restores the profile config.yaml files and
+    # the live skill text from the pre-switch snapshot, and moves the archived
+    # d365fo-mcp skill back. A generation rollback does NOT do this -- those are
+    # CLI-owned runtime files. One command, tested.
+    (pkgs.writeShellScriptBin "ariadne-undo" ''
+      exec ${pkgs.python3}/bin/python3 ${./ariadne-undo.py} "''${1:-restore}"
+    '')
   ];
 
   environment.etc."ariadne/config.json".source = "${enigma}/hermes/ariadne/ariadne.json";
