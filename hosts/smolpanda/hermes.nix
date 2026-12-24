@@ -150,6 +150,17 @@ let
   copilotRetireEpoch = builtins.substring 0 8 (builtins.hashString "sha256"
     (builtins.readFile ./retire-copilot.py));
 
+  # dossierVisionEpoch: hash of the patcher that sets dossier's vision pin, for the
+  # same reason as the others. `auxiliary.vision` in dossier/config.yaml is written
+  # by the activation script AFTER restartTriggers hashes that file, and the pin
+  # itself does NOT move when this change ships (the value is the same one the
+  # default profile already carries) — so the epoch has to carry the PATCHER, not
+  # the settings, or the switch would rewrite config.yaml and leave the running
+  # gateway on the retired model forever. Derived, never hand-bumped: edit the
+  # script, the epoch changes, the gateway restarts.
+  dossierVisionEpoch = builtins.substring 0 8 (builtins.hashString "sha256"
+    (builtins.readFile ./dossier-vision.py));
+
   # NO epoch for the janus plugin pin, deliberately. Every other derived token in this
   # file exists because a long-lived gateway process caches a file that activation
   # rewrites. janus has no gateway unit: the gate hook runs `hermes --profile janus` per
@@ -401,7 +412,13 @@ let
       # actually forces the restart.
       # 2026-11-29 (later): the literal is gone — soulEpoch is derived from the
       # SOUL.md sources, so a SOUL edit now forces the restart by itself.
-      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}";
+      # 2026-12-24: carries dossierVisionEpoch. `auxiliary.vision` in this profile's
+      # config.yaml is set by an activation patcher, and the pin does not move when
+      # the patcher first ships (it is the value the default profile already has),
+      # so without this token the file would be rewritten and the running gateway
+      # would keep the retired vision model forever. Only dossier carries it: no
+      # other profile's config.yaml is touched by that patcher.
+      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}-${dossierVisionEpoch}";
     };
     serviceConfig = {
       Type = "simple";
@@ -991,7 +1008,8 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
   system.activationScripts.hermes-copilot-retire =
     lib.stringAfter [ "users" "hermes-kanban-caps" ] ''
       ${pkgs.python3}/bin/python3 ${./retire-copilot.py} \
-        /var/lib/hermes/.hermes/profiles/atlas/config.yaml || true
+        /var/lib/hermes/.hermes/profiles/atlas/config.yaml \
+        ${auxVision.provider} ${auxVision.model} || true
     '';
 
   # ── janus's plugins.enabled, pinned without ponytail ─────────────────────
@@ -1079,6 +1097,72 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
       if ! out=$(${pkgs.util-linux}/bin/runuser -u smolpanda -- ${pkgs.python3}/bin/python3 ${./ariadne-undo.py} mark 2>&1); then
         echo "ariadne-undo: FAILED post-switch baseline: $out" >&2
       fi
+      )
+    '';
+
+  # ── rollback scope: dossier's one config.yaml ────────────────────────────
+  # The ariadne switch's undo restored SEVEN profile config.yaml files plus nine
+  # live skill texts and moved seven archived skill dirs back. All of that is
+  # applied and verified now, so the automatic rollback must no longer touch those
+  # files: restoring the ariadne snapshot today would overwrite the current configs
+  # with copies that predate the ariadne change.
+  #
+  # rollback-to-recorded-generation.sh therefore restores dossier's ONE config.yaml
+  # from THIS switch's own snapshot (profile-config-undo.py, taken in the activation
+  # below) and no longer calls `ariadne-undo.py restore`. The ariadne snapshot at
+  # /home/smolpanda/.hermes/ariadne-pre-switch stays where it is as the record, and
+  # the activation's ariadne snapshot/mark calls are no-ops (that script refuses to
+  # re-snapshot once `after.sha256` exists), so nothing of it is re-taken or applied.
+
+  # ── dossier's vision pin, from auxVision ────────────────────────────────
+  # The default profile gets `auxiliary.vision` from Nix; a worker's config.yaml is
+  # CLI-owned, so the merge never touches it and dossier kept a pin the default
+  # profile had already moved off — a retired model whose every `vision_analyze`
+  # call returned 403. Provider and model come from `auxVision` above, so there is
+  # one place to change the pin next time.
+  #
+  # Chained after the ariadne patches: several snippets write this same config.yaml
+  # (jev, kanban caps, copilot retire, the ariadne pair), and a later writer must
+  # never read a half-patched file. The patcher is a text edit and idempotent, so a
+  # switch re-runs it harmlessly and reports "already set — unchanged".
+  #
+  # NOT a silent `|| true`: a failure leaves the profile on the retired model, so
+  # the failing profile and the patcher's own message go to the journal, and the
+  # post-switch check reads the REAL value out of dossier's config.yaml.
+  system.activationScripts.hermes-dossier-vision =
+    lib.stringAfter [ "users" "hermes-ariadne-profile-patches" ] ''
+      (
+      set -u
+      # Snapshot dossier's config.yaml BEFORE the patch, for the rollback. The script
+      # is idempotent (once it holds a snapshot it prints and changes nothing), so a
+      # switch re-running it is harmless. It is NOT the ariadne snapshot: that one's
+      # restore path is no longer wired to the rollback, and re-taking it here would
+      # overwrite its seven originals with today's already-patched files.
+      if ! out=$(${pkgs.util-linux}/bin/runuser -u smolpanda -- ${pkgs.python3}/bin/python3 ${./profile-config-undo.py} snapshot --pre-generation /run/hermes-rebuild/rollback-target 2>&1); then
+        echo "profile-config-undo: FAILED pre-switch snapshot: $out" >&2
+      fi
+      echo "profile-config-undo: $out" >&2
+      cfg=/var/lib/hermes/.hermes/profiles/dossier/config.yaml
+      if [ -f "$cfg" ]; then
+        # A non-zero exit must NOT kill the switch (activation has already landed by
+        # then), but it MUST be visible: the profile and the setting name go to the
+        # journal, never the values, and the post-switch check reads the real pair
+        # out of dossier's config.yaml and fails the switch if it is not there.
+        if ! out=$(${pkgs.python3}/bin/python3 ${./dossier-vision.py} "$cfg" dossier \
+              ${auxVision.provider} ${auxVision.model} 2>&1); then
+          echo "dossier-vision: FAILED profile=dossier setting=auxiliary.vision: $out" >&2
+        fi
+        echo "dossier-vision: $out" >&2
+      else
+        echo "dossier-vision: FAILED profile=dossier setting=auxiliary.vision: $cfg missing" >&2
+      fi
+      # Post-switch baseline: WITHOUT this, `restore` has nothing but the snapshot to
+      # compare against and would read a later unrelated edit as "changed by something
+      # else", skipping the undo. A no-op when the baseline is already there.
+      if ! out=$(${pkgs.util-linux}/bin/runuser -u smolpanda -- ${pkgs.python3}/bin/python3 ${./profile-config-undo.py} mark 2>&1); then
+        echo "profile-config-undo: FAILED post-switch baseline: $out" >&2
+      fi
+      echo "profile-config-undo: $out" >&2
       )
     '';
 
@@ -1571,7 +1655,9 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
           ExecStartPost = "${pkgs.writeShellScript "hermes-post-switch" ''
             exec ${pkgs.python3}/bin/python3 ${postSwitch} \
               --expect-url "''${HINDSIGHT_EXPECT_URL_OVERRIDE:-${hindsightApiUrl}}" \
-              --expect-bank ${hindsightBankId}
+              --expect-bank ${hindsightBankId} \
+              --expect-vision-provider ${auxVision.provider} \
+              --expect-vision-model ${auxVision.model}
           ''}";
 
           # A FAILED SWITCH MUST BE VISIBLE. ExecStartPost only runs when ExecStart

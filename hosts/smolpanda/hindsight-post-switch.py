@@ -157,6 +157,56 @@ def config_json_absent(profile: str) -> tuple[bool, str]:
     return (not found), ("absent" if not found else "PRESENT: " + ", ".join(found))
 
 
+def dossier_vision_ok(expect_provider: str, expect_model: str) -> tuple[bool, str]:
+    """Read dossier's REAL config.yaml and check the vision pin the switch set.
+
+    Why a real read: the activation patcher that sets `auxiliary.vision` can fail
+    without killing the switch, so its own exit code proves nothing. Reading the
+    file the gateway will load is the assertion that cannot be faked.
+
+    Deliberately not `import yaml` (this script runs on the system python3 which has
+    no PyYAML — see operator_mentions): `auxiliary.vision` is two scalar keys under a
+    fixed indentation, which a line scan reads exactly.
+    """
+    cfg = PROFILES_DIR / "profiles" / "dossier" / "config.yaml"
+    if not cfg.exists():
+        return False, "dossier: config.yaml missing"
+    lines = cfg.read_text(encoding="utf-8").splitlines()
+    top = None
+    for i, line in enumerate(lines):
+        if line.rstrip() == "auxiliary:":
+            top = i
+            break
+    if top is None:
+        return False, "dossier: no top-level auxiliary: block"
+    vision = None
+    for i in range(top + 1, len(lines)):
+        raw = lines[i]
+        if raw.strip() and (len(raw) - len(raw.lstrip(" "))) <= 0:
+            break
+        if raw.rstrip() == "  vision:":
+            vision = i
+            break
+    if vision is None:
+        return False, "dossier: no auxiliary.vision block"
+    got: dict[str, str] = {}
+    for line in lines[vision + 1:]:
+        if not line.strip() or line.strip().startswith("#"):
+            continue
+        if len(line) - len(line.lstrip(" ")) <= 2:
+            break
+        stripped = line.strip()
+        if stripped.startswith("provider:"):
+            got["provider"] = stripped.split(":", 1)[1].strip().strip("'\"")
+        elif stripped.startswith("model:"):
+            got["model"] = stripped.split(":", 1)[1].strip().strip("'\"")
+    if got.get("provider") != expect_provider or got.get("model") != expect_model:
+        return False, (f"dossier: auxiliary.vision reads "
+                       f"{got.get('provider')}/{got.get('model')}, expected "
+                       f"{expect_provider}/{expect_model}")
+    return True, f"dossier: auxiliary.vision = {expect_provider}/{expect_model}"
+
+
 def ariadne_config_ok() -> tuple[bool, str]:
     """Read every profile's REAL config.yaml and check what the ariadne switch set.
 
@@ -509,7 +559,7 @@ def should_run() -> tuple[bool, str]:
     return False, "rendered env unchanged since the last verified restart"
 
 
-def parse_args() -> str:
+def parse_args() -> tuple[str, str, str, str]:
     """--expect-url is the Nix option's value, passed by the unit.
 
     It must come from Nix, not from config.yaml: config.yaml is GENERATED from the
@@ -523,12 +573,16 @@ def parse_args() -> str:
     ap.add_argument("--expect-url", default="",
                     help="the api_url from the Nix option; compared against the "
                          "value the provider actually resolves")
+    ap.add_argument("--expect-vision-provider", default="",
+                    help="auxVision.provider from Nix, the value dossier must carry")
+    ap.add_argument("--expect-vision-model", default="",
+                    help="auxVision.model from Nix, the value dossier must carry")
     a = ap.parse_args()
-    return a.expect_url, a.expect_bank
+    return a.expect_url, a.expect_bank, a.expect_vision_provider, a.expect_vision_model
 
 
 def main() -> int:
-    expect_url, expect_bank = parse_args()
+    expect_url, expect_bank, expect_vp, expect_vm = parse_args()
     # Checked FIRST and regardless of whether anyone restarts: the activation
     # patchers run with `|| true`, so this is the only thing that proves the
     # patched settings actually landed. A failure leaves the rollback timer armed.
@@ -537,6 +591,14 @@ def main() -> int:
         log(f"ariadne profile config check FAILED: {detail}")
         return disarm_rollback(f"ariadne profile config: {detail}")
     log(f"ariadne profile config check passed: {detail}")
+    if expect_vp and expect_vm:
+        ok, detail = dossier_vision_ok(expect_vp, expect_vm)
+        if not ok:
+            log(f"dossier vision check FAILED: {detail}")
+            return disarm_rollback(f"dossier auxiliary.vision: {detail}")
+        log(f"dossier vision check passed: {detail}")
+    else:
+        log("dossier vision check SKIPPED: no auxVision passed by the unit")
     run, why = should_run()
     log(f"=== post-switch Hindsight verification === ({why})")
     if not run:
