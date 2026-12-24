@@ -1005,10 +1005,13 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
   # switch re-runs them harmlessly.
   #
   # 1. atlas still carries mcp_servers.d365fo from the days when the CLI wrote
-  #    it. The binary is gone from PATH, so an enabled entry means a failed
-  #    connect at every gateway start. `enabled = false` rather than a delete,
-  #    same reason as the default profile in d365fo-mcp.nix: the merge will not
-  #    carry a deletion.
+  #    it. The entry is `enabled = false` in Nix for the default profile but
+  #    atlas' config is CLI-owned, so the runtime file still says `enabled:
+  #    true`. Nothing spawns a child from it any more, but an enabled entry
+  #    still tries to connect at every gateway start. `enabled = false` rather
+  #    than a delete, same reason as the default profile in d365fo-mcp.nix: the
+  #    merge will not carry a deletion. (The binary itself stays on PATH until
+  #    the retirement is signed off.)
   # 2. atlas and the other worker profiles need the shared `ariadne` SKILL, and
   #    it is installed as an external dir, never into their own skills/ — a
   #    local copy of the same name wins over the external one and would hide
@@ -1018,8 +1021,12 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
       for p in atlas janus eris nix pandr dossier; do
         cfg=/var/lib/hermes/.hermes/profiles/$p/config.yaml
         [ -f "$cfg" ] || continue
-        ${pkgs.python3}/bin/python3 ${./disable-mcp-in-profile.py} "$cfg" d365fo
-        ${pkgs.python3}/bin/python3 ${./add-external-skill-dir.py} "$cfg" ${sharedSkills}
+        # `|| true`: a profile whose config has no `skills:` block (or an
+        # unexpected shape) makes a patcher exit 1, and under `set -e` that
+        # would fail the whole activation and roll the switch back. The patcher
+        # already prints why; a non-zero here must not be fatal.
+        ${pkgs.python3}/bin/python3 ${./disable-mcp-in-profile.py} "$cfg" d365fo || true
+        ${pkgs.python3}/bin/python3 ${./add-external-skill-dir.py} "$cfg" ${sharedSkills} || true
       done
     '';
 
