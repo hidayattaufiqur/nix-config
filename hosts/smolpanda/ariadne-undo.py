@@ -139,7 +139,12 @@ def snapshot() -> int:
     # script restores only when it is rolling back TO that generation — i.e. the
     # switch being undone is the one this snapshot belongs to. An unrelated
     # failed switch must not have its runtime files reverted.
-    gen = Path("/run/current-system").resolve()
+    # Prefer the generation the rebuild unit recorded as the rollback target: a
+    # snapshot taken at activation time is racing the /run/current-system flip, and
+    # the rollback script compares its TARGET against THIS value to decide whether
+    # the snapshot is the one for the switch being undone.
+    rt = Path("/run/hermes-rebuild/rollback-target")
+    gen = Path(rt.read_text().strip()).resolve() if rt.exists() and rt.read_text().strip() else Path("/run/current-system").resolve()
     (SNAP / "pre-switch-generation").write_text(str(gen) + "\n", encoding="utf-8")
     (SNAP / "pre-switch-generation").chmod(0o600)
     marks = [d for d in SKILL_ARCHIVE_DIRS if (HERMES / d).exists()]

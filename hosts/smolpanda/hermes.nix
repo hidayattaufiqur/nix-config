@@ -1034,8 +1034,23 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
   #    every future update to the Nix-built tree.
   system.activationScripts.hermes-ariadne-profile-patches =
     lib.stringAfter [ "users" "hermes-copilot-retire" ] ''
+      # NOTE (janus, 2026-12-24): every activationScripts snippet is concatenated
+      # into ONE bash script, so a bare `exit` here ends the whole activation and
+      # anything after it -- including the final `ln -sfn /run/current-system` --
+      # never runs. `set -u` leaks the same way into later snippets. Hence the
+      # subshell: failures are still logged, but control returns to the caller.
+      (
       set -u
-      patch_fail=0
+      # Take the pre-switch snapshot HERE, at activation time, before anything is
+      # patched: it is the exact state the switch is about to change, it is later
+      # than any snapshot taken before the trigger, and it means the undo does not
+      # depend on a human (or an agent turn) remembering to call it. Run as
+      # smolpanda so the snapshot is owned by the user the restore runs as --
+      # root-owned 0600 files would be unreadable to the rollback's runuser.
+      # A failure keeps whatever snapshot already exists; it does not clobber it.
+      if ! out=$(${pkgs.util-linux}/bin/runuser -u smolpanda -- ${pkgs.python3}/bin/python3 ${./ariadne-undo.py} snapshot 2>&1); then
+        echo "ariadne-undo: FAILED pre-switch snapshot: $out" >&2
+      fi
       for p in atlas janus eris nix pandr dossier; do
         cfg=/var/lib/hermes/.hermes/profiles/$p/config.yaml
         [ -f "$cfg" ] || continue
@@ -1058,7 +1073,13 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
       # stop naming a server that is off. Runtime files, so this is activation's
       # job; ariadne-undo.py restores them on rollback.
       ${pkgs.python3}/bin/python3 ${./archive-d365fo-skill.py} >&2 || echo "ariadne-skill-archive: FAILED" >&2
-      exit 0
+      # Post-switch baseline: WITHOUT this, `verify`/`restore` have nothing but the
+      # snapshot to compare against, every patched file reads as "changed by another
+      # cause" and `restore` skips them all -- the undo would silently do nothing.
+      if ! out=$(${pkgs.util-linux}/bin/runuser -u smolpanda -- ${pkgs.python3}/bin/python3 ${./ariadne-undo.py} mark 2>&1); then
+        echo "ariadne-undo: FAILED post-switch baseline: $out" >&2
+      fi
+      )
     '';
 
   # ── proactive-gate plugin install ────────────────────────────────────────
