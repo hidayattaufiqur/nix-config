@@ -132,6 +132,36 @@ if [ "$TARGET" = "$CURRENT" ]; then
   exit 0
 fi
 
+# Restore the CLI-owned runtime files the switch patched BEFORE rolling the
+# generation back. Order matters: the switch-to-configuration call below restarts
+# the gateways, and they must come back up reading the RESTORED config (atlas
+# with `d365fo` enabled again, the live skill tree un-archived). Rolling the
+# generation back alone leaves them patched, and atlas would have no D365FO tool
+# at all.
+#
+# Guarded on `pre-switch-generation` == TARGET so this only fires for the switch
+# the snapshot was taken for. A later, unrelated failed switch must not have its
+# runtime files reverted to that older snapshot.
+UNDO_DIR=/home/smolpanda/.hermes/ariadne-pre-switch
+UNDO="$UNDO_DIR/ariadne-undo.py"
+PRE_GEN_FILE="$UNDO_DIR/pre-switch-generation"
+if [ -f "$UNDO" ] && [ -s "$PRE_GEN_FILE" ]; then
+  PRE_GEN="$("$COREUTILS/cat" "$PRE_GEN_FILE")"
+  if [ "$PRE_GEN" = "$TARGET" ]; then
+    say "restoring patched runtime files from $UNDO_DIR (snapshot of $PRE_GEN) before the rollback"
+    if "$COREUTILS/runuser" -u smolpanda -- "$COREUTILS/python3" "$UNDO" restore >>"$LOG" 2>&1; then
+      say "runtime files restored"
+    else
+      say "runtime-file restore FAILED — atlas may be left without a D365FO tool"
+      notify "$(operator_mentions) **rollback: runtime files NOT restored** — run \`/run/current-system/sw/bin/python3 $UNDO restore\` by hand after this."
+    fi
+  else
+    say "snapshot belongs to generation $("$COREUTILS/basename" "$PRE_GEN"), not $TARGET — skipping runtime restore"
+  fi
+else
+  say "no pre-switch snapshot at $UNDO_DIR — skipping runtime restore (atlas may be left without a D365FO tool)"
+fi
+
 # Reset the PROFILE, not just /run/current-system. switch-to-configuration rewrites
 # /run/current-system and the boot entry, but the system profile
 # (/nix/var/nix/profiles/system) is what a reboot and `nixos-rebuild --rollback`

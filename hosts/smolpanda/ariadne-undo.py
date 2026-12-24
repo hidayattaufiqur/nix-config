@@ -13,17 +13,32 @@ The switch changes two classes of CLI-owned state that a `nixos-rebuild switch
 Both are runtime files, so a generation rollback leaves them patched and atlas
 would have no D365FO tool at all. This is the undo.
 
-  snapshot   before the switch: copy every file that will be touched, kept
-             owner-only (0700 dir, 0600 files). Never prints file contents.
-  restore    put every snapshot file back and move the archived skill out of
-             `.archive/` again. Idempotent.
-  verify     report drift between the snapshot and the live tree (no writes).
+The script is COPIED NEXT TO THE SNAPSHOT before the switch (it is self-copied by
+`snapshot`), because the `ariadne-undo` wrapper only exists in the new generation:
+after a rollback that wrapper is not on PATH, and this file must still run. It is
+stdlib-only and works on the system python3:
 
-The single undo command is `ariadne-undo` (installed as a wrapper) — or
-`python3 ariadne-undo.py restore`.
+  /run/current-system/sw/bin/python3 /home/smolpanda/.hermes/ariadne-pre-switch/ariadne-undo.py restore
+
+  snapshot   before the trigger: copy every file the switch touches, owner-only
+             (0700 dir, 0600 files), record sha256, and drop a copy of this
+             script beside it. Never prints file contents.
+  mark       right AFTER the switch: record the then-current hashes as the
+             post-switch baseline, so `verify` can tell "the switch changed this"
+             from "something else changed this later".
+  restore    put every snapshot file back and move the archived skill out of
+             `.archive/` again. Skips a file whose contents match neither the
+             snapshot nor the post-switch baseline (i.e. edited by another cause
+             after the switch) unless `--force`; the reason is printed.
+  verify     report each file's state against snapshot and baseline (no writes).
+
+Order after a FAILED switch: restore FIRST, then roll the generation back, so
+the rollback's gateway restart picks up the restored configs. The automatic
+rollback script does exactly that.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import sys
@@ -69,58 +84,128 @@ def archive_root(live_skill_dir: Path) -> Path:
     return live_skill_dir.parent.parent / ".archive" / ARCHIVE
 
 
+def sha(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def targets() -> list[tuple[str, Path, Path]]:
+    """(label, live path, copy path inside the snapshot) for every tracked file."""
+    out = []
+    for p in PROFILES:
+        out.append((p, cfg_path(p), SNAP / "config" / f"{p}.yaml"))
+    for rel in SKILL_TEXT_FILES:
+        out.append((rel, HERMES / rel, SNAP / "files" / rel))
+    return out
+
+
+def read_manifest(name: str) -> dict[str, str]:
+    f = SNAP / name
+    if not f.exists():
+        return {}
+    d = {}
+    for line in f.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        h, label = line.split("  ", 1)
+        d[label] = h
+    return d
+
+
+def write_manifest(name: str, m: dict[str, str]) -> None:
+    (SNAP / name).write_text("".join(f"{h}  {k}\n" for k, h in sorted(m.items())), encoding="utf-8")
+    (SNAP / name).chmod(0o600)
+
+
 def snapshot() -> int:
     SNAP.mkdir(parents=True, exist_ok=True)
     SNAP.chmod(0o700)
-    n = 0
-    for p in PROFILES:
-        src = cfg_path(p)
+    man: dict[str, str] = {}
+    for label, src, dst in targets():
         if not src.exists():
             print(f"snapshot: MISSING {src}", file=sys.stderr)
             return 1
-        dst = SNAP / "config" / f"{p}.yaml"
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
         dst.chmod(0o600)
-        n += 1
-    for rel in SKILL_TEXT_FILES:
-        src = HERMES / rel
-        if not src.exists():
-            print(f"snapshot: MISSING {src}", file=sys.stderr)
-            return 1
-        dst = SNAP / "files" / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
-        dst.chmod(0o600)
-        n += 1
-    # A marker recording which skill dirs existed, so restore knows what to expect.
+        man[label] = sha(dst)
+    write_manifest("manifest.sha256", man)
+    # Self-copy: after a rollback the `ariadne-undo` wrapper is gone with the
+    # generation, so the script must live outside the store next to the data it
+    # restores. Take a FRESH copy every snapshot so it cannot be stale.
+    self_dst = SNAP / "ariadne-undo.py"
+    shutil.copy2(Path(__file__).resolve(), self_dst)
+    self_dst.chmod(0o700)
+    # Which generation was live when this snapshot was taken. The rollback
+    # script restores only when it is rolling back TO that generation — i.e. the
+    # switch being undone is the one this snapshot belongs to. An unrelated
+    # failed switch must not have its runtime files reverted.
+    gen = Path("/run/current-system").resolve()
+    (SNAP / "pre-switch-generation").write_text(str(gen) + "\n", encoding="utf-8")
+    (SNAP / "pre-switch-generation").chmod(0o600)
     marks = [d for d in SKILL_ARCHIVE_DIRS if (HERMES / d).exists()]
     (SNAP / "archived.txt").write_text("\n".join(marks) + "\n", encoding="utf-8")
-    print(f"snapshot: {n} files saved under {SNAP} (0700, contents not printed)")
+    (SNAP / "archived.txt").chmod(0o600)
+    # A stale post-switch baseline from an earlier snapshot would make `verify`
+    # lie, so it goes with the snapshot it belonged to.
+    if (SNAP / "after.sha256").exists():
+        (SNAP / "after.sha256").unlink()
+    print(f"snapshot: {len(man)} files saved under {SNAP} (0700, contents not printed); "
+          f"undo script copied to {self_dst}")
     return 0
 
 
+def mark() -> int:
+    man = {}
+    for label, live, _ in targets():
+        if not live.exists():
+            print(f"mark: MISSING {live}", file=sys.stderr)
+            return 1
+        man[label] = sha(live)
+    write_manifest("after.sha256", man)
+    print(f"mark: post-switch baseline recorded for {len(man)} files")
+    return 0
+
+
+def state(label: str) -> str:
+    """Compare the live file to the snapshot and the post-switch baseline."""
+    pre = read_manifest("manifest.sha256").get(label)
+    post = read_manifest("after.sha256").get(label)
+    for lbl, live, _ in targets():
+        if lbl != label:
+            continue
+        if not live.exists():
+            return "missing"
+        h = sha(live)
+        if pre and h == pre:
+            return "snapshot"
+        if post and h == post:
+            return "after"
+        return "unknown"
+    return "missing"
+
+
 def restore() -> int:
+    force = "--force" in sys.argv
     if not (SNAP / "config").is_dir():
         print(f"restore: no snapshot at {SNAP}", file=sys.stderr)
         return 1
-    n = 0
-    for p in PROFILES:
-        src = SNAP / "config" / f"{p}.yaml"
-        dst = cfg_path(p)
-        if src.exists() and src.read_bytes() != dst.read_bytes():
-            shutil.copy2(src, dst)
-            dst.chmod(0o600)
-            print(f"restore: {dst} put back")
-            n += 1
-    for rel in SKILL_TEXT_FILES:
-        src = SNAP / "files" / rel
-        dst = HERMES / rel
-        if src.exists() and (not dst.exists() or src.read_bytes() != dst.read_bytes()):
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
-            print(f"restore: {dst} put back")
-            n += 1
+    n = skipped = 0
+    for label, live, src in targets():
+        if not src.exists():
+            continue
+        st = state(label)
+        if st == "snapshot":
+            continue  # already back where it started
+        if st == "unknown" and not force:
+            print(f"restore: SKIP {live} — changed after the switch by something else "
+                  f"(matches neither the snapshot nor the post-switch baseline); use --force to override")
+            skipped += 1
+            continue
+        live.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, live)
+        live.chmod(0o600)
+        print(f"restore: {live} put back")
+        n += 1
     listed = set((SNAP / "archived.txt").read_text(encoding="utf-8").split()) if (SNAP / "archived.txt").exists() else set()
     for rel in sorted(listed):
         live = HERMES / rel
@@ -130,26 +215,25 @@ def restore() -> int:
             shutil.move(str(arch), str(live))
             print(f"restore: {live} moved back out of .archive")
             n += 1
-    print(f"restore: {n} change(s) reverted")
+    print(f"restore: {n} change(s) reverted, {skipped} skipped")
     return 0
 
 
 def verify() -> int:
-    drift = 0
-    for p in PROFILES:
-        src, dst = SNAP / "config" / f"{p}.yaml", cfg_path(p)
-        if src.exists() and dst.exists() and src.read_bytes() != dst.read_bytes():
-            print(f"verify: {dst} differs from the snapshot")
-            drift += 1
-    for rel in SKILL_TEXT_FILES:
-        src, dst = SNAP / "files" / rel, HERMES / rel
-        if src.exists() and dst.exists() and src.read_bytes() != dst.read_bytes():
-            print(f"verify: {dst} differs from the snapshot")
-            drift += 1
-    print(f"verify: {drift} file(s) differ from the snapshot")
-    return 0 if drift == 0 else 1
+    counts = {"snapshot": 0, "after": 0, "unknown": 0, "missing": 0}
+    for label, live, _ in targets():
+        st = state(label)
+        counts[st] += 1
+        if st == "unknown":
+            print(f"verify: {live} CHANGED AFTER THE SWITCH by another cause "
+                  f"(matches neither the snapshot nor the post-switch baseline)")
+        elif st == "missing":
+            print(f"verify: {live} is missing")
+    print(f"verify: {counts['snapshot']} at snapshot state, {counts['after']} at post-switch state, "
+          f"{counts['unknown']} changed by another cause, {counts['missing']} missing")
+    return 0 if counts["unknown"] == 0 and counts["missing"] == 0 else 1
 
 
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "verify"
-    sys.exit({"snapshot": snapshot, "restore": restore, "verify": verify}[cmd]())
+    sys.exit({"snapshot": snapshot, "mark": mark, "restore": restore, "verify": verify}[cmd]())

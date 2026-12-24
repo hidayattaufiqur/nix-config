@@ -32,9 +32,15 @@ in
     # The undo command for the switch: restores the profile config.yaml files and
     # the live skill text from the pre-switch snapshot, and moves the archived
     # d365fo-mcp skill back. A generation rollback does NOT do this -- those are
-    # CLI-owned runtime files. One command, tested.
+    # CLI-owned runtime files.
+    #
+    # ONLY a convenience copy: it lives in the new generation, so after a rollback
+    # it is gone. `ariadne-undo.py snapshot` copies the script next to the snapshot
+    # (outside any generation), and THAT copy is the one to use when the switch
+    # failed:
+    #   /run/current-system/sw/bin/python3 <snapshot>/ariadne-undo.py restore
     (pkgs.writeShellScriptBin "ariadne-undo" ''
-      exec ${pkgs.python3}/bin/python3 ${./ariadne-undo.py} "''${1:-restore}"
+      exec ${pkgs.python3}/bin/python3 ${./ariadne-undo.py} "''${1:-verify}" "''${@:2}"
     '')
   ];
 
