@@ -162,6 +162,31 @@ else
   say "no pre-switch snapshot at $UNDO_DIR — skipping runtime restore"
 fi
 
+# The per-profile settings change (discord keys, session_reset, gateway.json and one
+# extra skills.external_dirs entry) keeps its OWN snapshot, for the same reason as the
+# block above: the older copy predates it, so putting the older copy back would undo
+# two already-verified changes. Same guard, same order: restore first, so the gateway
+# restart during switch-to-configuration reads the restored files.
+SETTINGS_DIR=/home/smolpanda/.hermes/profile-settings-pre-switch
+SETTINGS_UNDO="$SETTINGS_DIR/profile-settings-snapshot.py"
+SETTINGS_PRE_GEN_FILE="$SETTINGS_DIR/pre-switch-generation"
+if [ -f "$SETTINGS_UNDO" ] && [ -s "$SETTINGS_PRE_GEN_FILE" ]; then
+  SETTINGS_PRE_GEN="$("$COREUTILS/cat" "$SETTINGS_PRE_GEN_FILE")"
+  if [ "$SETTINGS_PRE_GEN" = "$TARGET" ]; then
+    say "restoring profile settings from $SETTINGS_DIR (snapshot of $SETTINGS_PRE_GEN) before the rollback"
+    if "$COREUTILS/runuser" -u smolpanda -- "$COREUTILS/python3" "$SETTINGS_UNDO" restore >>"$LOG" 2>&1; then
+      say "profile settings restored"
+    else
+      say "profile settings restore FAILED — the profile keeps the new settings on the old generation"
+      notify "$(operator_mentions) **rollback: profile settings NOT restored** — run \\`/run/current-system/sw/bin/python3 $SETTINGS_UNDO restore\\` by hand after this."
+    fi
+  else
+    say "profile settings snapshot belongs to generation $("$COREUTILS/basename" "$SETTINGS_PRE_GEN"), not $TARGET — skipping"
+  fi
+else
+  say "no profile settings snapshot at $SETTINGS_DIR — skipping settings restore"
+fi
+
 # Reset the PROFILE, not just /run/current-system. switch-to-configuration rewrites
 # /run/current-system and the boot entry, but the system profile
 # (/nix/var/nix/profiles/system) is what a reboot and `nixos-rebuild --rollback`

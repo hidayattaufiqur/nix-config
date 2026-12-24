@@ -559,7 +559,57 @@ def should_run() -> tuple[bool, str]:
     return False, "rendered env unchanged since the last verified restart"
 
 
-def parse_args() -> tuple[str, str, str, str]:
+def profile_settings_check(profile: str, py: str, script: str, settings_json: str,
+                           gateway_json: str, skills_dir: str) -> tuple[bool, str]:
+    """Run the settings check against the REAL profile files, as the gateway's user.
+
+    The check itself is a python that needs PyYAML and the agent's gateway package
+    (it asks Hermes' own load_gateway_config what the profile resolves), so this
+    only launches it: the unit passes the interpreter and the script in, both from
+    the new generation. A non-zero exit is the failure; its one-line output names a
+    setting, never a value.
+    """
+    prof_dir = PROFILES_DIR / "profiles" / profile
+    if not (prof_dir / "config.yaml").exists():
+        return False, f"{profile}: config.yaml missing"
+    env = profile_env(profile)
+    args = [RUNUSER, "-u", "smolpanda", "--",
+            "/usr/bin/env", f"HOME={env['HOME']}", f"HERMES_HOME={env['HERMES_HOME']}",
+            f"USER={env['USER']}", f"PATH={env['PATH']}",
+            py, script, str(prof_dir), settings_json, gateway_json, skills_dir]
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=120)
+    except Exception as e:  # noqa: BLE001
+        return False, f"{profile}: settings check could not run ({type(e).__name__})"
+    out = ((r.stdout or "") + (r.stderr or "")).strip()
+    if r.returncode != 0:
+        lines = [l.strip() for l in out.splitlines() if l.strip()]
+        return False, f"{profile}: " + ("; ".join(lines[-3:]) if lines else "settings check failed")
+    return True, out.splitlines()[-1] if out else "profile-settings: ok"
+
+
+def profile_skills_single_profile(skills_dir: str, owner: str) -> tuple[bool, str]:
+    """The extra skills dir belongs to ONE profile and no other config names it.
+
+    Read as text (this script has no PyYAML by design). The path is the fixed
+    /etc path, so the scan is exact and cannot match a store hash.
+    """
+    problems: list[str] = []
+    for prof in ("default", "atlas", "dossier", "eris", "janus", "nix", "pandr"):
+        cfg = PROFILES_DIR / "config.yaml" if prof == "default" \
+            else PROFILES_DIR / "profiles" / prof / "config.yaml"
+        if not cfg.exists():
+            continue
+        has = skills_dir in cfg.read_text(encoding="utf-8", errors="replace")
+        if prof == owner and not has:
+            problems.append(f"{prof}: skills.external_dirs has no {skills_dir}")
+        if prof != owner and has:
+            problems.append(f"{prof}: names {skills_dir}, which is {owner}'s only")
+    return (not problems), ("; ".join(problems) if problems
+                            else f"extra skills dir is {owner}'s only")
+
+
+def parse_args() -> tuple[str, str, str, str, dict]:
     """--expect-url is the Nix option's value, passed by the unit.
 
     It must come from Nix, not from config.yaml: config.yaml is GENERATED from the
@@ -577,12 +627,28 @@ def parse_args() -> tuple[str, str, str, str]:
                     help="auxVision.provider from Nix, the value dossier must carry")
     ap.add_argument("--expect-vision-model", default="",
                     help="auxVision.model from Nix, the value dossier must carry")
+    ap.add_argument("--settings-profile", default="",
+                    help="profile whose settings JSON must be on its real files")
+    ap.add_argument("--settings-python", default="",
+                    help="interpreter with PyYAML + the gateway package")
+    ap.add_argument("--settings-script", default="")
+    ap.add_argument("--settings-json", default="")
+    ap.add_argument("--settings-gateway", default="")
+    ap.add_argument("--settings-skills-dir", default="")
     a = ap.parse_args()
-    return a.expect_url, a.expect_bank, a.expect_vision_provider, a.expect_vision_model
+    ps = {
+        "profile": a.settings_profile,
+        "python": a.settings_python,
+        "script": a.settings_script,
+        "settings_json": a.settings_json,
+        "gateway_json": a.settings_gateway,
+        "skills_dir": a.settings_skills_dir,
+    }
+    return a.expect_url, a.expect_bank, a.expect_vision_provider, a.expect_vision_model, ps
 
 
 def main() -> int:
-    expect_url, expect_bank, expect_vp, expect_vm = parse_args()
+    expect_url, expect_bank, expect_vp, expect_vm, ps = parse_args()
     # Checked FIRST and regardless of whether anyone restarts: the activation
     # patchers run with `|| true`, so this is the only thing that proves the
     # patched settings actually landed. A failure leaves the rollback timer armed.
@@ -599,6 +665,21 @@ def main() -> int:
         log(f"dossier vision check passed: {detail}")
     else:
         log("dossier vision check SKIPPED: no auxVision passed by the unit")
+    if ps["profile"]:
+        ok, detail = profile_skills_single_profile(ps["skills_dir"], ps["profile"])
+        if not ok:
+            log(f"profile skills check FAILED: {detail}")
+            return disarm_rollback(f"profile skills: {detail}")
+        log(f"profile skills check passed: {detail}")
+        ok, detail = profile_settings_check(
+            ps["profile"], ps["python"], ps["script"], ps["settings_json"],
+            ps["gateway_json"], ps["skills_dir"])
+        if not ok:
+            log(f"profile settings check FAILED: {detail}")
+            return disarm_rollback(f"profile settings: {detail}")
+        log(f"profile settings check passed: {detail}")
+    else:
+        log("profile settings check SKIPPED: no --settings-profile passed by the unit")
     run, why = should_run()
     log(f"=== post-switch Hindsight verification === ({why})")
     if not run:

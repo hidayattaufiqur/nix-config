@@ -51,6 +51,63 @@ let
   sharedSkillsEpoch = builtins.substring 0 8
     (builtins.baseNameOf (builtins.unsafeDiscardStringContext "${sharedSkills}"));
 
+  # ── Per-profile skills: one read-only tree, built from the enigma input ────
+  # Skills a single profile gets and no other: the folder `profile-skills/<name>/`
+  # in the copy, walked as a whole. Nothing is listed by name here, so nix-config
+  # never names a skill. Only a profile that has such a folder is handed an entry
+  # in its `skills.external_dirs` -- see profileSkillsFor below.
+  #
+  # profileSkillsFor is the whole decision. A profile with a folder gets its tree;
+  # a profile without one is not built and gets no entry anywhere, so no other
+  # profile can see these skills. The folder is walked, never enumerated by name.
+  profileSkillsFor = [ "dossier" ];
+  profileSkillsTree = profile:
+    pkgs.runCommand "hermes-profile-skills-${profile}" { } ''
+      if [ ! -d "${enigma}/hermes/profile-skills/${profile}" ]; then
+        echo "no profile-skills/${profile} directory in the enigma input" >&2
+        exit 1
+      fi
+      mkdir -p $out
+      cp -a "${enigma}/hermes/profile-skills/${profile}/." "$out/"
+    '';
+
+  # Each profile's own settings file (and gateway defaults), likewise from the copy.
+  profileSettingsFile = profile:
+    "${enigma}/hermes/profile-config/${profile}.json";
+  profileGatewayFile = profile:
+    "${enigma}/hermes/profile-config/${profile}.gateway.json";
+
+  # profileSkillsEpoch: hash of the profile skills tree(s), so a new version restarts
+  # the gateway that serves that skill. Same reason as sharedSkillsEpoch: a gateway
+  # reads the skill index at session start. Derived from the built trees, so a new
+  # or changed folder moves it with no hand counter.
+  profileSkillsEpoch = builtins.substring 0 8 (builtins.hashString "sha256"
+    (lib.concatStringsSep "-" (map (p: builtins.baseNameOf
+      (builtins.unsafeDiscardStringContext "${profileSkillsTree p}")) profileSkillsFor)));
+
+  # profileSettingsEpoch: hash of the two settings files plus the patcher, for the
+  # same reason as copilotRetireEpoch: a profile's config.yaml and gateway.json are
+  # written at activation, AFTER restartTriggers hashes them, so the epoch is what
+  # makes the running gateway re-read them. The per-profile entry patcher is folded
+  # in as well: its fixed path never changes, so an edited patcher would otherwise
+  # ship without a restart.
+  profileSettingsEpoch = builtins.substring 0 8 (builtins.hashString "sha256"
+    (lib.concatStringsSep "-" (map (p: builtins.toString (builtins.readFile (profileSettingsFile p))
+      + builtins.toString (builtins.readFile (profileGatewayFile p))) profileSkillsFor)
+     + builtins.toString (builtins.readFile ./profile-settings.py)
+     + builtins.toString (builtins.readFile ./add-external-skill-dir.py)));
+
+  # A FIXED path, not the store path, for the same reason as sharedSkillsPath: the
+  # store path changes on every rebuild of this tree, and a profile's config.yaml
+  # is CLI-owned -- a literal path written into it would drift on every rebuild.
+  profileSkillsPath = profile: "/etc/hermes/profile-skills/${profile}";
+
+  # The python the two profile-settings patchers run on: PyYAML is required, because
+  # "is it there already" is decided on the PARSED yaml (the CLI writes channel ids
+  # as numbers and wraps long prompts over several lines, so the text legitimately
+  # differs from what was declared). The system python3 has no PyYAML.
+  pySettings = pkgs.python3.withPackages (ps: [ ps.pyyaml ]);
+
   # ── Assembled SOUL.md, one per profile ───────────────────────────────────
   # Every profile's SOUL is hermes/personas/_shared.md + a blank line + its own
   # <profile>-SOUL.md. Assembled HERE rather than committed pre-joined so the
@@ -428,7 +485,10 @@ let
       # so without this token the file would be rewritten and the running gateway
       # would keep the retired vision model forever. Only dossier carries it: no
       # other profile's config.yaml is touched by that patcher.
-      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}-${dossierVisionEpoch}-${learningPauseEpoch}";
+      # Per-profile skills tree for this profile ONLY (see profileSkillsTree): the
+      # entry is handed to no other profile, and the shared dir stays untouched.
+      # (the extra external_dirs entry is applied by the activation patcher below)
+      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}-${dossierVisionEpoch}-${learningPauseEpoch}-${profileSkillsEpoch}-${profileSettingsEpoch}";
     };
     serviceConfig = {
       Type = "simple";
@@ -1191,6 +1251,66 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
         /var/lib/hermes/.hermes/profiles/{atlas,dossier,eris,janus,nix,pandr}/config.yaml
     '';
 
+  # ── per-profile skills dir + profile settings + gateway defaults ──────────
+  # Three writers of the same CLI-owned files, one snippet, so nothing races:
+  #   1. the extra `skills.external_dirs` entry (add-external-skill-dir.py, one
+  #      profile only; its own second-run no-op makes it idempotent);
+  #   2. the settings JSON into config.yaml, plus the gateway defaults file;
+  #   3. the pre-switch snapshot of both, so a failed switch can put them back.
+  #
+  # Chained after hermes-pause-learning, which is itself after every other
+  # writer of dossier's config.yaml. The patcher decides "already there" on the
+  # PARSEOS yaml, and it is a text edit, so a switch re-runs it harmlessly.
+  #
+  # NOT a silent `|| true`: the failing profile and the setting name go to the
+  # journal (never an id, a prompt or a skill name), and the post-switch check
+  # reads the real files and fails the switch if the setting is not there.
+  system.activationScripts.hermes-profile-settings =
+    lib.stringAfter [ "users" "hermes-pause-learning" ] ''
+      (
+      set -u
+      profile=dossier
+      profdir=/var/lib/hermes/.hermes/profiles/$profile
+      cfg=$profdir/config.yaml
+
+      # 0. the pre-switch snapshot, BEFORE anything in this snippet writes. It is
+      #    idempotent: once a snapshot is spent (a completed restore clears it) the
+      #    first activation after that takes a fresh one, and every later activation
+      #    leaves it alone.
+      if ! out=$(${pkgs.util-linux}/bin/runuser -u smolpanda -- ${pySettings}/bin/python3 ${./profile-settings-snapshot.py} snapshot --pre-generation /run/hermes-rebuild/rollback-target 2>&1); then
+        echo "profile-settings-snapshot: FAILED profile=$profile snapshot: $out" >&2
+      fi
+      echo "profile-settings-snapshot: $out" >&2
+
+      # 1. the read-only tree as an EXTRA external_dirs entry (the CLI-owned config
+      #    cannot be declared, so the same patcher carries both entries).
+      if [ -f "$cfg" ]; then
+        if ! out=$(${pySettings}/bin/python3 ${./add-external-skill-dir.py} "$cfg" ${profileSkillsPath "dossier"} 2>&1); then
+          echo "profile-settings: FAILED profile=$profile setting=skills.external_dirs: $out" >&2
+        fi
+        echo "profile-settings: $out" >&2
+      else
+        echo "profile-settings: FAILED profile=$profile setting=skills.external_dirs: $cfg missing" >&2
+      fi
+
+      # 2. the settings JSON and the gateway defaults. Needs PyYAML: the check is on
+      #    the PARSED yaml, because the CLI writes ids as numbers and wraps prompts.
+      if ! out=$(${pySettings}/bin/python3 ${./profile-settings.py} \
+            $profile "$cfg" \
+            ${profileSettingsFile "dossier"} ${profileGatewayFile "dossier"} \
+            "$profdir/gateway.json" 2>&1); then
+        echo "profile-settings: FAILED profile=$profile setting=discord/session_reset: $out" >&2
+      fi
+      echo "profile-settings: $out" >&2
+
+      # 3. post-switch baseline. A no-op when it is already there.
+      if ! out=$(${pkgs.util-linux}/bin/runuser -u smolpanda -- ${pySettings}/bin/python3 ${./profile-settings-snapshot.py} mark 2>&1); then
+        echo "profile-settings-snapshot: FAILED profile=$profile baseline: $out" >&2
+      fi
+      echo "profile-settings-snapshot: $out" >&2
+      )
+    '';
+
   # ── proactive-gate plugin install ────────────────────────────────────────
   # Relevancy/materiality gate for cron deliveries. Same lifecycle as jev-gate:
   # the plugin dir lives in the profile state dir that the CLI owns, so the
@@ -1682,7 +1802,13 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
               --expect-url "''${HINDSIGHT_EXPECT_URL_OVERRIDE:-${hindsightApiUrl}}" \
               --expect-bank ${hindsightBankId} \
               --expect-vision-provider ${auxVision.provider} \
-              --expect-vision-model ${auxVision.model}
+              --expect-vision-model ${auxVision.model} \
+              --settings-profile dossier \
+              --settings-python ${hermesPkg.passthru.hermesVenv}/bin/python3 \
+              --settings-script ${./profile-settings-check.py} \
+              --settings-json ${profileSettingsFile "dossier"} \
+              --settings-gateway ${profileGatewayFile "dossier"} \
+              --settings-skills-dir ${profileSkillsPath "dossier"}
           ''}";
 
           # A FAILED SWITCH MUST BE VISIBLE. ExecStartPost only runs when ExecStart
@@ -1791,12 +1917,37 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
   # so a switch that changes nothing yields the identical toplevel, the rollback target
   # equals the live generation, and the rollback correctly reports "already on the target
   # — nothing to do". That is right behaviour and a useless drill. Seen 2026-12-06 14:58.
-  environment.etc."hermes-drill-marker".text = "drill-02\n";
+
+  # One `environment.etc` assignment, because a second one (a dotted `environment.etc."x"`
+  # plus a whole-attrset definition) is two definitions of the same option and Nix
+  # refuses that. Everything this file puts under /etc is merged in the one block here.
 
   # The ONE fixed path every profile's skills.external_dirs names. It is a symlink
   # Nix repoints on every switch, so a config that the CLI owns never carries a
   # store path that changes on rebuild.
-  environment.etc."hermes/shared-skills".source = sharedSkills;
+  #
+  # ONE assignment, not two: `environment.etc."a".source` and a later
+  # `environment.etc = {...}` are two definitions of the same option and Nix refuses
+  # them as such. So the shared entry and the per-profile ones are merged here.
+  #
+  # The per-profile tree uses the same fixed-path trick, for the profiles in
+  # profileSkillsFor only. A profile not in that list gets no /etc entry at all, so
+  # it cannot be pointed at one of these skills, and a switch that removes a profile
+  # from the list drops its entry.
+  environment.etc = {
+    "hermes-drill-marker".text = "drill-02\n";
+    # The ONE fixed path every profile's skills.external_dirs names. It is a symlink
+    # Nix repoints on every switch, so a config that the CLI owns never carries a
+    # store path that changes on rebuild.
+    #
+    # The per-profile tree uses the same fixed-path trick, for the profiles in
+    # profileSkillsFor only. A profile not in that list gets no /etc entry at all, so
+    # it cannot be pointed at one of these skills, and a switch that removes a profile
+    # from the list drops its entry.
+    "hermes/shared-skills".source = sharedSkills;
+  } // lib.listToAttrs (map (p: lib.nameValuePair "hermes/profile-skills/${p}" {
+    source = profileSkillsTree p;
+  }) profileSkillsFor);
 
   systemd.paths.hermes-rebuild = {
     description = "Watch for the Hermes rebuild trigger file";
