@@ -249,9 +249,14 @@ let
   # auxiliary.vision: hoisted so the epoch below covers it too. Pinned to a
   # CONCRETE cmc leg, not the combo alias or a dead ocg leg (see the comment at
   # the settings site for the history and measurements).
+  #
+  # 2026-12-24: was cmc/meta/muse-spark-1.3, which 9router now refuses with
+  # "not available in your region per Meta's Geographic Use Policy" (503, then a
+  # 2-minute model block). Moved to cmc/claude-haiku-5-5; measured the same day
+  # to read a small-text screenshot correctly.
   auxVision = {
     provider = "9router";
-    model = "cmc/meta/muse-spark-1.3";
+    model = "cmc/claude-haiku-5-5";
   };
 
   # compressionEpoch: hash of the two blocks above, for the same reason as
