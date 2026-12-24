@@ -58,6 +58,19 @@ inputs = {
   # git+file:// (not path:) — path: inputs copy the whole dir and ignore
   # .gitignore, so .tmp-persist/ (2.2G scratch) + .git/ land in the input NAR
   # and every catalog run / commit flips narHash, breaking rebuild eval.
+  # ariadne: the D365FO evidence index and MCP server. The repo was renamed from
+  # d365fo-mcp; the CLONE FOLDER keeps the old name so the safe.directory entry in
+  # base.nix and every job/script that names the path keeps working.
+  #
+  # A SECOND input, not a rename: the old d365fo-mcp input stays for the running
+  # MCP server until the switch retires it, so a Phase 3 commit builds both.
+  ariadne.url = "git+file:///home/smolpanda/Fun/Projects/d365fo-mcp";
+  # Same nixpkgs the old input followed: the module needs Go 1.26 or newer.
+  ariadne.inputs.nixpkgs.follows = "nixpkgs-unstable";
+  ariadne.inputs.flake-utils.follows = "flake-utils";
+  # git+file:// (not path:) — path: inputs copy the whole dir and ignore
+  # .gitignore, so .tmp-persist/ (2.2G scratch) + .git/ land in the input NAR
+  # and every catalog run / commit flips narHash, breaking rebuild eval.
   d365fo-mcp.url = "git+file:///home/smolpanda/Fun/Projects/d365fo-mcp";
   d365fo-mcp.inputs.nixpkgs.follows = "nixpkgs-unstable";
   d365fo-mcp.inputs.flake-utils.follows = "flake-utils";
@@ -89,7 +102,7 @@ inputs = {
   # (needs buildGo125Module, not available in 24.11)
 };
 
-outputs = { self, home-manager, nixpkgs, nixpkgs-unstable, nixpkgs-6e99f2a2, disko, hermes-agent, sops-nix, d365fo-mcp, jev-mcp, gws-cli, ... }@inputs:
+outputs = { self, home-manager, nixpkgs, nixpkgs-unstable, nixpkgs-6e99f2a2, disko, hermes-agent, sops-nix, d365fo-mcp, ariadne, jev-mcp, gws-cli, ... }@inputs:
   let
     system = "x86_64-linux";
 
@@ -150,7 +163,7 @@ outputs = { self, home-manager, nixpkgs, nixpkgs-unstable, nixpkgs-6e99f2a2, dis
       if self ? rev then self.rev
       else if self ? dirtyRev then self.dirtyRev
       else "unknown";
-    specialArgs = { inherit pkgs upkgs pinnedPkgs cfgRev; enigma = inputs.enigma; } // { inherit d365fo-mcp jev-mcp gws-cli; };
+    specialArgs = { inherit pkgs upkgs pinnedPkgs cfgRev; enigma = inputs.enigma; } // { inherit d365fo-mcp ariadne jev-mcp gws-cli; };
 
     # Build sops-install-secrets using nixpkgs-unstable (has buildGo125Module).
     # The system nixpkgs (24.11) only ships up to buildGo124Module, so we

@@ -1,5 +1,28 @@
 {
   "nodes": {
+    "ariadne": {
+      "inputs": {
+        "flake-utils": [
+          "flake-utils"
+        ],
+        "nixpkgs": [
+          "nixpkgs-unstable"
+        ]
+      },
+      "locked": {
+        "lastModified": 1798071780,
+        "narHash": "sha256-9Obbp74szS6205hUZuLj4tncSoYfTldMnd8D3/4VROM=",
+        "ref": "refs/heads/fix/posix-paths-and-crlf-fixtures",
+        "rev": "edce62a1f0d53a9d21b7dcfade74e299be9269b8",
+        "revCount": 103,
+        "type": "git",
+        "url": "file:///home/smolpanda/Fun/Projects/d365fo-mcp"
+      },
+      "original": {
+        "type": "git",
+        "url": "file:///home/smolpanda/Fun/Projects/d365fo-mcp"
+      }
+    },
     "d365fo-mcp": {
       "inputs": {
         "flake-utils": [
@@ -369,6 +392,7 @@
     },
     "root": {
       "inputs": {
+        "ariadne": "ariadne",
         "d365fo-mcp": "d365fo-mcp",
         "disko": "disko",
         "enigma": "enigma",

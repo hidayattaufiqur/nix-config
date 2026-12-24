@@ -1,4 +1,4 @@
-{ config, lib, pkgs, upkgs, d365fo-mcp, enigma, ... }:
+{ config, lib, pkgs, upkgs, d365fo-mcp, ariadne, enigma, ... }:
 
 let
   # The flake checkout the rebuild unit copies and switches. Named, not repeated.
@@ -12,6 +12,28 @@ let
   # This is why the rebuild must FETCH: the input is git+ssh with a read-only key, so a
   # switch deploys a committed, fetched revision rather than a local working copy.
   harness = "${enigma}/hermes";
+
+  # ── Shared skills: ONE read-only copy, built from the enigma input ────────
+  # The list is the whole decision: a skill is shared when it is listed here and
+  # then exposed to every profile through skills.external_dirs. Phase 3 of the
+  # ariadne migration starts with `ariadne` alone; the other shared d365fo skills
+  # follow in Phase 5 once the old local copies are archived.
+  #
+  # Why not copy into each profile's skills/ instead: a local copy of the same
+  # name WINS over an external one and is silently used, so a copied skill would
+  # shadow every future update of this tree. Nothing here is writable at runtime
+  # either, which is the point — the file in the store cannot drift from enigma.
+  sharedSkillNames = [ "ariadne" ];
+  sharedSkills = pkgs.runCommand "hermes-skills-shared" { } ''
+    mkdir -p $out
+    for s in ${lib.concatStringsSep " " sharedSkillNames}; do
+      if [ ! -d "${enigma}/skills/$s" ]; then
+        echo "shared skill '$s' is not in the enigma input at ${enigma}/skills/$s" >&2
+        exit 1
+      fi
+      cp -a "${enigma}/skills/$s" "$out/$s"
+    done
+  '';
 
   # ── Assembled SOUL.md, one per profile ───────────────────────────────────
   # Every profile's SOUL is hermes/personas/_shared.md + a blank line + its own
@@ -59,20 +81,26 @@ let
   # by running it, not by reading it.
   postSwitch = ./hindsight-post-switch.py;
 
-  # d365foEpoch: the store hash of the d365fo-mcp binary, used to derive
+  # ariadneEpoch: the store hash of the ariadne binary, used to derive
   # HERMES_CONFIG_EPOCH instead of hand-incrementing a counter.
   #
-  # An MCP stdio child is spawned ONCE per gateway process, so a new d365fo-mcp
-  # binary does not reach a running gateway until that gateway restarts. The
-  # epoch trick forces the restart by changing the unit env. It only works if
-  # someone remembers to bump a number — and on 2026-11-16 nobody did: one
-  # session committed a bump the working tree already carried, the commit held
-  # only flake.lock, the unit was unchanged, systemd correctly did not restart,
-  # and the gateway kept serving a four-hour-old binary. Deriving the token from
-  # the artifact removes the bookkeeping entirely: new binary, new hash, restart.
-  d365foEpoch = builtins.substring 0 8
+  # An MCP stdio child is spawned ONCE per gateway process, so a new binary does
+  # not reach a running gateway until that gateway restarts. The epoch trick
+  # forces the restart by changing the unit env. It only works if someone
+  # remembers to bump a number — and on 2026-11-16 nobody did: one session
+  # committed a bump the working tree already carried, the commit held only
+  # flake.lock, the unit was unchanged, systemd correctly did not restart, and
+  # the gateway kept serving a four-hour-old binary. Deriving the token from the
+  # artifact removes the bookkeeping entirely: new binary, new hash, restart.
+  #
+  # Renamed from d365foEpoch on 2026-12-24: the d365fo-mcp MCP server is off in
+  # both profiles that had it, so nothing spawns a child any more — but the
+  # `ariadne` CLI is installed as a normal package, and a session started before
+  # the switch still carries the pre-switch PATH. The epoch restart is what makes
+  # the new CLI visible without asking anyone to log out.
+  ariadneEpoch = builtins.substring 0 8
     (builtins.baseNameOf (builtins.unsafeDiscardStringContext
-      "${d365fo-mcp.packages.${pkgs.stdenv.hostPlatform.system}.default}"));
+      "${ariadne.packages.${pkgs.stdenv.hostPlatform.system}.default}"));
 
   # pixelAgentsEpoch: RETIRED 2026-11-19 along with the pixel-agents office.
   # Kept as a constant rather than deleted so the three epoch strings in this
@@ -336,7 +364,7 @@ let
       # only thing that makes the running dispatcher re-read it.
       # 2026-11-29: the hand counter is gone — soulEpoch is derived from the
       # SOUL.md sources, so a SOUL edit forces the restart by itself.
-      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${d365foEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}";
+      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}";
 
     }
     // lib.optionalAttrs (name == "dossier") {
@@ -357,7 +385,7 @@ let
       # actually forces the restart.
       # 2026-11-29 (later): the literal is gone — soulEpoch is derived from the
       # SOUL.md sources, so a SOUL edit now forces the restart by itself.
-      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${d365foEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}";
+      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}";
     };
     serviceConfig = {
       Type = "simple";
@@ -468,6 +496,11 @@ in
       # Focus trim only (index cost ~0.1-0.3% of context); re-enable by
       # removing a name here. Counted proof: .usage.json use_count=0,
       # view_count=0 for every entry below.
+      # Shared, Nix-built skill tree (enigma input). Local skills win on a name
+      # collision, so no profile may hold a local copy of a name in
+      # sharedSkillNames — see the Phase 3 migration note at the top of this file.
+      skills.external_dirs = [ sharedSkills ];
+
       skills.disabled = [
         "claude-design"
         "comfyui"
@@ -965,6 +998,31 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
         /var/lib/hermes/.hermes/profiles/janus/config.yaml janus --disable ponytail
     '';
 
+  # ── ariadne migration: older MCP entry off, shared skills dir on ─────────
+  # Two profile configs are CLI-owned, so Nix cannot declare these settings
+  # there; the merge only guarantees keys it writes. Both patches are surgical
+  # single-key edits and both are idempotent (a second run is a no-op), so a
+  # switch re-runs them harmlessly.
+  #
+  # 1. atlas still carries mcp_servers.d365fo from the days when the CLI wrote
+  #    it. The binary is gone from PATH, so an enabled entry means a failed
+  #    connect at every gateway start. `enabled = false` rather than a delete,
+  #    same reason as the default profile in d365fo-mcp.nix: the merge will not
+  #    carry a deletion.
+  # 2. atlas and the other worker profiles need the shared `ariadne` SKILL, and
+  #    it is installed as an external dir, never into their own skills/ — a
+  #    local copy of the same name wins over the external one and would hide
+  #    every future update to the Nix-built tree.
+  system.activationScripts.hermes-ariadne-profile-patches =
+    lib.stringAfter [ "users" "hermes-copilot-retire" ] ''
+      for p in atlas janus eris nix pandr dossier; do
+        cfg=/var/lib/hermes/.hermes/profiles/$p/config.yaml
+        [ -f "$cfg" ] || continue
+        ${pkgs.python3}/bin/python3 ${./disable-mcp-in-profile.py} "$cfg" d365fo
+        ${pkgs.python3}/bin/python3 ${./add-external-skill-dir.py} "$cfg" ${sharedSkills}
+      done
+    '';
+
   # ── proactive-gate plugin install ────────────────────────────────────────
   # Relevancy/materiality gate for cron deliveries. Same lifecycle as jev-gate:
   # the plugin dir lives in the profile state dir that the CLI owns, so the
@@ -1159,7 +1217,7 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
         # would leave the listener absent and every watcher POST refused.
         # 2026-11-29: hand counter replaced by soulEpoch, derived from the
         # SOUL.md sources — see the comment near d365foEpoch.
-        environment.HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${d365foEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}";
+        environment.HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}";
         serviceConfig.ReadWritePaths = [ "/home/smolpanda" ];
         # Cgroup memory caps (2026-11-24). Previously BOTH were infinity, which
         # is why the kernel OOM killer picked victims host-wide instead of

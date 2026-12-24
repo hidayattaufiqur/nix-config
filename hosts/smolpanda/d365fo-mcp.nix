@@ -5,6 +5,12 @@ let
   d365foIndex = "/home/smolpanda/.local/share/d365fo-mcp/index";
 in
 {
+  # ── the d365fo MCP server, now off ───────────────────────────────────────
+  # Declared with `enabled = false` rather than deleted. The config merge never
+  # deletes a key, so removing this entry from the nix tree would leave whatever
+  # the live config.yaml already carries — and a gateway would keep spawning a
+  # d365fo-mcp child. `enabled: false` is the assertion that the running config
+  # can actually be observed to make.
   environment.systemPackages = [ d365foPkg ];
 
   # Ensure index parent exists for the operator to populate; the index itself
@@ -17,5 +23,6 @@ in
   services.hermes-agent.mcpServers.d365fo = {
     command = "${d365foPkg}/bin/d365fo-mcp";
     args = [ "mcp" "--index" d365foIndex ];
+    enabled = false;
   };
 }
