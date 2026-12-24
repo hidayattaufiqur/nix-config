@@ -1277,9 +1277,13 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
       #    idempotent: once a snapshot is spent (a completed restore clears it) the
       #    first activation after that takes a fresh one, and every later activation
       #    leaves it alone.
+      #
+      #    A FAILED snapshot means there is no way back from a patch, so nothing below
+      #    runs: the failure is reported and both files stay exactly as they are.
       if ! out=$(${pkgs.util-linux}/bin/runuser -u smolpanda -- ${pySettings}/bin/python3 ${./profile-settings-snapshot.py} snapshot --pre-generation /run/hermes-rebuild/rollback-target 2>&1); then
         echo "profile-settings-snapshot: FAILED profile=$profile snapshot: $out" >&2
-      fi
+        echo "profile-settings-snapshot: $profile: nothing patched, both files left as they are" >&2
+      else
       echo "profile-settings-snapshot: $out" >&2
 
       # 1. the read-only tree as an EXTRA external_dirs entry (the CLI-owned config
@@ -1308,6 +1312,7 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
         echo "profile-settings-snapshot: FAILED profile=$profile baseline: $out" >&2
       fi
       echo "profile-settings-snapshot: $out" >&2
+      fi
       )
     '';
 

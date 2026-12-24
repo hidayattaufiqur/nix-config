@@ -157,14 +157,29 @@ def add_frc(lines: list[str], ids: list[str]) -> list[str]:
         lines[key_i] = f"{pad}free_response_channels: [{', '.join(new)}]"
         return lines
 
-    # block list: what shape do the existing entries have? A number stays a number.
+    # Only the plain block-list shape is edited here. A trailing comment or an
+    # inline empty value is not that shape, so the file is left alone and the
+    # re-read after the edit refuses the result instead of miswriting it.
+    if line.strip() != "free_response_channels:":
+        return lines
+
     kids: list[int] = []
     k = key_i + 1
-    while k < end and (not lines[k].strip() or indent_of(lines[k]) > indent_of(lines[key_i])):
-        if lines[k].strip().startswith("- "):
+    while k < end:
+        raw = lines[k]
+        if raw.strip().startswith("- ") and indent_of(raw) >= indent_of(lines[key_i]):
+            # Indentless sequence entries (`- id` at the key's own indent) are the
+            # other valid shape, so both are collected; a scalar under the same
+            # key (an inline value) would already have been refused above.
             kids.append(k)
+            k += 1
+            continue
+        if not raw.strip():
+            k += 1
+            continue
+        if indent_of(raw) <= indent_of(lines[key_i]):
+            break
         k += 1
-    numeric = any(id_is_numeric(lines[j].strip()[2:].strip("'\"")) for j in kids) if kids else True
     if kids:
         item_indent = indent_of(lines[kids[-1]])
         have = {as_id(lines[j].strip()[2:].strip("'\"")) for j in kids}
@@ -238,6 +253,13 @@ def add_prompts(lines: list[str], want: dict[str, str]) -> list[str]:
         add = [f"{pad}channel_prompts:"] + \
             [f"{pad}  {yaml_scalar(k)}: {yaml_scalar(v)}" for k, v in want.items()]
         return lines[: d_start + 1] + add + lines[d_start + 1:]
+
+    # `channel_prompts: {}` is what the CLI writes when the mapping is emptied. An
+    # inline empty mapping cannot take children under it, so it becomes the block
+    # form first (janus N3).
+    inline_head = lines[key_i].strip().split(":", 1)[1].strip()
+    if inline_head in ("{}", "{ }"):
+        lines[key_i] = f"{pad}channel_prompts:"
 
     entry_indent = " " * (indent_of(lines[key_i]) + 2)
     for k, v in want.items():
@@ -359,6 +381,9 @@ def main(argv: list[str]) -> int:
     # the config edit refused, so a failed activation left a file behind).
     if not (frc_present(doc, ids) and prompts_present(doc, prompts) and reset_present(doc, reset)):
         lines = text.splitlines()
+        # Any parse error inside the edit is reported as ONE line naming the profile
+        # and the setting, exit 1, file unchanged. A traceback can quote a channel id
+        # from the YAML error context, so it never escapes this block (janus N4).
         try:
             if not frc_present(doc, ids):
                 lines = add_frc(lines, ids)
@@ -369,6 +394,10 @@ def main(argv: list[str]) -> int:
         except LookupError as e:
             print(f"profile-settings: {profile}: setting=discord.{e}: block not found",
                   file=sys.stderr)
+            return 1
+        except Exception as e:
+            print(f"profile-settings: {profile}: setting=discord/session_reset: edit "
+                  f"parse failed ({type(e).__name__}) — file left unchanged", file=sys.stderr)
             return 1
         new_text = "\n".join(lines) + "\n"
         try:

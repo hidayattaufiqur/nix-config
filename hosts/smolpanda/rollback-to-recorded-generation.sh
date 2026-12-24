@@ -178,7 +178,7 @@ if [ -f "$SETTINGS_UNDO" ] && [ -s "$SETTINGS_PRE_GEN_FILE" ]; then
       say "profile settings restored"
     else
       say "profile settings restore FAILED — the profile keeps the new settings on the old generation"
-      notify "$(operator_mentions) **rollback: profile settings NOT restored** — run \\`/run/current-system/sw/bin/python3 $SETTINGS_UNDO restore\\` by hand after this."
+      notify "$(operator_mentions) **rollback: profile settings NOT restored** — run \`/run/current-system/sw/bin/python3 $SETTINGS_UNDO restore\` by hand after this."
     fi
   else
     say "profile settings snapshot belongs to generation $("$COREUTILS/basename" "$SETTINGS_PRE_GEN"), not $TARGET — skipping"
