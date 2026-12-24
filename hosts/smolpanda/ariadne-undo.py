@@ -20,12 +20,16 @@ stdlib-only and works on the system python3:
 
   /run/current-system/sw/bin/python3 /home/smolpanda/.hermes/ariadne-pre-switch/ariadne-undo.py restore
 
-  snapshot   before the trigger: copy every file the switch touches, owner-only
+  snapshot   before the switch: copy every file the switch touches, owner-only
              (0700 dir, 0600 files), record sha256, and drop a copy of this
-             script beside it. Never prints file contents.
+             script beside it. Never prints file contents. A NO-OP once
+             `after.sha256` exists: activation runs on EVERY switch and EVERY
+             boot, and a second snapshot would overwrite the originals with the
+             already-patched files (and `restore` would then revert nothing).
   mark       right AFTER the switch: record the then-current hashes as the
              post-switch baseline, so `verify` can tell "the switch changed this"
-             from "something else changed this later".
+             from "something else changed this later". Also a no-op when the
+             baseline already exists — the second activation must not move it.
   restore    put every snapshot file back and move the archived skill out of
              `.archive/` again. Skips a file whose contents match neither the
              snapshot nor the post-switch baseline (i.e. edited by another cause
@@ -117,6 +121,14 @@ def write_manifest(name: str, m: dict[str, str]) -> None:
 
 
 def snapshot() -> int:
+    # Activation runs this on every switch AND every boot. Once a switch has
+    # consumed the snapshot (`mark` wrote after.sha256), the live files are the
+    # PATCHED ones — snapshotting them again would replace the originals and
+    # empty `archived.txt`, and `restore` would then correctly revert nothing.
+    # Only `restore` clears the baseline, so the next attempt snapshots fresh.
+    if (SNAP / "after.sha256").exists():
+        print(f"snapshot: {SNAP / 'after.sha256'} exists — snapshot already consumed, left alone")
+        return 0
     SNAP.mkdir(parents=True, exist_ok=True)
     SNAP.chmod(0o700)
     man: dict[str, str] = {}
@@ -150,16 +162,15 @@ def snapshot() -> int:
     marks = [d for d in SKILL_ARCHIVE_DIRS if (HERMES / d).exists()]
     (SNAP / "archived.txt").write_text("\n".join(marks) + "\n", encoding="utf-8")
     (SNAP / "archived.txt").chmod(0o600)
-    # A stale post-switch baseline from an earlier snapshot would make `verify`
-    # lie, so it goes with the snapshot it belonged to.
-    if (SNAP / "after.sha256").exists():
-        (SNAP / "after.sha256").unlink()
     print(f"snapshot: {len(man)} files saved under {SNAP} (0700, contents not printed); "
           f"undo script copied to {self_dst}")
     return 0
 
 
 def mark() -> int:
+    if (SNAP / "after.sha256").exists():
+        print(f"mark: {SNAP / 'after.sha256'} already recorded — left alone")
+        return 0
     man = {}
     for label, live, _ in targets():
         if not live.exists():
@@ -230,6 +241,15 @@ def restore() -> int:
             print(f"restore: {live} moved back out of .archive")
             n += 1
     print(f"restore: {n} change(s) reverted, {skipped} skipped")
+    if skipped == 0:
+        # Completed restore: drop the post-switch baseline so the NEXT switch
+        # (or boot) takes a fresh snapshot instead of sitting on this one.
+        after = SNAP / "after.sha256"
+        if after.exists():
+            after.unlink()
+            print(f"restore: post-switch baseline cleared ({after.name}); next activation may snapshot again")
+    else:
+        print("restore: baseline KEPT — re-run restore (or --force) for the skipped file(s) first")
     return 0
 
 
