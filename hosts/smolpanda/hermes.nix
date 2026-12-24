@@ -161,6 +161,11 @@ let
   dossierVisionEpoch = builtins.substring 0 8 (builtins.hashString "sha256"
     (builtins.readFile ./dossier-vision.py));
 
+  # learningPauseEpoch: same reason again. A running gateway keeps learning until it
+  # restarts, because skills.* is read once per agent start.
+  learningPauseEpoch = builtins.substring 0 8 (builtins.hashString "sha256"
+    (builtins.readFile ./pause-learning.py));
+
   # NO epoch for the janus plugin pin, deliberately. Every other derived token in this
   # file exists because a long-lived gateway process caches a file that activation
   # rewrites. janus has no gateway unit: the gate hook runs `hermes --profile janus` per
@@ -396,7 +401,7 @@ let
       # only thing that makes the running dispatcher re-read it.
       # 2026-11-29: the hand counter is gone — soulEpoch is derived from the
       # SOUL.md sources, so a SOUL edit forces the restart by itself.
-      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}";
+      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}-${learningPauseEpoch}";
 
     }
     // lib.optionalAttrs (name == "dossier") {
@@ -423,7 +428,7 @@ let
       # so without this token the file would be rewritten and the running gateway
       # would keep the retired vision model forever. Only dossier carries it: no
       # other profile's config.yaml is touched by that patcher.
-      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}-${dossierVisionEpoch}";
+      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}-${dossierVisionEpoch}-${learningPauseEpoch}";
     };
     serviceConfig = {
       Type = "simple";
@@ -551,6 +556,12 @@ in
         "songwriting-and-ai-music"
         "touchdesigner-mcp"
       ];
+      # Self-learning paused 2026-12-24: 2,871 of 3,061 skill edits came from the
+      # background review, and 51 of the 88 skills it wrote were opened in at most two
+      # sessions. 0 stops the review; write_approval stages any other skill edit for
+      # `/skills pending`. Workers get the same two keys from pause-learning.py.
+      skills.creation_nudge_interval = 0;
+      skills.write_approval = true;
       # Clarify (Discord interactive input) window: user decision 2026-08-16.
       # 15 min to answer (900s), 5 min warning nudge (300s), then the agent
       # proceeds with the recommended default instead of hanging for an hour.
@@ -1171,6 +1182,15 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
       )
     '';
 
+  # ── self-learning paused in the worker profiles ──────────────────────────
+  # `settings` above only reaches the default profile. Chained after the last writers
+  # of these files, so two never race one config.yaml.
+  system.activationScripts.hermes-pause-learning =
+    lib.stringAfter [ "users" "hermes-janus-plugin-pin" "hermes-dossier-vision" ] ''
+      ${pkgs.python3}/bin/python3 ${./pause-learning.py} \
+        /var/lib/hermes/.hermes/profiles/{atlas,dossier,eris,janus,nix,pandr}/config.yaml
+    '';
+
   # ── proactive-gate plugin install ────────────────────────────────────────
   # Relevancy/materiality gate for cron deliveries. Same lifecycle as jev-gate:
   # the plugin dir lives in the profile state dir that the CLI owns, so the
@@ -1365,7 +1385,7 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
         # would leave the listener absent and every watcher POST refused.
         # 2026-11-29: hand counter replaced by soulEpoch, derived from the
         # SOUL.md sources — see the comment near d365foEpoch.
-        environment.HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}";
+        environment.HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}-${learningPauseEpoch}";
         serviceConfig.ReadWritePaths = [ "/home/smolpanda" ];
         # Cgroup memory caps (2026-11-24). Previously BOTH were infinity, which
         # is why the kernel OOM killer picked victims host-wide instead of
