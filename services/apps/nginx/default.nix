@@ -14,9 +14,13 @@
       "hidayattaufiqur.dev" = {
         forceSSL = true;
         enableACME = true;
-        locations."/" = {
-          proxyPass = "http://localhost:1977";
-        };
+        root = "/var/lib/nginx/hidayattaufiqur.dev";
+        locations."/".tryFiles = "$uri $uri/ =404";
+        locations."/_astro/".extraConfig = "expires 1y;";
+        extraConfig = ''
+          absolute_redirect off;
+          error_page 404 /404.html;
+        '';
       };
 
       # MC vhosts (mc/mcadmin/mcapi) removed 2026-08-08 with MC stack disable.
