@@ -767,6 +767,69 @@ def ariadne_version_ok(shared_dir: str = SHARED_SKILLS_DIR) -> tuple[bool, str]:
     return True, f"ariadne skill pins {pinned} = installed CLI {installed}"
 
 
+def command_rules_ok(profiles: tuple[str, ...] = ("default", "atlas", "dossier")) -> tuple[bool, str]:
+    """The installed jev-gate plugin makes its decisions with fixed rules.
+
+    Three facts, read from the FILE THE GATEWAY LOADS (not the flake source):
+      * the plugin file imports no network module (no urllib/requests/socket);
+      * a harmless command is allowed;
+      * `git push --force` is blocked.
+
+    Why the installed file: activation copies the plugin from the store on every
+    switch, so an old file left in place (a failed install, a profile reset) would
+    still gate the gateway. Checking the store copy would pass while the gateway
+    keeps the old behaviour. The hook is called with the exact args shape Hermes
+    passes a pre_tool_call plugin hook.
+    """
+    problems: list[str] = []
+    for prof in profiles:
+        plugin = (PROFILES_DIR / "plugins" / "jev-gate" if prof == "default"
+                  else PROFILES_DIR / "profiles" / prof / "plugins" / "jev-gate")
+        path = plugin / "__init__.py"
+        if not path.is_file():
+            problems.append(f"{prof}: {path} missing")
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for mod in ("urllib", "requests", "socket", "httpx"):
+            if re.search(rf"^\s*(?:import|from)\s+{mod}\b", text, re.M):
+                problems.append(f"{prof}: installed plugin imports {mod} (a network call is not allowed)")
+        code = (
+            "import importlib.util, json, sys\n"
+            "spec = importlib.util.spec_from_file_location('g', sys.argv[1])\n"
+            "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+            "if not hasattr(m, '_hook'):\n"
+            "    print(json.dumps({'error': 'no _hook entry point'})); sys.exit(0)\n"
+            "allow = m._hook(tool_name='terminal', args={'command': 'git status --short'})\n"
+            "block = m._hook(tool_name='terminal', args={'command': 'git push --force origin main'})\n"
+            "print(json.dumps({'allow': allow, 'block': block}))\n"
+        )
+        try:
+            r = subprocess.run(["/run/current-system/sw/bin/python3", "-c", code, str(path)],
+                               capture_output=True, text=True, timeout=60)
+        except Exception as e:  # noqa: BLE001
+            problems.append(f"{prof}: probe could not run: {type(e).__name__}")
+            continue
+        if r.returncode != 0:
+            problems.append(f"{prof}: probe exited {r.returncode}: {(r.stderr or r.stdout).strip()[:160]}")
+            continue
+        try:
+            import json as _json
+            got = _json.loads((r.stdout or "").strip().splitlines()[-1])
+        except Exception:  # noqa: BLE001
+            problems.append(f"{prof}: probe output unreadable: {(r.stdout or '')[:120]}")
+            continue
+        if got.get("error"):
+            problems.append(f"{prof}: {got['error']} (an old gate file is still installed)")
+            continue
+        if got.get("allow") is not None:
+            problems.append(f"{prof}: a harmless command was blocked: {str(got.get('allow'))[:160]}")
+        blk = got.get("block")
+        if not (isinstance(blk, dict) and blk.get("action") == "block"):
+            problems.append(f"{prof}: `git push --force` was not blocked")
+    return (not problems), ("; ".join(problems) if problems
+                            else "all three installed plugins: no network import, harmless allowed, force push blocked")
+
+
 def profile_skills_single_profile(skills_dir: str, owner: str) -> tuple[bool, str]:
     """The extra skills dir belongs to ONE profile and no other config names it.
 
@@ -942,6 +1005,11 @@ def main() -> int:
         log(f"ariadne profile config check FAILED: {detail}")
         return disarm_rollback(f"ariadne profile config: {detail}")
     log(f"ariadne profile config check passed: {detail}")
+    ok, detail = command_rules_ok()
+    if not ok:
+        log(f"command rules check FAILED: {detail}")
+        return disarm_rollback(f"command rules: {detail}")
+    log(f"command rules check passed: {detail}")
     # The shared D365FO tree: read the real config and the real folder. Three ways it
     # fails, each one a thing a working switch must never allow:
     #   - default/atlas does not list the nine skills (config or folder)
@@ -1011,6 +1079,11 @@ def main() -> int:
             log(f"dispatcher owner check FAILED: {detail}")
             return disarm_rollback(f"dispatcher owner: {detail}")
         log(f"dispatcher owner check passed: {detail}")
+        ok, detail = command_rules_ok()
+        if not ok:
+            log(f"command rules check FAILED: {detail}")
+            return disarm_rollback(f"command rules: {detail}")
+        log(f"command rules check passed: {detail}")
         cancel_timer(write_healthy_marker=True, why="post-check passed (no restart needed)")
         return 0
     url, src = resolved_url("default")

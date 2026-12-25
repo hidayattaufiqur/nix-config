@@ -261,6 +261,16 @@ let
     (builtins.readFile ./dispatch-gate/__init__.py
      + builtins.readFile ./dispatch-gate/plugin.yaml));
 
+  # jevGateEpoch: hash of the jev-gate plugin source, for the same reason as
+  # dispatchGateEpoch. Plugins load ONCE per gateway process, and the plugin dir
+  # is installed by the activation script, which runs AFTER restartTriggers has
+  # hashed the dir — so a plugin edit would rewrite the installed files and
+  # leave every running gateway on the old code forever. Derived, never a hand
+  # counter: edit the plugin, the epoch changes, the three units restart.
+  jevGateEpoch = builtins.substring 0 8 (builtins.hashString "sha256"
+    (builtins.readFile ./jev-gate/__init__.py
+     + builtins.readFile ./jev-gate/plugin.yaml));
+
   # The board dispatcher runs in the MAIN gateway only (2026-12-25). Hermes
   # stops the dispatcher watcher at once when HERMES_KANBAN_DISPATCH_IN_GATEWAY
   # is false-y, before it looks at the dispatcher lock — so a worker gateway
@@ -552,7 +562,7 @@ let
       # D365FO skill tree through a NEW external_dirs entry, written by activation
       # after restartTriggers hashes config.yaml, so the epoch is the only thing that
       # makes the running gateway re-read the skill index and see the nine skills.
-      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${sharedD365foSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}-${workerVisionEpoch}-${learningPauseEpoch}";
+      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${sharedD365foSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}-${workerVisionEpoch}-${learningPauseEpoch}-${jevGateEpoch}";
 
     }
     // lib.optionalAttrs (name == "dossier") {
@@ -584,7 +594,7 @@ let
       # Per-profile skills tree for this profile ONLY (see profileSkillsTree): the
       # entry is handed to no other profile, and the shared dir stays untouched.
       # (the extra external_dirs entry is applied by the activation patcher below)
-      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}-${workerVisionEpoch}-${learningPauseEpoch}-${profileSkillsEpoch}-${profileSettingsEpoch}";
+      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}-${workerVisionEpoch}-${learningPauseEpoch}-${jevGateEpoch}-${profileSkillsEpoch}-${profileSettingsEpoch}";
     };
     serviceConfig = {
       Type = "simple";
@@ -740,9 +750,9 @@ in
       approvals = {
         # OFF per user decision 2026-10-22: no more approval cards (they
         # arrive on Discord without a ping and fail closed at the timeout,
-        # stalling the turn). The safety net is the JEV GATE PLUGIN
-        # (plugins/jev-gate) - jev_evaluate decides per command whether the
-        # call is safe, and blocks it when it is not.
+        # stalling the turn). The safety net is the jev-gate PLUGIN
+        # (plugins/jev-gate) - fixed rules decide per command (dangerous
+        # delete, secret file, force push), with no network and no model.
         mode = "off";
         # Kept for the plugin's own escalation path and for any surface that
         # still uses the human gate.
@@ -814,9 +824,10 @@ in
         "systemd-run --user --scope *"
       ];
 
-      # jev-gate plugin: the approval gate that replaced the human card
-      # (approvals.mode: off). Plugins are opt-in via plugins.enabled; the
-      # plugin dir itself lives in the profile state dir (CLI-managed, like
+      # jev-gate plugin: fixed-rule gate for terminal and execute_code
+      # (approvals.mode: off). Named for the model it used to call; it now
+      # decides with fixed rules only. Plugins are opt-in via plugins.enabled;
+      # the plugin dir itself lives in the profile state dir (CLI-managed, like
       # ponytail) and is NOT flake-owned.
       #
       # proactive-gate plugin: relevancy/materiality gate for cron deliveries
@@ -1118,7 +1129,7 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
   '';
 
   # ── jev-gate plugin install ──────────────────────────────────────────────
-  # The approval gate that replaced the human card (approvals.mode: off).
+  # The fixed-rule gate that replaced the human card (approvals.mode: off).
   # Plugins live in the profile's state dir, which the CLI owns, so the flake
   # copies the source in on every switch. Without this, settings.plugins.enabled
   # = [ "jev-gate" ] would point at a missing dir after a profile reset.
@@ -1685,7 +1696,7 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
         # shared D365FO skill tree through the second external_dirs entry written by
         # activation (after restartTriggers hashes config.yaml), so the epoch is what
         # makes the running gateway re-read the index and see the nine skills.
-        environment.HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${sharedD365foSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}-${learningPauseEpoch}-${kanbanDispatchOwnerEpoch}";
+        environment.HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${sharedD365foSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}-${learningPauseEpoch}-${kanbanDispatchOwnerEpoch}-${jevGateEpoch}";
         serviceConfig.ReadWritePaths = [ "/home/smolpanda" ];
         # Cgroup memory caps (2026-11-24). Previously BOTH were infinity, which
         # is why the kernel OOM killer picked victims host-wide instead of
