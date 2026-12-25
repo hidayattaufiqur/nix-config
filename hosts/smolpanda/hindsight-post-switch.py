@@ -849,15 +849,20 @@ def main() -> int:
     #   - default/atlas does not list the nine skills (config or folder)
     #   - ANY profile still holds a local copy with a shared name (local wins silently)
     #   - a profile other than the two names the tree
-    if d3["dir"] and d3["names"]:
-        ok, detail = shared_d365fo_skills_ok(d3["names"], d3["dir"],
-                                            archive_extra=d3["archive_names"])
-        if not ok:
-            log(f"shared D365FO skills check FAILED: {detail}")
-            return disarm_rollback(f"shared D365FO skills: {detail}")
-        log(f"shared D365FO skills check passed: {detail}")
-    else:
-        log("shared D365FO skills check SKIPPED: no --d365fo-skills-dir/names passed by the unit")
+    #
+    # The arguments themselves are a failure, not a skip: if the unit loses
+    # --d365fo-skills-dir or --d365fo-skill-names (a broken line continuation is
+    # exactly how that happened before), an unchecked tree must not pass in
+    # silence. Same treatment as a failed lookup: log FAILED, timer stays armed.
+    if not (d3["dir"] and d3["names"]):
+        log("shared D365FO skills check FAILED: no --d365fo-skills-dir/names passed by the unit")
+        return disarm_rollback("shared D365FO skills: no --d365fo-skills-dir/names passed by the unit")
+    ok, detail = shared_d365fo_skills_ok(d3["names"], d3["dir"],
+                                        archive_extra=d3["archive_names"])
+    if not ok:
+        log(f"shared D365FO skills check FAILED: {detail}")
+        return disarm_rollback(f"shared D365FO skills: {detail}")
+    log(f"shared D365FO skills check passed: {detail}")
     ok, detail = ariadne_version_ok(d3["shared_dir"])
     if not ok:
         log(f"ariadne version check FAILED: {detail}")

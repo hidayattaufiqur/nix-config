@@ -100,11 +100,6 @@ let
   # moving.
   sharedD365foSkillsPath = "/etc/hermes/shared-skills-d365fo";
 
-  # Which profiles get the D365FO tree. Only these two, by name. The activation and
-  # the post-switch check both read this list, so a profile cannot be patched but
-  # unchecked, or checked but not patched.
-  d365foSharedProfiles = [ "default" "atlas" ];
-
   # sharedSkillsEpoch: hash of the shared skills tree, so a new version of a skill
   # restarts the gateways the same way a new binary or SOUL does. A gateway reads
   # the skill index at session start; without this, an updated skill would only
@@ -114,7 +109,7 @@ let
 
   # sharedD365foSkillsEpoch: its own epoch part, for the same reason, and only the
   # units of the two profiles that get this tree carry it (atlas's gateway and the
-  # default gateway). A profile that is not in d365foSharedProfiles must NOT have
+  # default gateway). A profile that does not get this tree must NOT have
   # this in its epoch: its unit would restart for a tree it never reads.
   sharedD365foSkillsEpoch = builtins.substring 0 8
     (builtins.baseNameOf (builtins.unsafeDiscardStringContext "${sharedD365foSkills}"));
@@ -1968,10 +1963,10 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
               --settings-script ${./profile-settings-check.py} \
               --settings-json ${profileSettingsFile "dossier"} \
               --settings-gateway ${profileGatewayFile "dossier"} \
-              --settings-skills-dir ${profileSkillsPath "dossier"}
-              --d365fo-skills-dir ${sharedD365foSkillsPath}
-              --d365fo-skill-names "${lib.concatStringsSep " " sharedD365foSkillNames}"
-              --d365fo-archive-names "d365-fo-developer"
+              --settings-skills-dir ${profileSkillsPath "dossier"} \
+              --d365fo-skills-dir ${sharedD365foSkillsPath} \
+              --d365fo-skill-names "${lib.concatStringsSep " " sharedD365foSkillNames}" \
+              --d365fo-archive-names "d365-fo-developer" \
               --shared-skills-dir ${sharedSkillsPath}
           ''}";
 
