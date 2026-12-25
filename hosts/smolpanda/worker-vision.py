@@ -3,9 +3,13 @@
 
 The default profile gets `auxiliary.vision` from Nix (`services.hermes-agent.settings`
 -> `auxiliary.vision = auxVision`), but a worker's `config.yaml` is CLI-owned: the
-merge never touches it, so the whole crew kept a pin the default profile had already
-moved off. Dossier was still on a retired CommandCode model and every `vision_analyze`
-call returned 403.
+merge never touches it, so every worker kept whichever pin its own file was last
+written with — and the crew drifted apart. One profile was still on a retired
+CommandCode model and every `vision_analyze` call returned 403; the others were on
+older pins that no longer match the shared value.
+
+The activation snippet runs this once per worker profile, naming the profile in
+every message so a failure says which file was left on an old pin.
 
 Targeted TEXT edit, not a yaml round-trip — same reason as retire-copilot.py,
 pin-plugins.py and add-external-skill-dir.py: a round-trip reorders every key and
@@ -62,19 +66,19 @@ def main(argv: list[str]) -> int:
         return 2
     path, profile, provider, model = Path(argv[1]), argv[2], argv[3], argv[4]
     if not path.exists():
-        print(f"dossier-vision: {profile}: {path} missing — cannot set {TOP}.{SUB}", file=sys.stderr)
+        print(f"worker-vision: {profile}: {path} missing — cannot set {TOP}.{SUB}", file=sys.stderr)
         return 1
 
     lines = path.read_text(encoding="utf-8").splitlines()
     top = find_block(lines, TOP, 0)
     if top is None:
-        print(f"dossier-vision: {profile}: no top-level `{TOP}:` block in {path} — refusing "
+        print(f"worker-vision: {profile}: no top-level `{TOP}:` block in {path} — refusing "
               f"to append one blind", file=sys.stderr)
         return 1
     t_start, t_end = top
     sub = find_block(lines[t_start:t_end], SUB, indent_of(lines[t_start]) + 2)
     if sub is None:
-        print(f"dossier-vision: {profile}: no `{TOP}.{SUB}` block in {path} — refusing to "
+        print(f"worker-vision: {profile}: no `{TOP}.{SUB}` block in {path} — refusing to "
               f"add one blind", file=sys.stderr)
         return 1
     # Sub-block indices are relative to the slice.
@@ -92,19 +96,19 @@ def main(argv: list[str]) -> int:
             got_m, idx_m = stripped.split(":", 1)[1].strip().strip("'\""), j
 
     if (got_p, got_m) == (provider, model):
-        print(f"dossier-vision: {profile} already set ({TOP}.{SUB} -> {provider}/{model}) — unchanged")
+        print(f"worker-vision: {profile} already set ({TOP}.{SUB} -> {provider}/{model}) — unchanged")
         return 0
 
     if not provider or not model:
-        print(f"dossier-vision: {profile}: provider and model must both be given",
+        print(f"worker-vision: {profile}: provider and model must both be given",
               file=sys.stderr)
         return 2
     if idx_p is None:
-        print(f"dossier-vision: {profile}: `{TOP}.{SUB}` block has no `provider:` line — "
+        print(f"worker-vision: {profile}: `{TOP}.{SUB}` block has no `provider:` line — "
               f"refusing to guess where it belongs", file=sys.stderr)
         return 1
     if idx_m is None:
-        print(f"dossier-vision: {profile}: `{TOP}.{SUB}` block has no `model:` line — "
+        print(f"worker-vision: {profile}: `{TOP}.{SUB}` block has no `model:` line — "
               f"refusing to guess where it belongs", file=sys.stderr)
         return 1
 
@@ -121,18 +125,18 @@ def main(argv: list[str]) -> int:
     top2 = find_block(check, TOP, 0)
     sub2 = find_block(check[top2[0]:top2[1]], SUB, indent_of(check[top2[0]]) + 2) if top2 else None
     if top2 is None or sub2 is None:
-        print(f"dossier-vision: {profile}: wrote {path} but the {TOP}.{SUB} block is gone — "
+        print(f"worker-vision: {profile}: wrote {path} but the {TOP}.{SUB} block is gone — "
               f"FAILED", file=sys.stderr)
         return 1
     block2 = check[top2[0] + sub2[0]:top2[0] + sub2[1]]
     found = {l.strip().split(":", 1)[0]: l.strip().split(":", 1)[1].strip() for l in block2
              if l.strip().startswith(("provider:", "model:"))}
     if found.get("provider") != provider or found.get("model") != model:
-        print(f"dossier-vision: {profile}: wrote {path} but read-back shows "
+        print(f"worker-vision: {profile}: wrote {path} but read-back shows "
               f"provider={found.get('provider')} model={found.get('model')} — FAILED", file=sys.stderr)
         return 1
 
-    print(f"dossier-vision: {profile}: {TOP}.{SUB} set to {provider}/{model} "
+    print(f"worker-vision: {profile}: {TOP}.{SUB} set to {provider}/{model} "
           f"(was {got_p}/{got_m})")
     return 0
 

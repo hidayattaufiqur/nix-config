@@ -157,54 +157,70 @@ def config_json_absent(profile: str) -> tuple[bool, str]:
     return (not found), ("absent" if not found else "PRESENT: " + ", ".join(found))
 
 
-def dossier_vision_ok(expect_provider: str, expect_model: str) -> tuple[bool, str]:
-    """Read dossier's REAL config.yaml and check the vision pin the switch set.
+def worker_vision_ok(expect_provider: str, expect_model: str) -> tuple[bool, str]:
+    """Read each worker's REAL config.yaml and check the vision pin the switch set.
 
     Why a real read: the activation patcher that sets `auxiliary.vision` can fail
     without killing the switch, so its own exit code proves nothing. Reading the
     file the gateway will load is the assertion that cannot be faked.
 
+    Every worker profile is checked, and every wrong one is NAMED in the detail, so
+    a single bad file cannot hide behind five good ones. The default profile is not
+    checked here: Nix generates its config.yaml from `auxVision` directly.
+
     Deliberately not `import yaml` (this script runs on the system python3 which has
     no PyYAML — see operator_mentions): `auxiliary.vision` is two scalar keys under a
     fixed indentation, which a line scan reads exactly.
     """
-    cfg = PROFILES_DIR / "profiles" / "dossier" / "config.yaml"
-    if not cfg.exists():
-        return False, "dossier: config.yaml missing"
-    lines = cfg.read_text(encoding="utf-8").splitlines()
-    top = None
-    for i, line in enumerate(lines):
-        if line.rstrip() == "auxiliary:":
-            top = i
-            break
-    if top is None:
-        return False, "dossier: no top-level auxiliary: block"
-    vision = None
-    for i in range(top + 1, len(lines)):
-        raw = lines[i]
-        if raw.strip() and (len(raw) - len(raw.lstrip(" "))) <= 0:
-            break
-        if raw.rstrip() == "  vision:":
-            vision = i
-            break
-    if vision is None:
-        return False, "dossier: no auxiliary.vision block"
-    got: dict[str, str] = {}
-    for line in lines[vision + 1:]:
-        if not line.strip() or line.strip().startswith("#"):
+    profiles = ["atlas", "dossier", "eris", "janus", "nix", "pandr"]
+    problems: list[str] = []
+    ok_ones: list[str] = []
+    for prof in profiles:
+        cfg = PROFILES_DIR / "profiles" / prof / "config.yaml"
+        if not cfg.exists():
+            problems.append(f"{prof}: config.yaml missing")
             continue
-        if len(line) - len(line.lstrip(" ")) <= 2:
-            break
-        stripped = line.strip()
-        if stripped.startswith("provider:"):
-            got["provider"] = stripped.split(":", 1)[1].strip().strip("'\"")
-        elif stripped.startswith("model:"):
-            got["model"] = stripped.split(":", 1)[1].strip().strip("'\"")
-    if got.get("provider") != expect_provider or got.get("model") != expect_model:
-        return False, (f"dossier: auxiliary.vision reads "
-                       f"{got.get('provider')}/{got.get('model')}, expected "
-                       f"{expect_provider}/{expect_model}")
-    return True, f"dossier: auxiliary.vision = {expect_provider}/{expect_model}"
+        lines = cfg.read_text(encoding="utf-8").splitlines()
+        top = None
+        for i, line in enumerate(lines):
+            if line.rstrip() == "auxiliary:":
+                top = i
+                break
+        if top is None:
+            problems.append(f"{prof}: no top-level auxiliary: block")
+            continue
+        vision = None
+        for i in range(top + 1, len(lines)):
+            raw = lines[i]
+            if raw.strip() and (len(raw) - len(raw.lstrip(" "))) <= 0:
+                break
+            if raw.rstrip() == "  vision:":
+                vision = i
+                break
+        if vision is None:
+            problems.append(f"{prof}: no auxiliary.vision block")
+            continue
+        got: dict[str, str] = {}
+        for line in lines[vision + 1:]:
+            if not line.strip() or line.strip().startswith("#"):
+                continue
+            if len(line) - len(line.lstrip(" ")) <= 2:
+                break
+            stripped = line.strip()
+            if stripped.startswith("provider:"):
+                got["provider"] = stripped.split(":", 1)[1].strip().strip("'\"")
+            elif stripped.startswith("model:"):
+                got["model"] = stripped.split(":", 1)[1].strip().strip("'\"")
+        if got.get("provider") != expect_provider or got.get("model") != expect_model:
+            problems.append(
+                f"{prof}: auxiliary.vision reads {got.get('provider')}/{got.get('model')}, "
+                f"expected {expect_provider}/{expect_model}")
+            continue
+        ok_ones.append(prof)
+    if problems:
+        return False, "; ".join(problems)
+    return True, (f"auxiliary.vision = {expect_provider}/{expect_model} in all "
+                  f"{len(ok_ones)} worker profiles ({', '.join(ok_ones)})")
 
 
 def ariadne_config_ok() -> tuple[bool, str]:
@@ -624,9 +640,9 @@ def parse_args() -> tuple[str, str, str, str, dict]:
                     help="the api_url from the Nix option; compared against the "
                          "value the provider actually resolves")
     ap.add_argument("--expect-vision-provider", default="",
-                    help="auxVision.provider from Nix, the value dossier must carry")
+                    help="auxVision.provider from Nix, the value every worker profile must carry")
     ap.add_argument("--expect-vision-model", default="",
-                    help="auxVision.model from Nix, the value dossier must carry")
+                    help="auxVision.model from Nix, the value every worker profile must carry")
     ap.add_argument("--settings-profile", default="",
                     help="profile whose settings JSON must be on its real files")
     ap.add_argument("--settings-python", default="",
@@ -658,13 +674,13 @@ def main() -> int:
         return disarm_rollback(f"ariadne profile config: {detail}")
     log(f"ariadne profile config check passed: {detail}")
     if expect_vp and expect_vm:
-        ok, detail = dossier_vision_ok(expect_vp, expect_vm)
+        ok, detail = worker_vision_ok(expect_vp, expect_vm)
         if not ok:
-            log(f"dossier vision check FAILED: {detail}")
-            return disarm_rollback(f"dossier auxiliary.vision: {detail}")
-        log(f"dossier vision check passed: {detail}")
+            log(f"worker vision check FAILED: {detail}")
+            return disarm_rollback(f"worker auxiliary.vision: {detail}")
+        log(f"worker vision check passed: {detail}")
     else:
-        log("dossier vision check SKIPPED: no auxVision passed by the unit")
+        log("worker vision check SKIPPED: no auxVision passed by the unit")
     if ps["profile"]:
         ok, detail = profile_skills_single_profile(ps["skills_dir"], ps["profile"])
         if not ok:

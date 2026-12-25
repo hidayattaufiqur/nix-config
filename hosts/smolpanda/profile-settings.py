@@ -4,7 +4,7 @@
 A worker profile's `config.yaml` is CLI-owned, so Nix cannot declare it: the merge
 never writes it. The values to add live as JSON next to the harness source (one file
 per profile, in the enigma input), and this script puts them into that profile's
-copy. Same shape as `dossier-vision.py` / `add-external-skill-dir.py`: a TEXT edit,
+copy. Same shape as `worker-vision.py` / `add-external-skill-dir.py`: a TEXT edit,
 not a yaml round-trip, because a round-trip reorders every key and produces a diff
 nobody can review.
 

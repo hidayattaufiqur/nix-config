@@ -207,16 +207,16 @@ let
   copilotRetireEpoch = builtins.substring 0 8 (builtins.hashString "sha256"
     (builtins.readFile ./retire-copilot.py));
 
-  # dossierVisionEpoch: hash of the patcher that sets dossier's vision pin, for the
-  # same reason as the others. `auxiliary.vision` in dossier/config.yaml is written
-  # by the activation script AFTER restartTriggers hashes that file, and the pin
-  # itself does NOT move when this change ships (the value is the same one the
-  # default profile already carries) — so the epoch has to carry the PATCHER, not
-  # the settings, or the switch would rewrite config.yaml and leave the running
-  # gateway on the retired model forever. Derived, never hand-bumped: edit the
-  # script, the epoch changes, the gateway restarts.
-  dossierVisionEpoch = builtins.substring 0 8 (builtins.hashString "sha256"
-    (builtins.readFile ./dossier-vision.py));
+  # workerVisionEpoch: hash of the patcher that sets the worker vision pin, for the
+  # same reason as the others. `auxiliary.vision` in the worker profiles' config.yaml
+  # files is written by the activation script AFTER restartTriggers hashes those
+  # files, and for a profile whose pin does NOT move the settings hash would not
+  # change either — so the epoch has to carry the PATCHER, not the settings, or the
+  # switch would rewrite config.yaml and leave a running gateway on the old model
+  # forever. Derived, never hand-bumped: edit the script, the epoch changes, the
+  # gateway restarts.
+  workerVisionEpoch = builtins.substring 0 8 (builtins.hashString "sha256"
+    (builtins.readFile ./worker-vision.py));
 
   # learningPauseEpoch: same reason again. A running gateway keeps learning until it
   # restarts, because skills.* is read once per agent start.
@@ -458,7 +458,12 @@ let
       # only thing that makes the running dispatcher re-read it.
       # 2026-11-29: the hand counter is gone — soulEpoch is derived from the
       # SOUL.md sources, so a SOUL edit forces the restart by itself.
-      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}-${learningPauseEpoch}";
+      # 2026-12-25: carries workerVisionEpoch. `auxiliary.vision` in this profile's
+      # config.yaml is now set by the worker vision patcher, and the shared value
+      # does NOT move when this change ships (it is already what the default
+      # profile and dossier carry), so without this token the file would be
+      # rewritten and the running gateway would keep its old vision pin forever.
+      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}-${workerVisionEpoch}-${learningPauseEpoch}";
 
     }
     // lib.optionalAttrs (name == "dossier") {
@@ -479,16 +484,16 @@ let
       # actually forces the restart.
       # 2026-11-29 (later): the literal is gone — soulEpoch is derived from the
       # SOUL.md sources, so a SOUL edit now forces the restart by itself.
-      # 2026-12-24: carries dossierVisionEpoch. `auxiliary.vision` in this profile's
-      # config.yaml is set by an activation patcher, and the pin does not move when
-      # the patcher first ships (it is the value the default profile already has),
-      # so without this token the file would be rewritten and the running gateway
-      # would keep the retired vision model forever. Only dossier carries it: no
-      # other profile's config.yaml is touched by that patcher.
+      # 2026-12-24: carries the worker vision patcher token. `auxiliary.vision` in
+      # this profile's config.yaml is set by an activation patcher, and the pin does
+      # not move when the patcher first ships (it is the value the default profile
+      # already has), so without this token the file would be rewritten and the
+      # running gateway would keep the retired vision model forever. Every worker
+      # profile whose config.yaml that patcher writes carries the same token.
       # Per-profile skills tree for this profile ONLY (see profileSkillsTree): the
       # entry is handed to no other profile, and the shared dir stays untouched.
       # (the extra external_dirs entry is applied by the activation patcher below)
-      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}-${dossierVisionEpoch}-${learningPauseEpoch}-${profileSkillsEpoch}-${profileSettingsEpoch}";
+      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}-${workerVisionEpoch}-${learningPauseEpoch}-${profileSkillsEpoch}-${profileSettingsEpoch}";
     };
     serviceConfig = {
       Type = "simple";
@@ -1190,22 +1195,30 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
   # the activation's ariadne snapshot/mark calls are no-ops (that script refuses to
   # re-snapshot once `after.sha256` exists), so nothing of it is re-taken or applied.
 
-  # ── dossier's vision pin, from auxVision ────────────────────────────────
+  # ── the worker vision pin, from auxVision ────────────────────────────────
   # The default profile gets `auxiliary.vision` from Nix; a worker's config.yaml is
-  # CLI-owned, so the merge never touches it and dossier kept a pin the default
-  # profile had already moved off — a retired model whose every `vision_analyze`
-  # call returned 403. Provider and model come from `auxVision` above, so there is
-  # one place to change the pin next time.
+  # CLI-owned, so the merge never touches it and every worker kept whichever pin its
+  # own file was last written with — one on a retired model whose every
+  # `vision_analyze` call returned 403, the rest on older pins the shared value no
+  # longer matched. Provider and model come from `auxVision` above, so there is one
+  # place to change the pin next time.
+  #
+  # One loop over every worker profile, each one named in the journal line: a
+  # failure in one profile does not stop the others and does not kill activation
+  # (a non-zero exit inside the loop would only leave the rest unpatched, and a
+  # bare `exit` here would end the whole activation script). The post-switch check
+  # reads the real files and fails the switch if any profile still carries the
+  # wrong pair.
   #
   # Chained after the ariadne patches: several snippets write this same config.yaml
   # (jev, kanban caps, copilot retire, the ariadne pair), and a later writer must
   # never read a half-patched file. The patcher is a text edit and idempotent, so a
   # switch re-runs it harmlessly and reports "already set — unchanged".
   #
-  # NOT a silent `|| true`: a failure leaves the profile on the retired model, so
-  # the failing profile and the patcher's own message go to the journal, and the
-  # post-switch check reads the REAL value out of dossier's config.yaml.
-  system.activationScripts.hermes-dossier-vision =
+  # NOT a silent `|| true`: a failure leaves that profile on the old pin, so the
+  # profile name and the patcher's own message go to the journal, and the
+  # post-switch check reads the REAL value out of every worker config.yaml.
+  system.activationScripts.hermes-worker-vision =
     lib.stringAfter [ "users" "hermes-ariadne-profile-patches" ] ''
       (
       set -u
@@ -1218,20 +1231,23 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
         echo "profile-config-undo: FAILED pre-switch snapshot: $out" >&2
       fi
       echo "profile-config-undo: $out" >&2
-      cfg=/var/lib/hermes/.hermes/profiles/dossier/config.yaml
-      if [ -f "$cfg" ]; then
-        # A non-zero exit must NOT kill the switch (activation has already landed by
-        # then), but it MUST be visible: the profile and the setting name go to the
-        # journal, never the values, and the post-switch check reads the real pair
-        # out of dossier's config.yaml and fails the switch if it is not there.
-        if ! out=$(${pkgs.python3}/bin/python3 ${./dossier-vision.py} "$cfg" dossier \
-              ${auxVision.provider} ${auxVision.model} 2>&1); then
-          echo "dossier-vision: FAILED profile=dossier setting=auxiliary.vision: $out" >&2
+      for profile in atlas dossier eris janus nix pandr; do
+        cfg=/var/lib/hermes/.hermes/profiles/$profile/config.yaml
+        if [ -f "$cfg" ]; then
+          # A non-zero exit must NOT kill the switch (activation has already landed by
+          # then) and must not stop the other profiles, but it MUST be visible: the
+          # profile and the setting name go to the journal, never the values, and the
+          # post-switch check reads the real pair out of every worker config.yaml and
+          # fails the switch if it is not there.
+          if ! out=$(${pkgs.python3}/bin/python3 ${./worker-vision.py} "$cfg" "$profile" \
+                ${auxVision.provider} ${auxVision.model} 2>&1); then
+            echo "worker-vision: FAILED profile=$profile setting=auxiliary.vision: $out" >&2
+          fi
+          echo "worker-vision: $out" >&2
+        else
+          echo "worker-vision: FAILED profile=$profile setting=auxiliary.vision: $cfg missing" >&2
         fi
-        echo "dossier-vision: $out" >&2
-      else
-        echo "dossier-vision: FAILED profile=dossier setting=auxiliary.vision: $cfg missing" >&2
-      fi
+      done
       # Post-switch baseline: WITHOUT this, `restore` has nothing but the snapshot to
       # compare against and would read a later unrelated edit as "changed by something
       # else", skipping the undo. A no-op when the baseline is already there.
@@ -1246,7 +1262,7 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
   # `settings` above only reaches the default profile. Chained after the last writers
   # of these files, so two never race one config.yaml.
   system.activationScripts.hermes-pause-learning =
-    lib.stringAfter [ "users" "hermes-janus-plugin-pin" "hermes-dossier-vision" ] ''
+    lib.stringAfter [ "users" "hermes-janus-plugin-pin" "hermes-worker-vision" ] ''
       ${pkgs.python3}/bin/python3 ${./pause-learning.py} \
         /var/lib/hermes/.hermes/profiles/{atlas,dossier,eris,janus,nix,pandr}/config.yaml
     '';
