@@ -364,6 +364,8 @@ def _recursive(args: list[str]) -> bool:
 def _values(word: str, env: dict[str, list[str]]) -> list[str]:
     """The word with every variable set earlier in the same text filled in."""
     out = [word]
+    while (m := re.search(r"(?<!\$)\{([^{}]*,[^{}]*)\}", out[0])) and len(out) < 40:
+        out = [w.replace(m.group(0), part, 1) for w in out for part in m.group(1).split(",")]
     for m in re.finditer(r"\$\{(\w+)\}|\$(\w+)", word):
         known = env.get(m.group(1) or m.group(2))
         if known:
@@ -399,8 +401,35 @@ def _find_starts(args: list[str]) -> list[str]:
     return starts or ["."]
 
 
-def _find_deletes_all(args: list[str]) -> bool:
-    return not any(re.match(r"-(i?name|i?path|i?regex|[acm](time|min)$|newer|empty|size)", a) for a in args)
+def _find_filter(args: list[str]) -> str | None:
+    """None when the find reaches everything, else its name pattern ("" when
+    it filters on something other than the name)."""
+    pattern = None
+    for i, a in enumerate(args):
+        if i and args[i - 1] in ("-not", "!"):
+            continue
+        if a in ("-name", "-iname") and i + 1 < len(args):
+            return args[i + 1]
+        if re.match(r"-(i?path|i?regex|[acm](time|min)$|newer|empty|size)", a):
+            pattern = ""
+    return pattern
+
+
+def _found_paths(name: str, args: list[str]) -> list[str]:
+    """The paths a find, ls or echo hands to -exec or xargs, as far as known."""
+    if name in ("ls", "echo", "printf"):
+        return [a for a in args if not a.startswith("-")]
+    if name != "find":
+        return []
+    starts, pattern = _find_starts(args), _find_filter(args)
+    if pattern is None:
+        return starts
+    # the depth of a match is unknown, so only its name counts, not the folder it is in
+    names = [pattern] if pattern else []
+    if pattern and pattern != "*":
+        names += [f for f in (".env", *_LIVE_DB_FILES) if fnmatch.fnmatchcase(f, pattern)]
+    hermes = [d for d in starts if "/var/lib/hermes/.hermes".startswith(_norm_path(d)) or "profiles" in d]
+    return [f"{d}/_/_/_/{n}" for d in starts for n in names if n not in _LIVE_DB_FILES or n == pattern or d in hermes]
 
 
 # ── rule 2: secrets ──────────────────────────────────────────────────────
@@ -536,6 +565,10 @@ def _statement(stmt: str, ctx: _Ctx, later: list[str], before: list[str]) -> lis
     text, inner = _lift_substitutions(stmt)
     words, redirects = _words(text)
     name, args, wrappers = _unwrap(words)
+    if "xargs" in wrappers and before:
+        paths = _found_paths(*_unwrap(_words(_lift_substitutions(before[-1])[0])[0])[:2])
+        placed = [a.replace("{}", path) for a in args for path in paths if "{}" in a]
+        args = [a for a in args if "{}" not in a] + (placed or paths)
     out: list[Finding] = []
 
     loop = re.match(r"for\s+(\w+)\s+in\s", text)
@@ -559,7 +592,7 @@ def _statement(stmt: str, ctx: _Ctx, later: list[str], before: list[str]) -> lis
                 ctx.tainted.update(m.group(1) for m in assigned)
             elif name in ("echo", "printf"):
                 out.append((PRINT, message))
-            elif name == "curl" and any(_SUB in f for f in _files_sent(name, args, [])):
+            elif name in _SENDERS and any(_SUB in f for f in _files_sent(name, args, redirects)):
                 out.append((SECRET, _SEND_MSG.format("this file")))
 
     if name == "cd":
@@ -582,18 +615,16 @@ def _statement(stmt: str, ctx: _Ctx, later: list[str], before: list[str]) -> lis
 
     # ── rule 1 ───────────────────────────────────────────────────────────
     if name == "rm":
-        targets = [a for a in args if not a.startswith("-")]
-        if "xargs" in wrappers and before:
-            source = _unwrap(_words(_lift_substitutions(before[-1])[0])[0])
-            if source[0] == "find" and _find_deletes_all(source[1]):
-                targets += _find_starts(source[1])
-            elif source[0] == "ls":
-                targets += [a for a in source[1] if not a.startswith("-")]
-        out += _delete_findings(targets, ctx, _recursive(args))
+        out += _delete_findings([a for a in args if not a.startswith("-")], ctx, _recursive(args))
     elif name == "find":
-        runs_rm = any(a.startswith(("-exec", "-ok")) and args[i + 1 : i + 2] == ["rm"] for i, a in enumerate(args))
-        if "-delete" in args or (runs_rm and _find_deletes_all(args)):
+        if "-delete" in args:
             out += _delete_findings(_find_starts(args), ctx)
+        run = next((i for i, a in enumerate(args) if a.startswith(("-exec", "-ok"))), None)
+        if run is not None:
+            command = list(itertools.takewhile(lambda a: a not in (";", "+"), args[run + 1 :]))
+            for path in _found_paths(name, args):
+                filled = " ".join(shlex.quote(a.replace("{}", path)) for a in command)
+                out += _unless_hidden(_shell_findings(filled, ctx.child()), ctx, later)
 
     # ── rule 3 ───────────────────────────────────────────────────────────
     if name == "git":
@@ -691,28 +722,44 @@ class _Python:
         self.shell: dict[int, list[Finding]] = {}
         nodes = list(ast.walk(tree))
         calls = [n for n in nodes if isinstance(n, ast.Call)]
-        functions = {n.name: [a.arg for a in n.args.args] for n in nodes if isinstance(n, ast.FunctionDef)}
+        bodies = {n.name: n for n in nodes if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        bodies |= {n.targets[0].id: n.value for n in nodes if isinstance(n, ast.Assign)
+                   and isinstance(n.targets[0], ast.Name) and isinstance(n.value, ast.Lambda)}
+        functions = {name: [a.arg for a in n.args.args if a.arg != "self"] for name, n in bodies.items()}
         self.params = {p for params in functions.values() for p in params}
-        self.shell_helpers = {n.name for n in nodes if isinstance(n, ast.FunctionDef) and any(
-            isinstance(c, ast.Call) and self.name(c) in _RUNS_SHELL for c in ast.walk(n))}
+        runs = {name: [c for c in ast.walk(n) if isinstance(c, ast.Call) and self.name(c) in _RUNS_SHELL]
+                for name, n in bodies.items()}
+        self.shell_helpers = {name for name, found in runs.items() if found}
+        self.printing_helpers = {name for name in self.shell_helpers if self._prints_result(bodies[name], runs[name])}
         # a name can be built from another name, so read the assignments until they settle
         for _ in range(3):
             self.names = self._read_names(nodes, calls, functions)
         for call in calls:
             self.delete_or_shell(call)
-        for node in nodes:
-            if isinstance(node, ast.Assign) and self.exposes(node.value):
-                self.tainted.update(t.id for t in node.targets if isinstance(t, ast.Name))
-            elif isinstance(node, ast.With):
-                self.tainted.update(i.optional_vars.id for i in node.items
-                                    if isinstance(i.optional_vars, ast.Name) and self.exposes(i.context_expr))
-        for node in nodes:
-            if isinstance(node, ast.For) and isinstance(node.target, ast.Name) and self.exposes(node.iter):
-                self.tainted.add(node.target.id)
-            elif isinstance(node, ast.Assign) and self.exposes(node.value):
-                self.tainted.update(t.id for t in node.targets if isinstance(t, ast.Name))
+        self._taint(nodes)
         for call in calls:
             self.print_or_send(call)
+
+    def _prints_result(self, body: ast.AST, runs: list) -> bool:
+        """True when the function shows the output of the commands it runs."""
+        self.shell = {id(c): [(PRINT, "")] for c in runs}
+        nodes = list(ast.walk(body))
+        self._taint(nodes)
+        shows = any(isinstance(n, ast.Call) and self.name(n) == "print" and any(map(self.exposes, n.args))
+                    for n in nodes)
+        self.shell, self.tainted = {}, set()
+        return shows
+
+    def _taint(self, nodes: list) -> None:
+        for _ in range(2):
+            for node in nodes:
+                if isinstance(node, ast.Assign) and self.exposes(node.value):
+                    self.tainted.update(t.id for t in node.targets if isinstance(t, ast.Name))
+                elif isinstance(node, (ast.For, ast.comprehension)) and self.exposes(node.iter):
+                    self.tainted.update(t.id for t in [node.target] if isinstance(t, ast.Name))
+                elif isinstance(node, ast.With):
+                    self.tainted.update(i.optional_vars.id for i in node.items
+                                        if isinstance(i.optional_vars, ast.Name) and self.exposes(i.context_expr))
 
     def _read_names(self, nodes: list, calls: list, functions: dict[str, list[str]]) -> dict[str, list]:
         found: dict[str, list] = {}
@@ -724,9 +771,15 @@ class _Python:
         for node in nodes:
             if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
                 add(node.targets[0].id, self.values(node.value))
-            elif isinstance(node, ast.For) and isinstance(node.target, ast.Name):
-                if isinstance(node.iter, (ast.List, ast.Tuple)):
-                    add(node.target.id, [v for e in node.iter.elts for v in self.values(e)])
+            elif isinstance(node, (ast.For, ast.comprehension)):
+                picks = node.ifs if isinstance(node, ast.comprehension) else [
+                    n for b in node.body for n in ast.walk(b) if isinstance(n, ast.If)]
+                if picks and isinstance(node.iter, ast.Call):
+                    # a folder listing with a condition: the loop picks entries, it doesn't take them all
+                    continue
+                for target in ast.walk(node.target):
+                    if isinstance(target, ast.Name):
+                        add(target.id, self.items(node.iter))
         for call in calls:
             params = functions.get(self.name(call), [])
             for param, arg in [*zip(params, call.args), *((k.arg, k.value) for k in call.keywords if k.arg in params)]:
@@ -747,6 +800,10 @@ class _Python:
             return self.names.get(node.id, [])[:20]
         if isinstance(node, (ast.List, ast.Tuple)):
             return [list(parts) for parts in self.combine(node.elts)]
+        if isinstance(node, (ast.Dict, ast.Set)):
+            return [self.items(node)]
+        if isinstance(node, ast.Subscript) and not isinstance(node.slice, ast.Slice):
+            return self.items(node.value)
         if isinstance(node, ast.JoinedStr):
             return ["".join(parts) for parts in self.combine(
                 [v.value if isinstance(v, ast.FormattedValue) else v for v in node.values])]
@@ -765,6 +822,30 @@ class _Python:
                 return [HOME]
             if fn == "join" and len(node.args) > 1:
                 return ["/".join(parts) for parts in self.combine(node.args)]
+        return []
+
+    def items(self, node) -> list:
+        """What a loop over this expression, or an index into it, can give."""
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            return [v for e in node.elts for v in (self.items(e) if isinstance(e, ast.Tuple) else self.values(e))]
+        if isinstance(node, ast.Dict):
+            return [v for e in node.values for v in self.values(e)]
+        if isinstance(node, ast.Name):
+            return [v for whole in self.names.get(node.id, []) if isinstance(whole, list) for v in whole]
+        if isinstance(node, ast.Call):
+            fn = self.name(node)
+            owner = node.func.value if isinstance(node.func, ast.Attribute) else None
+            if fn in ("glob", "iglob", "rglob") and node.args:
+                base = [f"{v}/" for v in self.texts(owner)] if self.values(owner) else [""]
+                return [b + v for b in base for v in self.texts(node.args[0]) if v != "$UNKNOWN"]
+            if fn == "iterdir":
+                return [f"{v}/*" for v in self.values(owner) if isinstance(v, str)]
+            if fn == "listdir" and node.args:
+                return []
+            if fn in ("items", "values"):
+                return self.items(owner)
+            if fn in ("sorted", "list", "set", "reversed", "enumerate") and node.args:
+                return self.items(node.args[0])
         return []
 
     def texts(self, node) -> list[str]:
@@ -809,6 +890,8 @@ class _Python:
         elif fn in self.shell_helpers:
             scripts = [v for a in call.args for v in self.values(a) if isinstance(v, str)]
             self.shell[id(call)] = [f for v in scripts for f in _shell_findings(v, self.ctx.child()) if f[0] == PRINT]
+            if fn in self.printing_helpers:
+                self.out += self.shell[id(call)]
 
     def exposes(self, node) -> bool:
         if isinstance(node, ast.Name):
