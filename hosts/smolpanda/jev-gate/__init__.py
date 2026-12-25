@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import ast
 import fnmatch
+import itertools
 import logging
 import os
 import posixpath
@@ -63,7 +64,7 @@ _WRAPPERS = {"sudo", "doas", "env", "exec", "nohup", "setsid", "time", "command"
              "stdbuf", "xargs", "timeout", "systemd-run", "flock", "builtin"}
 _SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 _READERS = {"cat", "head", "tail", "less", "more", "bat", "sed", "awk", "gawk", "strings", "xxd", "od",
-            "base64", "nl", "tac", "rev", "sort", "uniq", "tr", "fold", "column", "jq", "yq", "cut", "paste"}
+            "base64", "nl", "tac", "rev", "sort", "uniq", "tr", "fold", "column", "jq", "yq", "cut", "paste", "diff"}
 _GREPS = {"grep", "egrep", "fgrep", "rg", "zgrep"}
 _SCRIPT_FIRST = _GREPS | {"sed", "awk", "gawk", "jq", "yq"}
 _SENDERS = {"curl", "scp", "rsync", "nc", "ncat", "netcat", "sftp", "wget", "ssh"}
@@ -76,6 +77,7 @@ _FUNCTION_RE = re.compile(r"^(?:function\s+)?[\w-]+\s*\(\)\s*(?=\{)")
 _HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][\w.-]*)\1")
 _SECRET_NAME_RE = re.compile(r"\$\{?\w*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD)\w*\}?(?![\w:%#/])")
 _ENV_FILE_RE = re.compile(r"^(?:.*\.env|\.env[.~_-](?!example|sample|template|dist|d\.ts).*)$")
+_LIVE_DB_FILES = [f"{db}{tail}" for db in ("state.db", "kanban.db") for tail in ("", "-wal", "-shm")]
 _SUB = "$__SUB"
 
 DELETE, SECRET, PRINT, PUSH = "delete", "secret", "print", "force push"
@@ -330,7 +332,11 @@ def _protected(p: str) -> bool:
 
 
 def _live_db(p: str) -> bool:
-    return posixpath.basename(p) in ("state.db", "kanban.db") and not p.startswith("/tmp/")
+    folder, base = posixpath.split(p)
+    if base in _LIVE_DB_FILES:
+        return not p.startswith("/tmp/")
+    holds_db = folder == "/var/lib/hermes/.hermes" or posixpath.dirname(folder) == "/var/lib/hermes/.hermes/profiles"
+    return holds_db and any(fnmatch.fnmatchcase(f, base) for f in _LIVE_DB_FILES)
 
 
 def _secret_path(raw: str, cwd: str = "") -> str | None:
@@ -339,6 +345,7 @@ def _secret_path(raw: str, cwd: str = "") -> str | None:
     public = base.endswith(".pub") or base in ("known_hosts", "known_hosts.old", "config", "authorized_keys")
     if (
         bool(_ENV_FILE_RE.match(base))
+        or (base.startswith(".") and fnmatch.fnmatchcase(".env", base))
         or p.startswith("/run/secrets")
         or p == "/etc/shadow"
         or p.startswith("/etc/shadow-")
@@ -393,7 +400,7 @@ def _find_starts(args: list[str]) -> list[str]:
 
 
 def _find_deletes_all(args: list[str]) -> bool:
-    return not any(re.match(r"-(i?name|i?path|i?regex|[acm]?(time|min)|newer|empty|size)", a) for a in args)
+    return not any(re.match(r"-(i?name|i?path|i?regex|[acm](time|min)$|newer|empty|size)", a) for a in args)
 
 
 # ── rule 2: secrets ──────────────────────────────────────────────────────
@@ -533,7 +540,7 @@ def _statement(stmt: str, ctx: _Ctx, later: list[str], before: list[str]) -> lis
 
     loop = re.match(r"for\s+(\w+)\s+in\s", text)
     if loop:
-        ctx.env[loop.group(1)] = [w for w in words[3:] if "$" not in w]
+        ctx.env[loop.group(1)] = [w for w in words[3:] if "$" not in w or "$HOME" in w]
 
     exports = name in ("export", "local", "declare", "readonly")
     assigned = [m for m in map(_ASSIGN_RE.match, args if exports else words if not name else []) if m]
@@ -580,6 +587,8 @@ def _statement(stmt: str, ctx: _Ctx, later: list[str], before: list[str]) -> lis
             source = _unwrap(_words(_lift_substitutions(before[-1])[0])[0])
             if source[0] == "find" and _find_deletes_all(source[1]):
                 targets += _find_starts(source[1])
+            elif source[0] == "ls":
+                targets += [a for a in source[1] if not a.startswith("-")]
         out += _delete_findings(targets, ctx, _recursive(args))
     elif name == "find":
         runs_rm = any(a.startswith(("-exec", "-ok")) and args[i + 1 : i + 2] == ["rm"] for i, a in enumerate(args))
@@ -681,20 +690,48 @@ class _Python:
         self.out: list[Finding] = []
         self.shell: dict[int, list[Finding]] = {}
         nodes = list(ast.walk(tree))
-        for node in nodes:
-            if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
-                self.names.setdefault(node.targets[0].id, []).extend(self.values(node.value))
-            elif isinstance(node, ast.For) and isinstance(node.target, ast.Name):
-                if isinstance(node.iter, (ast.List, ast.Tuple)):
-                    self.names[node.target.id] = [v for e in node.iter.elts for v in self.values(e)]
         calls = [n for n in nodes if isinstance(n, ast.Call)]
+        functions = {n.name: [a.arg for a in n.args.args] for n in nodes if isinstance(n, ast.FunctionDef)}
+        self.params = {p for params in functions.values() for p in params}
+        self.shell_helpers = {n.name for n in nodes if isinstance(n, ast.FunctionDef) and any(
+            isinstance(c, ast.Call) and self.name(c) in _RUNS_SHELL for c in ast.walk(n))}
+        # a name can be built from another name, so read the assignments until they settle
+        for _ in range(3):
+            self.names = self._read_names(nodes, calls, functions)
         for call in calls:
             self.delete_or_shell(call)
         for node in nodes:
             if isinstance(node, ast.Assign) and self.exposes(node.value):
                 self.tainted.update(t.id for t in node.targets if isinstance(t, ast.Name))
+            elif isinstance(node, ast.With):
+                self.tainted.update(i.optional_vars.id for i in node.items
+                                    if isinstance(i.optional_vars, ast.Name) and self.exposes(i.context_expr))
+        for node in nodes:
+            if isinstance(node, ast.For) and isinstance(node.target, ast.Name) and self.exposes(node.iter):
+                self.tainted.add(node.target.id)
+            elif isinstance(node, ast.Assign) and self.exposes(node.value):
+                self.tainted.update(t.id for t in node.targets if isinstance(t, ast.Name))
         for call in calls:
             self.print_or_send(call)
+
+    def _read_names(self, nodes: list, calls: list, functions: dict[str, list[str]]) -> dict[str, list]:
+        found: dict[str, list] = {}
+
+        def add(name: str, values: list) -> None:
+            known = found.setdefault(name, [])
+            known.extend(v for v in values if v not in known)
+
+        for node in nodes:
+            if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+                add(node.targets[0].id, self.values(node.value))
+            elif isinstance(node, ast.For) and isinstance(node.target, ast.Name):
+                if isinstance(node.iter, (ast.List, ast.Tuple)):
+                    add(node.target.id, [v for e in node.iter.elts for v in self.values(e)])
+        for call in calls:
+            params = functions.get(self.name(call), [])
+            for param, arg in [*zip(params, call.args), *((k.arg, k.value) for k in call.keywords if k.arg in params)]:
+                add(param, self.values(arg))
+        return found
 
     @staticmethod
     def name(call: ast.Call) -> str:
@@ -709,28 +746,35 @@ class _Python:
         if isinstance(node, ast.Name):
             return self.names.get(node.id, [])[:20]
         if isinstance(node, (ast.List, ast.Tuple)):
-            return [[self.text(e) for e in node.elts]]
+            return [list(parts) for parts in self.combine(node.elts)]
         if isinstance(node, ast.JoinedStr):
-            return ["".join(self.text(v.value if isinstance(v, ast.FormattedValue) else v) for v in node.values)]
+            return ["".join(parts) for parts in self.combine(
+                [v.value if isinstance(v, ast.FormattedValue) else v for v in node.values])]
         if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Div)):
             sep = "/" if isinstance(node.op, ast.Div) else ""
             left, right = self.values(node.left), self.values(node.right)
             if isinstance(node.op, ast.Add) and any(isinstance(v, list) for v in left + right):
                 return [(left or [[]])[0] + (right or [[]])[0]] if all(
                     isinstance(v, list) for v in left + right) else []
-            return [self.text(node.left) + sep + self.text(node.right)]
+            return [sep.join(parts) for parts in self.combine([node.left, node.right])]
         if isinstance(node, ast.Call):
             fn = self.name(node)
             if fn in ("Path", "expanduser", "str", "abspath", "realpath", "quote") and node.args:
-                return [self.text(node.args[0])]
+                return self.texts(node.args[0])
             if fn == "home":
                 return [HOME]
             if fn == "join" and len(node.args) > 1:
-                return ["/".join(self.text(a) for a in node.args)]
+                return ["/".join(parts) for parts in self.combine(node.args)]
         return []
 
+    def texts(self, node) -> list[str]:
+        return [v for v in self.values(node) if isinstance(v, str)] or ["$UNKNOWN"]
+
     def text(self, node) -> str:
-        return next((v for v in self.values(node) if isinstance(v, str)), "$UNKNOWN")
+        return self.texts(node)[0]
+
+    def combine(self, nodes: list) -> list[tuple[str, ...]]:
+        return list(itertools.islice(itertools.product(*map(self.texts, nodes)), 20))
 
     def secret(self, node) -> str | None:
         return next((s for v in self.values(node) if isinstance(v, str) and (s := _secret_path(v, self.ctx.cwd))), None)
@@ -752,12 +796,19 @@ class _Python:
             for value in self.values(source):
                 script = value if isinstance(value, str) else " ".join(map(shlex.quote, value))
                 found += _hardline(script) + _shell_findings(script, here.child())
-            self.shell[id(call)] = [f for f in found if f[0] == PRINT]
+            prints = [f for f in found if f[0] == PRINT]
+            # in a helper the text differs per caller, so the caller is judged, not the helper
+            from_caller = source is not None and any(
+                isinstance(n, ast.Name) and n.id in self.params for n in ast.walk(source))
+            self.shell[id(call)] = [] if from_caller else prints
             self.out += [f for f in found if f[0] != PRINT]
             inherits = fn in ("system", "run", "call", "Popen", "check_call") and not {
                 "capture_output", "stdout"} & set(kw)
             if inherits:
-                self.out += self.shell[id(call)]
+                self.out += prints
+        elif fn in self.shell_helpers:
+            scripts = [v for a in call.args for v in self.values(a) if isinstance(v, str)]
+            self.shell[id(call)] = [f for v in scripts for f in _shell_findings(v, self.ctx.child()) if f[0] == PRINT]
 
     def exposes(self, node) -> bool:
         if isinstance(node, ast.Name):
