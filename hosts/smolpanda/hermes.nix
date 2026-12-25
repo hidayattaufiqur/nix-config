@@ -261,6 +261,28 @@ let
     (builtins.readFile ./dispatch-gate/__init__.py
      + builtins.readFile ./dispatch-gate/plugin.yaml));
 
+  # The board dispatcher runs in the MAIN gateway only (2026-12-25). Hermes
+  # stops the dispatcher watcher at once when HERMES_KANBAN_DISPATCH_IN_GATEWAY
+  # is false-y, before it looks at the dispatcher lock — so a worker gateway
+  # cannot own board jobs whatever the boot order. Whichever worker gateway won
+  # the lock also gave its workers an 800 MB cgroup and stopped answering when a
+  # worker's build filled it; the main unit has 4 GB.
+  #
+  # It sits in the unit env, not in a config.yaml: `hermes kanban create` reads
+  # the config flag to warn about nobody picking cards up, and a false value in a
+  # worker profile would make that a false alarm.
+  #
+  # kanbanDispatchOwnerEpoch: hash of that policy, carried by the MAIN gateway's
+  # epoch only. The dispatcher watcher that lost the lock at boot returned
+  # cleanly and is never respawned (gateway.run._spawn_supervised restarts on an
+  # exception only), so the main gateway starts dispatching only once it is
+  # restarted. The two worker units restart by themselves — their env changed.
+  # The main unit's env has to move for it, and this token is that move.
+  # Derived, never a hand counter: change workerDispatchEnv, the epoch follows.
+  workerDispatchEnv = { HERMES_KANBAN_DISPATCH_IN_GATEWAY = "0"; };
+  kanbanDispatchOwnerEpoch = builtins.substring 0 8 (builtins.hashString "sha256"
+    (builtins.toJSON workerDispatchEnv));
+
   # copilotRetireEpoch: hash of the copilot-retirement patcher, for the same
   # reason as the others. atlas/config.yaml is written by the activation script
   # AFTER restartTriggers hashes it, so a switch that retires a provider pin
@@ -464,7 +486,7 @@ let
       AGENT_BROWSER_EXECUTABLE_PATH = "/home/smolpanda/.local/bin/chromium-fhs";
       # Gateway-level allowlist (see discordAllowedUsers above).
       DISCORD_ALLOWED_USERS = discordAllowedUsers;
-    } // lib.optionalAttrs (name == "atlas") {
+    } // workerDispatchEnv // lib.optionalAttrs (name == "atlas") {
       # Restart-forcing token, same trick as hermes-agent below: a profile's
       # config.yaml is written at activation, so restartTriggers never hashes
       # the new content and THIS gateway would keep the old model in memory.
@@ -513,12 +535,12 @@ let
       # longer carries a bridge hash — pixelAgentsEpoch is now the constant
       # "retired" and the value below simply changed once, which is what makes
       # this switch restart the gateways and drop the dead hooks: block.
-      # 2026-11-24: carries dispatchGateEpoch. ATLAS HOLDS THE KANBAN DISPATCHER
-      # LOCK (verified live: /proc/1930611 holds .dispatcher.lock), so this
-      # profile's config.yaml — not the default one — is what supplies
-      # kanban.max_in_progress. The activation script writes the block during
-      # activation, after restartTriggers hashes are taken, so the epoch is the
-      # only thing that makes the running dispatcher re-read it.
+      # 2026-11-24: carries dispatchGateEpoch. ATLAS HELD THE KANBAN DISPATCHER
+      # LOCK then (verified live: /proc/1930611 held .dispatcher.lock), so this
+      # profile's config.yaml — not the default one — supplied
+      # kanban.max_in_progress. Since 2026-12-25 neither worker gateway
+      # dispatches (workerDispatchEnv), so the caps here are only a fail-safe.
+      # The epoch still carries the plugin hash: a plugin loads once per process.
       # 2026-11-29: the hand counter is gone — soulEpoch is derived from the
       # SOUL.md sources, so a SOUL edit forces the restart by itself.
       # 2026-12-25: carries workerVisionEpoch. `auxiliary.vision` in this profile's
@@ -544,7 +566,9 @@ let
       # masked it — that invoked the bridge directly, not through this gateway.
       # 2026-11-24: carries dispatchGateEpoch too, for symmetry — if the lock
       # ever lands here (atlas restarting, dossier winning the race) this profile
-      # supplies kanban.max_in_progress, and the caps must already be in place.
+      # supplied kanban.max_in_progress, and the caps had to be in place. Since
+      # 2026-12-25 this gateway does not dispatch at all (workerDispatchEnv);
+      # the caps stay as a fail-safe.
       # 2026-11-29: v5 -> v6 for the personal-finance-system lazy pointer in
       # dossier-SOUL.md. SOUL.md is a restartTrigger, but the activation script
       # writes it at install time, after the hash is taken, so the epoch is what
@@ -1122,13 +1146,14 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
       ${pkgs.python3}/bin/python3 ${./jev-gate/worker-patch.py}
     '';
 
-  # ── kanban concurrency caps in the dispatcher-holding worker profiles ────
-  # kanban.max_in_progress is read by whichever gateway holds the singleton
-  # dispatcher lock, from ITS OWN config.yaml. Verified 2026-11-24 that this was
-  # atlas, whose config.yaml had no kanban block at all — so the caps in the
-  # default profile's settings (services.hermes-agent.settings.kanban) do not
-  # reach the process that dispatches. Both gateway profiles get the same caps;
-  # the one that wins the lock is then correct, and so is the failover.
+  # ── kanban concurrency caps in the worker-gateway profiles ───────────────
+  # kanban.max_in_progress is read by whichever gateway process dispatches,
+  # from ITS OWN config.yaml. Verified 2026-11-24 that this was atlas, whose
+  # config.yaml had no kanban block at all — so the caps in the default
+  # profile's settings (services.hermes-agent.settings.kanban) did not reach
+  # the process that dispatched. Since 2026-12-25 that is always the default
+  # profile (workerDispatchEnv stops the dispatcher in the worker gateways), so
+  # these caps are a fail-safe in case one of them ever dispatches again.
   #
   # Sequencing matters: they touch different keys, but both write config.yaml,
   # so chain them instead of letting two python processes race for one file.
@@ -1660,7 +1685,7 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
         # shared D365FO skill tree through the second external_dirs entry written by
         # activation (after restartTriggers hashes config.yaml), so the epoch is what
         # makes the running gateway re-read the index and see the nine skills.
-        environment.HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${sharedD365foSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}-${learningPauseEpoch}";
+        environment.HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${sharedD365foSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}-${learningPauseEpoch}-${kanbanDispatchOwnerEpoch}";
         serviceConfig.ReadWritePaths = [ "/home/smolpanda" ];
         # Cgroup memory caps (2026-11-24). Previously BOTH were infinity, which
         # is why the kernel OOM killer picked victims host-wide instead of

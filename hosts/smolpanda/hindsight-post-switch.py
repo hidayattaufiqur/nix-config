@@ -70,6 +70,12 @@ RECALL_QUERY = "commit gate policy"
 MIN_RESULTS = 1
 # A rotation restarts the container on the same switch; this is how long to wait for it.
 SERVER_WAIT = 60
+# The board dispatcher lock (kanban_watchers.py) and how long to wait for the
+# main gateway to take it. The watcher sleeps 5s before its first tick and the
+# lock is taken just before that sleep, so a healthy start takes ~10s; 2 minutes
+# leaves room for a slow boot without stalling a switch for long.
+DISPATCHER_LOCK = "/var/lib/hermes/.hermes/kanban/.dispatcher.lock"
+DISPATCHER_WAIT = 120
 
 
 def log(msg: str) -> None:
@@ -782,6 +788,98 @@ def profile_skills_single_profile(skills_dir: str, owner: str) -> tuple[bool, st
                             else f"extra skills dir is {owner}'s only")
 
 
+def dispatcher_owner_ok(lock_path: str = DISPATCHER_LOCK,
+                        unit: str = "hermes-agent.service",
+                        wait: int = DISPATCHER_WAIT) -> tuple[bool, str]:
+    """The board dispatcher lock is held by the MAIN gateway (hermes-agent) only.
+
+    Whichever gateway takes /var/lib/hermes/.hermes/kanban/.dispatcher.lock owns
+    board dispatch. Since 2026-12-25 only the main gateway is allowed to (its
+    worker siblings run with HERMES_KANBAN_DISPATCH_IN_GATEWAY=0), so the holder
+    must be that unit's MainPID.
+
+    Two facts are needed, and /proc/locks is the only place both come from:
+    the PID in the 5th field, and the inode in the 6th (format MAJ:MIN:INO, the
+    inode in DECIMAL as the kernel prints it; the kernel's device numbers are
+    hex, which only matters if a different device somehow holds the same inode,
+    so the device is compared too).
+
+    The lock is taken a few seconds AFTER the gateway starts (the dispatcher
+    watcher has an initial sleep), and the post-check's own restart loop already
+    waits, so a short bounded wait here covers a fresh start. No holder at all,
+    or another PID: fail with a message that names what was found.
+    """
+    try:
+        want_dev = os.stat(lock_path)
+    except OSError as exc:
+        return False, f"{lock_path} cannot be stat'ed: {exc}"
+
+    # Re-read BOTH facts each pass, not once: a gateway restart between the two
+    # reads would otherwise compare an old holder pid with a new MainPID and fail
+    # a switch that is fine. The wait is bounded by the caller's budget.
+    deadline = time.time() + max(0, wait)
+    pid = 0
+    dev = ""
+    main_pid = ""
+    while True:
+        holder = _dispatcher_lock_holder(lock_path, want_dev)
+        main_pid = unit_prop(unit, "MainPID")
+        if holder and main_pid:
+            pid, dev = holder
+            want_dev_str = f"{os.major(want_dev.st_dev):02x}:{os.minor(want_dev.st_dev):02x}"
+            # str(pid): /proc/locks gives an int, systemd's MainPID a string, and
+            # an int == str is always False — which read as "wrong gateway" on a
+            # perfect switch (caught by the selftest, case 3).
+            if str(pid) == main_pid and dev == want_dev_str:
+                return True, f"{lock_path} held by {unit} MainPID {pid}"
+        if time.time() >= deadline:
+            break
+        time.sleep(2)
+
+    if not holder:
+        return False, (f"nobody holds {lock_path} after {wait}s — the board "
+                       f"dispatcher is not running (expected {unit} MainPID "
+                       f"{main_pid or '?'})")
+    if not main_pid or main_pid == "0":
+        return False, (f"{lock_path} is held by pid {pid} but {unit} has no "
+                       f"MainPID ({main_pid or 'unset'})")
+    return False, (f"{lock_path} is held by pid {pid} (device {dev}) but {unit} "
+                   f"MainPID is {main_pid} — the wrong gateway is dispatching "
+                   f"board jobs")
+
+
+def _dispatcher_lock_holder(lock_path: str, want: os.stat_result) -> tuple[int, str] | None:
+    """(pid, device) of the process holding a FLOCK on `lock_path`, or None.
+
+    /proc/locks line shape: `1: FLOCK  ADVISORY  WRITE 1234 08:02:10355443 0 EOF`.
+    Field 4 is the PID, field 5 is MAJOR:MINOR:INODE (device numbers hex, inode
+    decimal). Reading the file is world-readable; no root needed.
+    """
+    target_ino = want.st_ino
+    try:
+        with open("/proc/locks", "r", encoding="ascii", errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 6:
+            continue
+        if parts[1] != "FLOCK" or parts[3] != "WRITE":
+            continue
+        dev_ino = parts[5].rsplit(":", 1)
+        if len(dev_ino) != 2 or not dev_ino[1].isdigit():
+            continue
+        if int(dev_ino[1]) != target_ino:
+            continue
+        try:
+            pid = int(parts[4])
+        except ValueError:
+            continue
+        return pid, dev_ino[0]
+    return None
+
+
 def parse_args() -> tuple[str, str, str, str, dict, dict]:
     """--expect-url is the Nix option's value, passed by the unit.
 
@@ -908,6 +1006,11 @@ def main() -> int:
         # against a good generation.
         log("skipping gateway restarts: nothing changed")
         log("cancelling the rollback timer anyway — the switch itself succeeded")
+        ok, detail = dispatcher_owner_ok()
+        if not ok:
+            log(f"dispatcher owner check FAILED: {detail}")
+            return disarm_rollback(f"dispatcher owner: {detail}")
+        log(f"dispatcher owner check passed: {detail}")
         cancel_timer(write_healthy_marker=True, why="post-check passed (no restart needed)")
         return 0
     url, src = resolved_url("default")
@@ -934,6 +1037,16 @@ def main() -> int:
                  "hermes-gateway-dossier.service"):
         if unit_prop(unit, "ActiveState") != "active":
             return disarm_rollback(f"{unit} is not active after the restart")
+
+    # Whichever gateway holds the dispatcher lock owns board jobs. Only the main
+    # gateway may (workerDispatchEnv). Checked LAST because it depends on the
+    # restarts above having happened; the lock is taken a few seconds after the
+    # main gateway starts, so the check waits for the holder.
+    ok, detail = dispatcher_owner_ok()
+    if not ok:
+        log(f"dispatcher owner check FAILED: {detail}")
+        return disarm_rollback(f"dispatcher owner: {detail}")
+    log(f"dispatcher owner check passed: {detail}")
 
     fp = env_fingerprint()
     if fp:

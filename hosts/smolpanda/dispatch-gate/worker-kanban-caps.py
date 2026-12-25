@@ -2,14 +2,19 @@
 
 Why this file exists
 --------------------
-``kanban.max_in_progress`` is read by whichever gateway process WON THE
-DISPATCHER LOCK, from that process's own ``config.yaml`` — not from the default
-profile's. Verified 2026-11-24: the singleton lock
+``kanban.max_in_progress`` is read by whichever gateway process dispatches board
+jobs, from that process's own ``config.yaml`` — not from the default profile's.
+Verified 2026-11-24: the singleton lock
 (``/var/lib/hermes/.hermes/kanban/.dispatcher.lock``) was held by
-``hermes-gateway-atlas``, whose config.yaml has no ``kanban:`` block at all. So
-setting the caps in the default profile alone would have been completely inert
-— config correct, gateway restarting, board still unbounded. Same failure class
-as the 2026-11-18 pixel-agents rollout, one layer down.
+``hermes-gateway-atlas``, whose config.yaml had no ``kanban:`` block at all. So
+setting the caps in the default profile alone was completely inert — config
+correct, gateway restarting, board still unbounded. Same failure class as the
+2026-11-18 pixel-agents rollout, one layer down.
+
+Since 2026-12-25 the worker gateways do not dispatch (HERMES_KANBAN_DISPATCH_IN_GATEWAY
+= 0 in their units), so the default profile's config.yaml is the live one. These
+caps stay as a fail-safe: if a worker gateway ever dispatches again its own
+config already carries them.
 
 Worker profile config.yaml files are CLI-owned (the flake only generates the
 default profile's via services.hermes-agent.settings), so this is a targeted
@@ -21,8 +26,8 @@ and the file is only written when something actually changed — config.yaml is 
 restartTrigger, so an unconditional write would restart the worker gateway on
 every single rebuild.
 
-Only the two profiles that can hold the dispatcher lock are touched (the
-gateway profiles). Dispatch-only profiles never run a watcher.
+Only the two worker-gateway profiles are touched (the profiles that could hold
+the dispatcher lock). Dispatch-only profiles never run a watcher.
 """
 
 import os
