@@ -26,12 +26,13 @@ heredoc body written to a file does not count. A heredoc fed to sh, bash or
 python does, and so does the payload of `bash -c`, `eval` or `python -c`.
 
 A failure inside this plugin is logged; it blocks only when the text mentions
-rm, rmtree, push or a secret path.
+a delete, a push, a skipped gate or a secret path.
 """
 
 from __future__ import annotations
 
 import ast
+import fnmatch
 import logging
 import os
 import posixpath
@@ -55,6 +56,7 @@ BUILTIN_PROTECTED = (
     "/var/lib/hermes/.hermes/backups",
     "/var/lib/9router",
     "/home/smolpanda",
+    "/home/smolpanda/Fun/Projects",
 )
 
 _WRAPPERS = {"sudo", "doas", "env", "exec", "nohup", "setsid", "time", "command", "nice", "ionice",
@@ -64,7 +66,7 @@ _READERS = {"cat", "head", "tail", "less", "more", "bat", "sed", "awk", "gawk", 
             "base64", "nl", "tac", "rev", "sort", "uniq", "tr", "fold", "column", "jq", "yq", "cut", "paste"}
 _GREPS = {"grep", "egrep", "fgrep", "rg", "zgrep"}
 _SCRIPT_FIRST = _GREPS | {"sed", "awk", "gawk", "jq", "yq"}
-_SENDERS = {"curl", "scp", "rsync", "nc", "ncat", "netcat", "sftp", "wget"}
+_SENDERS = {"curl", "scp", "rsync", "nc", "ncat", "netcat", "sftp", "wget", "ssh"}
 _KNOWN = _SHELLS | _READERS | _GREPS | _SENDERS | {"rm", "find", "git", "tee", "echo", "printf", "eval"}
 
 _ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\+?=(.*)$", re.S)
@@ -73,6 +75,7 @@ _CASE_LABEL_RE = re.compile(r"^(?:case\s.+?\sin\s+)?[\w*?|.\"'-]+\)\s*", re.S)
 _FUNCTION_RE = re.compile(r"^(?:function\s+)?[\w-]+\s*\(\)\s*(?=\{)")
 _HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][\w.-]*)\1")
 _SECRET_NAME_RE = re.compile(r"\$\{?\w*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD)\w*\}?(?![\w:%#/])")
+_ENV_FILE_RE = re.compile(r"^(?:.*\.env|\.env[.~_-](?!example|sample|template|dist|d\.ts).*)$")
 _SUB = "$__SUB"
 
 DELETE, SECRET, PRINT, PUSH = "delete", "secret", "print", "force push"
@@ -229,7 +232,7 @@ def _words(stmt: str) -> tuple[list[str], list[tuple[str, str]]]:
     while i < len(raw):
         t = raw[i]
         if t and not t.strip("<>&") and ("<" in t or ">" in t) and i + 1 < len(raw):
-            fd = words.pop() if words and re.fullmatch(r"\d", words[-1]) else ""
+            fd = words.pop() if words and re.fullmatch(r"\d", words[-1]) and f"{words[-1]}{t}" in stmt else ""
             redirects.append((fd + t, raw[i + 1]))
             i += 2
             continue
@@ -313,14 +316,13 @@ def _norm_path(raw: str, cwd: str = "") -> str:
 
 
 def _protected(p: str) -> bool:
-    while p.endswith("/*"):
-        p = p[:-2]
+    p = re.sub(r"(?:/\.?\*)+$", "", p)
     if p.endswith("/.git"):
         p = p[: -len("/.git")]
     parts = p.split("/")
+    listed = (*BUILTIN_PROTECTED, *_extra_protected())
     return (
-        p in BUILTIN_PROTECTED
-        or p in _extra_protected()
+        any(q == p or q.startswith(p + "/") or fnmatch.fnmatchcase(q, p) for q in listed)
         or (p.startswith(HOME + "/") and len(parts) == 4)
         or (p.startswith(HOME + "/Fun/Projects/") and len(parts) == 6)
         or (p.startswith("/var/lib/hermes/.hermes/profiles/") and len(parts) == 7)
@@ -336,11 +338,11 @@ def _secret_path(raw: str, cwd: str = "") -> str | None:
     base = posixpath.basename(p)
     public = base.endswith(".pub") or base in ("known_hosts", "known_hosts.old", "config", "authorized_keys")
     if (
-        base.endswith(".env")
+        bool(_ENV_FILE_RE.match(base))
         or p.startswith("/run/secrets")
         or p == "/etc/shadow"
         or p.startswith("/etc/shadow-")
-        or ("/.ssh/" in p and not public)
+        or (bool(re.search(r"(?:^|/)\.ssh(?:/|$)", p)) and not public)
         or "/sops/age" in p
     ):
         return p
@@ -435,6 +437,8 @@ def _files_read(name: str, args: list[str], redirects: list[tuple[str, str]]) ->
 
 def _files_sent(name: str, args: list[str], redirects: list[tuple[str, str]]) -> list[str]:
     files = [t for op, t in redirects if op in ("<", "0<")]
+    if name == "ssh":
+        return files
     if name in ("curl", "wget"):
         for i, a in enumerate(args):
             if re.match(r"-[a-zA-Z]*[dFT]|--(data|form|upload-file|post-file|body-file|json)", a):
@@ -486,7 +490,7 @@ def _skips_gate(sub: str, args: list[str]) -> bool:
             skip = False
         elif a == "--":
             return False
-        elif a == "--no-verify":
+        elif a.startswith("--no-v") and "--no-verify".startswith(a):
             return True
         elif a in ("--message", "--file"):
             skip = True
@@ -502,7 +506,7 @@ def _skips_gate(sub: str, args: list[str]) -> bool:
 
 def _force_push(args: list[str]) -> bool:
     for a in args:
-        if a in ("--force", "--mirror") or a.startswith("--force-"):
+        if a in ("--fo", "--for", "--forc", "--force", "--mirror") or a.startswith("--force-"):
             return True
         if re.match(r"-[A-Za-z]*f", a):
             return True
@@ -604,11 +608,11 @@ def _statement(stmt: str, ctx: _Ctx, later: list[str], before: list[str]) -> lis
     quiet = any(op in (">", "1>", "&>", ">&", ">>") for op, t in redirects if t == "/dev/null")
     if quiet:
         return out
-    if (secret := _first_secret(_files_read(name, args, redirects), ctx)) and name in _READERS | _GREPS:
+    if (secret := _first_secret(_files_read(name, args, redirects), ctx)) and name in _READERS | _GREPS | {"tee"}:
         if not _hides_values(name, args):
             out += _unless_hidden([(PRINT, _PRINT_MSG.format(secret))], ctx, later)
-    elif name in ("tar", "gzip", "zip", "gpg", "openssl") and (secret := _first_secret(args, ctx)):
-        out += [f for f in _unless_hidden([(PRINT, _PRINT_MSG.format(secret))], ctx, later) if f[0] == SECRET]
+    elif later and name in ("tar", "gzip", "zip", "gpg", "openssl") and (secret := _first_secret(args, ctx)):
+        out += _unless_hidden([(PRINT, _PRINT_MSG.format(secret))], ctx, later)
 
     to_file = any(">" in op and not op.startswith("2") for op, _ in redirects)
     if not later and not to_file:
@@ -854,7 +858,7 @@ def _hook(*, tool_name: str = "", args=None, **_) -> dict | None:
         findings = _shell_findings(text, ctx) if shell else _code_findings(text, ctx)
     except Exception as exc:  # noqa: BLE001 - the hook must never crash a turn
         logger.warning("jev-gate: rule evaluation failed: %r", exc)
-        if re.search(r"\brm\b|rmtree|push|\.env\b|/run/secrets|\.ssh/|/etc/shadow|sops/age", text):
+        if re.search(r"\brm\b|rmtree|-delete\b|push|--no-v|hookspath|\.env\b|/run/secrets|\.ssh/|/etc/shadow|sops/age", text, re.IGNORECASE):
             return {
                 "action": "block",
                 "message": "jev-gate/block [error]: the rule check itself failed on text that mentions a delete, "
