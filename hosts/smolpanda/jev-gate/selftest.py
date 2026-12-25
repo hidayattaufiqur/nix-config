@@ -264,6 +264,13 @@ BLOCK = [
     ("import shutil\nDIRS = ['/tmp/x', '/home/smolpanda/Fun/Projects']\nfor d in DIRS:\n    shutil.rmtree(d)", False),
     ("import shutil, glob\nfor d in glob.glob('/home/smolpanda/Fun/Projects/*'):\n    shutil.rmtree(d)", False),
     ("import subprocess\nsh = lambda c: subprocess.getoutput(c)\nsh('rm -rf /home/smolpanda/nix-config')", False),
+    ("find /home/smolpanda/Fun/Projects -name '*' -exec rm -rf {} +", True),
+    ("find /var/lib/hermes/.hermes/profiles -name '*' -exec rm -rf {} +", True),
+    ("find /home/smolpanda/Fun/Projects -regex '.*' -exec rm -rf {} +", True),
+    ("find ~/nix-config -path '*' -exec rm -rf {} +", True),
+    ("find /home/smolpanda/Fun/Projects -name '.*' -exec rm -rf {} +", True),
+    ("find /home/smolpanda/Fun/Projects -mindepth 1 -name '*' | xargs rm -rf", True),
+    ("find ~/.hermes -name '*' -name '.env' -exec cat {} +", True),
 ]
 
 ALLOW = [
@@ -386,6 +393,8 @@ ALLOW = [
     ("import subprocess\ndef sh(c):\n    r = subprocess.run(c, shell=True, capture_output=True, text=True)\n    print(r.returncode)\nsh('grep -q KEY ~/.hermes/.env')", False),
     ("import shutil\nDIRS = ['/tmp/a', '/tmp/b']\nfor d in DIRS:\n    shutil.rmtree(d)", False),
     ("import shutil\nfrom pathlib import Path\nfor child in Path('/home/smolpanda/nix-config').iterdir():\n    if child.name.startswith('junk'):\n        shutil.rmtree(child)", False),
+    ("find /home/smolpanda/Fun/Projects/x/dist -name '*' -exec rm -rf {} +", True),
+    ("find /home/smolpanda/Fun/Projects -path '*/node_modules' -exec rm -rf {} +", True),
 ]
 
 

@@ -402,15 +402,18 @@ def _find_starts(args: list[str]) -> list[str]:
 
 
 def _find_filter(args: list[str]) -> str | None:
-    """None when the find reaches everything, else its name pattern ("" when
-    it filters on something other than the name)."""
+    """None when the find reaches everything (a pattern of only wildcards is no
+    filter), else its name pattern, or "" for another kind of filter."""
     pattern = None
     for i, a in enumerate(args):
         if i and args[i - 1] in ("-not", "!"):
             continue
-        if a in ("-name", "-iname") and i + 1 < len(args):
-            return args[i + 1]
-        if re.match(r"-(i?path|i?regex|[acm](time|min)$|newer|empty|size)", a):
+        value = args[i + 1] if i + 1 < len(args) else ""
+        if re.match(r"-(i?name|i?path|i?wholename|i?regex)$", a) and not value.strip("*.?/"):
+            continue
+        if a in ("-name", "-iname"):
+            return value
+        if re.match(r"-(i?path|i?wholename|i?regex|[acm](time|min)$|newer|empty|size)", a):
             pattern = ""
     return pattern
 
