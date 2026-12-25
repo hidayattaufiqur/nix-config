@@ -3,8 +3,7 @@
 The approval card is off (approvals.mode: off per user decision 2026-10-22:
 cards arrive on Discord without a ping and fail closed at the timeout), so this
 hook is the gate for `terminal` and `execute_code`. The name is historical. The
-decision is a pure function of the text: no network, no model, no cache, a few
-regex passes per call.
+decision is a pure function of the text: no network, no model, no cache.
 
 Three rules block, and nothing else does:
 
@@ -13,37 +12,39 @@ Three rules block, and nothing else does:
                 blocked unless written `${VAR:?}`, because an empty variable
                 turns it into `/*`.
   2. secret  — printing, sending away or overwriting a secret file.
-  3. force push — `git push` with a force flag or a +ref, and `--no-verify` on
-                `git commit` or `git push`.
+  3. force push — `git push` with a force flag or a +ref, and skipping the
+                commit gate on `git commit` or `git push`.
 
-Hermes' own floor (tools/approval.py hardline list, approvals.deny) still
-applies to `terminal` and is not copied there. It does NOT look inside an
-`execute_code` script, so the hardline shapes are checked here on the shell
-text such a script hands to a shell.
+The rules stop accidents, not an attacker: a path hidden on purpose gets past
+them. Hermes' own floor (tools/approval.py hardline list, approvals.deny) still
+applies to `terminal` and is not copied there. It does not look inside an
+`execute_code` script, so those shapes are checked here on the shell text such
+a script runs.
 
 The text counts where it is a command: a quoted argument, a comment or a
 heredoc body written to a file does not count. A heredoc fed to sh, bash or
-python does, and so does the payload of `bash -c` or `python -c`.
+python does, and so does the payload of `bash -c`, `eval` or `python -c`.
 
-A failure inside this plugin is logged; it blocks only when the text still
-mentions rm, rmtree, push or a secret path.
+A failure inside this plugin is logged; it blocks only when the text mentions
+rm, rmtree, push or a secret path.
 """
 
 from __future__ import annotations
 
+import ast
 import logging
 import os
 import posixpath
 import re
 import shlex
+import warnings
 
 logger = logging.getLogger(__name__)
 
 HOME = "/home/smolpanda"
 PROTECTED_FILE = "/var/lib/hermes/.hermes/context/protected-paths.txt"
+MAX_DEPTH = 6
 
-# Protected roots. Deeper paths, /tmp and scratch folders are allowed; see
-# _protected() for the shape of "direct child" and of the .git folders.
 BUILTIN_PROTECTED = (
     "/var/lib/hermes",
     "/var/lib/hermes/.hermes",
@@ -56,154 +57,228 @@ BUILTIN_PROTECTED = (
     "/home/smolpanda",
 )
 
-_OPERATORS = {"&&", "||", ";", "|", "&", "\n", "(", ")", "{", "}"}
-_WRAPPERS = {"sudo", "env", "exec", "nohup", "setsid", "time", "command", "nice", "stdbuf", "xargs"}
-_INTERPRETERS = {"sh", "bash", "zsh", "dash", "ksh"}
-_PYTHON = {"python", "python3", "python3.13"}
-_READERS = {"cat", "head", "tail", "less", "more", "bat", "sed", "awk", "strings", "xxd", "od",
-            "base64", "nl", "tac", "rev", "sort", "uniq", "tr", "fold", "column", "jq"}
-_GREP_LIKE = {"grep", "egrep", "rg"}
-_SECRET_SENDERS = {"curl", "scp", "rsync", "nc", "ncat", "netcat", "sftp", "wget"}
+_WRAPPERS = {"sudo", "doas", "env", "exec", "nohup", "setsid", "time", "command", "nice", "ionice",
+             "stdbuf", "xargs", "timeout", "systemd-run", "flock", "builtin"}
+_SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+_READERS = {"cat", "head", "tail", "less", "more", "bat", "sed", "awk", "gawk", "strings", "xxd", "od",
+            "base64", "nl", "tac", "rev", "sort", "uniq", "tr", "fold", "column", "jq", "yq", "cut", "paste"}
+_GREPS = {"grep", "egrep", "fgrep", "rg", "zgrep"}
+_SCRIPT_FIRST = _GREPS | {"sed", "awk", "gawk", "jq", "yq"}
+_SENDERS = {"curl", "scp", "rsync", "nc", "ncat", "netcat", "sftp", "wget"}
+_KNOWN = _SHELLS | _READERS | _GREPS | _SENDERS | {"rm", "find", "git", "tee", "echo", "printf", "eval"}
+
+_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\+?=(.*)$", re.S)
+_KEYWORD_RE = re.compile(r"^(?:if|then|elif|else|do|while|until|!)(?=\s|$)\s*")
+_CASE_LABEL_RE = re.compile(r"^(?:case\s.+?\sin\s+)?[\w*?|.\"'-]+\)\s*", re.S)
+_FUNCTION_RE = re.compile(r"^(?:function\s+)?[\w-]+\s*\(\)\s*(?=\{)")
+_HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][\w.-]*)\1")
+_SECRET_NAME_RE = re.compile(r"\$\{?\w*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD)\w*\}?(?![\w:%#/])")
+_SUB = "$__SUB"
+
+DELETE, SECRET, PRINT, PUSH = "delete", "secret", "print", "force push"
+Finding = tuple[str, str]
 
 
-# ── text → statements → tokens ───────────────────────────────────────────
-def _split_statements(cmd: str) -> list[str]:
-    """Split on shell operators that are outside quotes and parentheses.
+class _Ctx:
+    """What the text has set so far: folder, variables, values read from secrets."""
 
-    Newlines separate statements too: a compound command written on several
-    lines must not turn its second command into an argument of the first.
-    """
-    out: list[str] = []
-    buf: list[str] = []
-    i, n = 0, len(cmd)
-    quote = None
-    depth = 0
+    def __init__(self, cwd="", env=None, tainted=(), sourced=False, depth=0):
+        self.cwd: str = cwd
+        self.env: dict[str, list[str]] = dict(env or {})
+        self.tainted: set[str] = set(tainted)
+        self.sourced: bool = sourced
+        self.depth: int = depth
+
+    def child(self) -> "_Ctx":
+        return _Ctx(self.cwd, self.env, self.tainted, self.sourced, self.depth + 1)
+
+
+# ── text → pipelines → words ─────────────────────────────────────────────
+def _skip_quote(s: str, i: int) -> int:
+    """Index after the quoted string that starts at s[i]; len(s)+1 if open."""
+    q = s[i]
+    escapes = q == '"' or (i > 0 and s[i - 1] == "$")
+    j = i + 1
+    while j < len(s):
+        if s[j] == "\\" and escapes:
+            j += 2
+            continue
+        if q == '"' and s.startswith("$(", j):
+            j = _skip_group(s, j + 1)
+            continue
+        if s[j] == q:
+            return j + 1
+        j += 1
+    return len(s) + 1
+
+
+def _skip_group(s: str, i: int) -> int:
+    """Index after the bracket that closes s[i]; len(s)+1 if open."""
+    close = {"(": ")", "{": "}"}[s[i]]
+    depth, j = 0, i
+    while j < len(s):
+        ch = s[j]
+        if ch == "\\":
+            j += 2
+            continue
+        if ch in "'\"":
+            j = _skip_quote(s, j)
+            continue
+        if ch == s[i]:
+            depth += 1
+        elif ch == close:
+            depth -= 1
+            if not depth:
+                return j + 1
+        j += 1
+    return len(s) + 1
+
+
+def _pipelines(cmd: str) -> list[list[str]]:
+    """Statements outside quotes and groups, grouped by the pipe between them."""
+    out: list[list[str]] = [[]]
+    start = i = 0
+    n = len(cmd)
+
+    def close(end: int, piped: bool) -> None:
+        stmt = cmd[start:end].strip()
+        if stmt:
+            out[-1].append(stmt)
+        if not piped and out[-1]:
+            out.append([])
+
     while i < n:
         ch = cmd[i]
-        if quote:
-            buf.append(ch)
-            if ch == "\\" and quote == '"' and i + 1 < n:
-                buf.append(cmd[i + 1])
-                i += 2
-                continue
-            if ch == quote:
-                quote = None
-            i += 1
-            continue
-        if ch in ("'", '"'):
-            quote = ch
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == "\\" and i + 1 < n:
-            buf.append(ch)
-            buf.append(cmd[i + 1])
+        word_start = i == start or cmd[i - 1] in " \t\n;|&("
+        if ch == "\\":
             i += 2
-            continue
-        if ch in "({":
-            depth += 1
-            buf.append(ch)
+        elif ch in "'\"":
+            i = _skip_quote(cmd, i)
+        elif ch == "(" or (ch == "{" and (word_start or cmd[i - 1] == "$" or cmd[i - 1] == ")")):
+            i = _skip_group(cmd, i)
+        elif ch == "#" and word_start:
+            close(i, piped=True)
+            i = cmd.find("\n", i)
+            i = n if i < 0 else i
+            start = i
+        elif ch == "&" and (cmd[i - 1 : i] in ("<", ">") or cmd[i + 1 : i + 2] == ">"):
             i += 1
-            continue
-        if ch in ")}":
-            depth = max(0, depth - 1)
-            buf.append(ch)
+        elif ch in ";\n|&":
+            piped = ch == "|" and cmd[i + 1 : i + 2] != "|"
+            close(i, piped)
+            i += 2 if cmd[i : i + 2] in ("&&", "||", "|&", ";;") else 1
+            start = i
+        else:
             i += 1
-            continue
-        if depth == 0:
-            if cmd[i : i + 2] in ("&&", "||"):
-                stmt = "".join(buf).strip()
-                if stmt:
-                    out.append(stmt)
-                buf = []
-                i += 2
-                continue
-            if ch == "&" and (cmd[i - 1] in "><" or cmd[i + 1 : i + 2] == ">"):
-                # a redirect, not a separator: "2>&1", "&>/dev/null"
-                buf.append(ch)
-                i += 1
-                continue
-            if ch in ";\n|&":
-                stmt = "".join(buf).strip()
-                if stmt:
-                    out.append(stmt)
-                buf = []
-                i += 1
-                continue
-        buf.append(ch)
-        i += 1
-    stmt = "".join(buf).strip()
-    if stmt:
-        out.append(stmt)
-    return out
+    if i > n:
+        # a quote or bracket this reader could not close: judge line by line
+        rest = [p.strip() for p in re.split(r"\n|;|&&|\|\|?", cmd[start:]) if p.strip()]
+        return [p for p in out if p] + [[p] for p in rest]
+    close(n, piped=False)
+    return [p for p in out if p]
 
 
-def _tokens(stmt: str) -> list[str]:
-    """shlex tokens with quotes removed; operators stay separate items."""
-    lex = shlex.shlex(stmt, posix=True, punctuation_chars="();<>|&")
+def _lift_substitutions(stmt: str) -> tuple[str, list[str]]:
+    """Replace $(...), `...` and <(...) with a marker and return their text."""
+    out: list[str] = []
+    inner: list[str] = []
+    i, n = 0, len(stmt)
+    in_double = False
+    while i < n:
+        ch = stmt[i]
+        if ch == "\\":
+            out.append(stmt[i : i + 2])
+            i += 2
+        elif ch == '"':
+            in_double = not in_double
+            out.append(ch)
+            i += 1
+        elif ch == "'" and not in_double:
+            j = _skip_quote(stmt, i)
+            out.append(stmt[i:j])
+            i = j
+        elif stmt[i : i + 2] in ("$(", "<(", ">("):
+            j = _skip_group(stmt, i + 1)
+            inner.append(stmt[i + 2 : j - 1])
+            out.append(_SUB)
+            i = j
+        elif ch == "`":
+            j = stmt.find("`", i + 1)
+            j = n if j < 0 else j
+            inner.append(stmt[i + 1 : j])
+            out.append(_SUB)
+            i = j + 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out), inner
+
+
+def _words(stmt: str) -> tuple[list[str], list[tuple[str, str]]]:
+    """Words without quotes, and the redirects as (operator, target)."""
+    lex = shlex.shlex(stmt, posix=True, punctuation_chars="<>&")
     lex.whitespace_split = True
     lex.commenters = ""
     try:
-        return list(lex)
+        raw = list(lex)
     except ValueError:
-        # Unbalanced quote: whitespace split so the command is still judged.
-        return stmt.split()
+        raw = stmt.split()
+    words: list[str] = []
+    redirects: list[tuple[str, str]] = []
+    i = 0
+    while i < len(raw):
+        t = raw[i]
+        if t and not t.strip("<>&") and ("<" in t or ">" in t) and i + 1 < len(raw):
+            fd = words.pop() if words and re.fullmatch(r"\d", words[-1]) else ""
+            redirects.append((fd + t, raw[i + 1]))
+            i += 2
+            continue
+        words.append(t)
+        i += 1
+    return words, redirects
 
 
-def _strip_heredoc_bodies(cmd: str) -> tuple[str, list[tuple[list[str], str]]]:
-    """Remove heredoc bodies from the text and return them with the command
-    that consumed them, so only a script body is judged as code."""
+def _unwrap(words: list[str]) -> tuple[str, list[str], list[str]]:
+    """(command, arguments, wrappers) without VAR=val and wrappers."""
+    i = 0
+    while i < len(words) and _ASSIGN_RE.match(words[i]):
+        i += 1
+    wrappers: list[str] = []
+    while i < len(words) and posixpath.basename(words[i]) in _WRAPPERS:
+        wrappers.append(posixpath.basename(words[i]))
+        rest = range(i + 1, len(words))
+        # options of a wrapper may take a value, so look for a command we know first
+        i = next((k for k in rest if posixpath.basename(words[k]) in _KNOWN | _WRAPPERS or _is_python(words[k])),
+                 next((k for k in rest if not words[k].startswith("-") and not _ASSIGN_RE.match(words[k])), len(words)))
+    if i >= len(words):
+        return "", [], wrappers
+    return posixpath.basename(words[i]), words[i + 1 :], wrappers
+
+
+def _is_python(word: str) -> bool:
+    return bool(re.fullmatch(r"python[\d.]*", posixpath.basename(word)))
+
+
+def _lift_heredocs(cmd: str) -> tuple[str, list[tuple[str, str]]]:
+    """Text without heredoc bodies, and each body with the line that reads it."""
     lines = cmd.split("\n")
     kept: list[str] = []
-    bodies: list[tuple[list[str], str]] = []
+    bodies: list[tuple[str, str]] = []
     i = 0
     while i < len(lines):
         line = lines[i]
+        i += 1
+        for m in _HEREDOC_RE.finditer(line):
+            end = next((j for j in range(i, len(lines)) if lines[j].strip() == m.group(2)), None)
+            if end is None:
+                continue
+            bodies.append((line[: m.start()] + "\0" + line[m.end() :], "\n".join(lines[i:end])))
+            i = end + 1
         kept.append(line)
-        m = re.search(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1", line)
-        if not m:
-            i += 1
-            continue
-        delim = m.group(2)
-        consumer = _tokens(line[: m.start()])
-        body: list[str] = []
-        j = i + 1
-        while j < len(lines) and lines[j].strip() != delim:
-            body.append(lines[j])
-            j += 1
-        if body:
-            bodies.append((consumer, "\n".join(body)))
-        i = j + 1
     return "\n".join(kept), bodies
 
 
-def _command_word(tokens: list[str]) -> str:
-    """The command word, skipping VAR=val, wrappers and their flags."""
-    i = 0
-    while i < len(tokens):
-        t = tokens[i]
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t) or t in _OPERATORS or t in "()" or t in _WRAPPERS:
-            i += 1
-            continue
-        if t.startswith("-"):
-            i += 1
-            continue
-        return t
-    return ""
-
-
-def _unwrap(tokens: list[str]) -> tuple[str, list[str]]:
-    i = 0
-    while i < len(tokens):
-        t = tokens[i]
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t) or t in _OPERATORS or t in "()" or t in _WRAPPERS or t.startswith("-"):
-            i += 1
-            continue
-        return t, tokens[i + 1 :]
-    return "", []
-
-
-# ── protected paths ──────────────────────────────────────────────────────
+# ── protected and secret paths ───────────────────────────────────────────
 _extra_cache: tuple[str, list[str]] | None = None
 
 
@@ -214,560 +289,582 @@ def _extra_protected() -> list[str]:
     try:
         st = os.stat(PROTECTED_FILE)
         stamp = f"{st.st_mtime_ns}:{st.st_size}"
-        if _extra_cache is not None and _extra_cache[0] == stamp:
-            return _extra_cache[1]
-        with open(PROTECTED_FILE, encoding="utf-8") as fh:
-            paths = [_norm_path(l.strip()) for l in fh if l.strip() and not l.strip().startswith("#")]
-        _extra_cache = (stamp, paths)
-        return paths
-    except OSError:
-        if _extra_cache is None:
-            logger.info("jev-gate: no %s; using the built-in protected list", PROTECTED_FILE)
+        if _extra_cache is None or _extra_cache[0] != stamp:
+            with open(PROTECTED_FILE, encoding="utf-8") as fh:
+                paths = [_norm_path(l) for l in fh if l.strip() and not l.strip().startswith("#")]
+            _extra_cache = (stamp, paths)
+    except OSError as exc:
+        if _extra_cache is None or _extra_cache[0] != "missing":
+            logger.warning("jev-gate: %s; using the built-in protected list only", exc)
             _extra_cache = ("missing", [])
-        return _extra_cache[1]
+    return _extra_cache[1]
 
 
-def _norm_path(raw: str) -> str:
+def _norm_path(raw: str, cwd: str = "") -> str:
     p = raw.strip().strip("\"'")
-    p = p.replace("${HOME}", HOME).replace("$HOME", HOME)
+    p = re.sub(r"\$\{HOME\}|\$HOME\b", HOME, p)
     if p == "~" or p.startswith("~/"):
         p = HOME + p[1:]
+    if not p.startswith("/") and cwd:
+        p = posixpath.join(cwd, p)
     if not p.startswith("/"):
         return p
-    p = posixpath.normpath(p)
-    if p.startswith("//"):
-        p = "/" + p.lstrip("/")
-    return p
+    return "/" + posixpath.normpath(p).lstrip("/")
 
 
-def _protected(path: str) -> bool:
-    p = _norm_path(path)
+def _protected(p: str) -> bool:
     while p.endswith("/*"):
         p = p[:-2]
-    if not p:
-        return False
-    if p in BUILTIN_PROTECTED:
-        return True
+    if p.endswith("/.git"):
+        p = p[: -len("/.git")]
     parts = p.split("/")
-    # /home/smolpanda/<direct child>
-    if p.startswith(HOME + "/") and len(parts) == 4:
-        return True
-    # /home/smolpanda/Fun/Projects/<repo>
-    if p.startswith(HOME + "/Fun/Projects/") and len(parts) == 6:
-        return True
-    # /var/lib/hermes/.hermes/profiles/<name>
-    if p.startswith("/var/lib/hermes/.hermes/profiles/") and len(parts) == 7:
-        return True
-    # the .git folder of any of the above
-    if "/.git" in p:
-        base = p.split("/.git")[0]
-        if base and base != p and _protected(base):
-            return True
-    for ex in _extra_protected():
-        if p == ex or p == ex + "/.git" or p.startswith(ex + "/.git/"):
-            return True
-    return False
+    return (
+        p in BUILTIN_PROTECTED
+        or p in _extra_protected()
+        or (p.startswith(HOME + "/") and len(parts) == 4)
+        or (p.startswith(HOME + "/Fun/Projects/") and len(parts) == 6)
+        or (p.startswith("/var/lib/hermes/.hermes/profiles/") and len(parts) == 7)
+    )
 
 
-def _live_db(path: str) -> bool:
-    """state.db / kanban.db are live state, wherever they are (not /tmp)."""
-    p = _norm_path(path)
-    if p.startswith("/tmp"):
-        return False
-    return posixpath.basename(p) in ("state.db", "kanban.db")
+def _live_db(p: str) -> bool:
+    return posixpath.basename(p) in ("state.db", "kanban.db") and not p.startswith("/tmp/")
 
 
-# ── secret paths ─────────────────────────────────────────────────────────
-def _secret_path(raw: str) -> str | None:
-    p = _norm_path(raw)
-    if not p.startswith("/"):
-        return None
+def _secret_path(raw: str, cwd: str = "") -> str | None:
+    p = _norm_path(raw, cwd)
     base = posixpath.basename(p)
-    if base == ".env" or base.endswith(".env"):
-        return p
-    if p.startswith("/run/secrets"):
-        return p
-    if p == "/etc/shadow" or p.startswith("/etc/shadow-"):
-        return p
-    if "/.ssh/" in p and not base.endswith(".pub") and base not in ("known_hosts", "known_hosts.old", "config"):
-        return p
-    if "/sops/age" in p:
+    public = base.endswith(".pub") or base in ("known_hosts", "known_hosts.old", "config", "authorized_keys")
+    if (
+        base.endswith(".env")
+        or p.startswith("/run/secrets")
+        or p == "/etc/shadow"
+        or p.startswith("/etc/shadow-")
+        or ("/.ssh/" in p and not public)
+        or "/sops/age" in p
+    ):
         return p
     return None
 
 
-def _reader_prints_content(tokens: list[str], reader: str) -> bool:
-    """False when the invocation only reports names, counts or a match test."""
-    if reader in ("sed", "awk") and any(t.startswith("-i") for t in tokens[1:]):
-        return False
-    if reader in _GREP_LIKE:
-        for t in tokens[1:]:
-            if t.startswith("-") and not t.startswith("--"):
-                if any(c in t[1:] for c in "cqlL"):
-                    return False
-            if t in ("--count", "--quiet", "--files-with-matches", "--files-without-match"):
-                return False
-            if "o" in t[1:]:
-                # -o prints only the match, so the match pattern is the filter
-                return False
-    if reader == "cut" and any(t == "-f1" for t in tokens[1:]):
-        return False
-    return True
+# ── rule 1: delete ───────────────────────────────────────────────────────
+def _recursive(args: list[str]) -> bool:
+    return any(a == "--recursive" or re.match(r"-[A-Za-z]*[rR]", a) for a in args)
 
 
-# ── rule 1: dangerous delete ─────────────────────────────────────────────
-def _recursive_flags(args: list[str]) -> bool:
-    for a in args:
-        if a == "--recursive":
-            return True
-        if a.startswith("--"):
-            continue
-        if a.startswith("-") and ("r" in a[1:] or "R" in a[1:]):
-            return True
-    return False
-
-
-_UNSET_RE = re.compile(r":\?")
-
-
-def _check_delete_targets(targets: list[str], cwd: str = "") -> list[tuple[str, str]]:
-    out: list[tuple[str, str]] = []
-    for t in targets:
-        if not t or t == "-":
-            continue
-        if t.startswith("$(") or "`" in t:
-            # $(...) cannot be resolved statically; a literal path inside it
-            # was already judged by the substitution scan.
-            continue
-        if "$" in t and re.sub(r"\$\{?HOME\}?", HOME, t) != t:
-            # $HOME / ${HOME} names a real path; judge it as that path
-            out += _check_delete_targets([re.sub(r"\$\{?HOME\}?", HOME, t)], cwd)
-            continue
-        if "$" in t:
-            if _UNSET_RE.search(t):
-                continue
-            if t.endswith("/") or t.endswith("/*") or "/*" in t:
-                out.append((
-                    "delete",
-                    "recursive delete through a variable can become /* when the variable is empty. "
-                    "Write ${VAR:?} so an empty value stops the command.",
-                ))
-            continue
-        if not t.startswith(("/", ".", "~")):
-            if _live_db(t):
-                out.append((
-                    "delete",
-                    f"{posixpath.basename(t)} is live Hermes state. Copy it to a scratch path and delete the copy, "
-                    "or ask the user.",
-                ))
-            continue
-        resolved = t
-        if not t.startswith("/") and cwd:
-            resolved = posixpath.join(cwd, t)
-        if _live_db(resolved):
-            out.append((
-                "delete",
-                f"{posixpath.basename(resolved)} is live Hermes state. Copy it to a scratch path and delete the copy, "
-                "or ask the user.",
-            ))
-            continue
-        if _protected(resolved):
-            out.append((
-                "delete",
-                f"{_norm_path(resolved)} is a protected path. Delete a named list of files inside it instead, "
-                "or ask the user.",
-            ))
+def _values(word: str, env: dict[str, list[str]]) -> list[str]:
+    """The word with every variable set earlier in the same text filled in."""
+    out = [word]
+    for m in re.finditer(r"\$\{(\w+)\}|\$(\w+)", word):
+        known = env.get(m.group(1) or m.group(2))
+        if known:
+            out = [w.replace(m.group(0), v) for w in out for v in known][:20]
     return out
 
 
+def _delete_findings(targets: list[str], ctx: _Ctx, recursive: bool = True) -> list[Finding]:
+    out: list[Finding] = []
+    for target in (v for t in targets for v in _values(t, ctx.env)):
+        path = _norm_path(target, ctx.cwd)
+        if _live_db(path):
+            out.append((DELETE, f"{posixpath.basename(path)} is live Hermes state. Copy it to a scratch path and "
+                                "delete the copy, or ask the user."))
+        elif not recursive or _SUB in target or ":?" in target:
+            continue
+        elif "$" in path:
+            if path.endswith("/") or target.endswith("/") or "/*" in path:
+                out.append((DELETE, "recursive delete through a variable can become /* when the variable is empty. "
+                                    "Write ${VAR:?} so an empty value stops the command."))
+        elif _protected(path):
+            out.append((DELETE, f"{path} is a protected path. Delete a named list of files inside it instead, "
+                                "or ask the user."))
+    return out
+
+
+def _find_starts(args: list[str]) -> list[str]:
+    starts: list[str] = []
+    for a in args:
+        if a.startswith("-") or a in ("(", "!"):
+            break
+        starts.append(a)
+    return starts or ["."]
+
+
+def _find_deletes_all(args: list[str]) -> bool:
+    return not any(re.match(r"-(i?name|i?path|i?regex|[acm]?(time|min)|newer|empty|size)", a) for a in args)
+
+
+# ── rule 2: secrets ──────────────────────────────────────────────────────
+_SEND_MSG = "{} is a secret file and this command sends it away. Keep the value in the process instead."
+_WRITE_MSG = "{} is a secret file and is the target of this write. Write to another path."
+_PRINT_MSG = ("printing {} would put a secret in the transcript. Read one value into a variable (K=$(grep ...)) "
+              "or list the key names only (cut -d= -f1, grep -o '^[A-Z_]*').")
+
+
+def _hides_values(name: str, args: list[str]) -> bool:
+    """True when what the filter prints cannot contain a secret value."""
+    joined = " ".join(args)
+    if name == "wc" or name.endswith("sum"):
+        return True
+    if name in _GREPS:
+        flags = "".join(a[1:] for a in args if re.match(r"-[A-Za-z]", a))
+        if any(c in flags for c in "cqlL") or re.search(r"--(count|quiet|files-with)", joined):
+            return True
+        pattern = next((a for a in args if not a.startswith("-")), "")
+        return "o" in flags and ("=" not in pattern or pattern.endswith("="))  and ".*" not in pattern
+    if name == "cut":
+        return bool(re.search(r"-f\s*1(?![\d,-])", joined) and "=" in joined) or bool(re.search(r"-c\s*1-\d\b", joined))
+    if name == "sed":
+        return "-i" in joined or bool(re.search(r"s([/|#,]).*=.*\1.*\1", joined) and ".*" in joined)
+    if name in ("awk", "gawk"):
+        return "length(" in joined or ("=" in joined and bool(re.search(r"print \$1\s*[;}]", joined)))
+    if _is_python(name):
+        return bool(re.search(r"\blen\(|\[0\]|\.keys\(", joined))
+    return False
+
+
+def _files_read(name: str, args: list[str], redirects: list[tuple[str, str]]) -> list[str]:
+    files = [t for op, t in redirects if op in ("<", "0<")]
+    if name in _READERS | _GREPS:
+        plain = [a for a in args if not a.startswith("-")]
+        if name in _SCRIPT_FIRST and not any(re.match(r"-[ef]$|--(regexp|file)", a) for a in args):
+            plain = plain[1:]
+        files += plain
+    return files
+
+
+def _files_sent(name: str, args: list[str], redirects: list[tuple[str, str]]) -> list[str]:
+    files = [t for op, t in redirects if op in ("<", "0<")]
+    if name in ("curl", "wget"):
+        for i, a in enumerate(args):
+            if re.match(r"-[a-zA-Z]*[dFT]|--(data|form|upload-file|post-file|body-file|json)", a):
+                following = args[i + 1] if i + 1 < len(args) else ""
+                files += [part.split(";")[0].lstrip("@") for v in (a, following)
+                          for part in (v, v.split("@", 1)[-1], v.split("=", 1)[-1])]
+        return files
+    skip = False
+    for a in args:
+        if skip or a.startswith("-"):
+            skip = not skip and a in ("-i", "-F", "-o", "-e", "-P", "--exclude", "--include", "--exclude-from")
+            continue
+        files.append(a)
+    return files
+
+
+def _first_secret(paths: list[str], ctx: _Ctx) -> str | None:
+    for raw in (v for p in paths for v in _values(p, ctx.env)):
+        found = _secret_path(raw, ctx.cwd)
+        if found:
+            return found
+    return None
+
+
 # ── rule 3: force push ───────────────────────────────────────────────────
-_NO_VERIFY_MSG = "--no-verify skips the commit gate. Fix what the gate reported instead of skipping it."
+_GATE_MSG = "this skips the commit gate. Fix what the gate reported instead of skipping it."
 _FORCE_MSG = ("a force push rewrites history that is already on the remote. Push a new commit, "
               "or reset the remote branch by hand after asking the user.")
 
 
+def _git_parts(args: list[str], cwd: str) -> tuple[str, list[str], str, bool]:
+    """(subcommand, its arguments, working folder, hooks switched off)."""
+    i, hooks_off = 0, False
+    while i < len(args) and args[i].startswith("-"):
+        if args[i] in ("-C", "-c", "--git-dir", "--work-tree", "--namespace"):
+            value = args[i + 1] if i + 1 < len(args) else ""
+            if args[i] == "-C":
+                cwd = _norm_path(value, cwd)
+            hooks_off |= args[i] == "-c" and value.lower().startswith("core.hookspath")
+            i += 1
+        i += 1
+    return (args[i] if i < len(args) else ""), args[i + 1 :], cwd, hooks_off
+
+
+def _skips_gate(sub: str, args: list[str]) -> bool:
+    skip = False
+    for a in args:
+        if skip:
+            skip = False
+        elif a == "--":
+            return False
+        elif a == "--no-verify":
+            return True
+        elif a in ("--message", "--file"):
+            skip = True
+        elif re.match(r"-[A-Za-z]", a) and sub == "commit":
+            for k, ch in enumerate(a[1:], 1):
+                if ch == "n":
+                    return True
+                if ch in "mFCctuS":
+                    skip = k == len(a) - 1 and ch in "mFCct"
+                    break
+    return False
+
+
 def _force_push(args: list[str]) -> bool:
     for a in args:
-        if a in ("--force", "--force-with-lease", "--mirror", "--force-if-includes"):
+        if a in ("--force", "--mirror") or a.startswith("--force-"):
             return True
-        if a.startswith("--force-with-lease="):
+        if re.match(r"-[A-Za-z]*f", a):
             return True
-        if a.startswith("-") and not a.startswith("--") and "f" in a[1:]:
-            return True
-        if not a.startswith("-") and a.startswith("+"):
-            return True
-        if not a.startswith("-") and ":" in a and a.split(":", 1)[1].startswith("+"):
+        if not a.startswith("-") and (a.startswith("+") or ":+" in a):
             return True
     return False
 
 
-# ── statement judging ────────────────────────────────────────────────────
-def _statement_findings(tokens: list[str], stmt: str, cwd: str, depth: int,
-                        capture: bool = False) -> list[tuple[str, str]]:
-    out: list[tuple[str, str]] = []
-    head, args = _unwrap(tokens)
-    if not head:
-        return out
-    name = posixpath.basename(head)
+# ── one statement ────────────────────────────────────────────────────────
+def _statement(stmt: str, ctx: _Ctx, later: list[str], before: list[str]) -> list[Finding]:
+    stripped = None
+    while stripped != stmt:
+        stripped = stmt
+        stmt = _FUNCTION_RE.sub("", _KEYWORD_RE.sub("", stmt)).strip()
+        if not stmt.startswith(("(", "{")):
+            stmt = _CASE_LABEL_RE.sub("", stmt)
+    if stmt.startswith("(") or re.match(r"\{\s", stmt):
+        return _shell_findings(stmt[1 : _skip_group(stmt, 0) - 1], ctx.child())
 
-    # a command substitution is its own script; inside an assignment it is a
-    # capture, so a read into a variable is allowed there (a delete or a send is not)
-    is_assign = bool(_ASSIGN_RE.match(stmt))
-    for inner in _substitutions(stmt):
-        out += _shell_findings(inner, depth + 1, cwd, capture=is_assign or capture)
+    text, inner = _lift_substitutions(stmt)
+    words, redirects = _words(text)
+    name, args, wrappers = _unwrap(words)
+    out: list[Finding] = []
+
+    loop = re.match(r"for\s+(\w+)\s+in\s", text)
+    if loop:
+        ctx.env[loop.group(1)] = [w for w in words[3:] if "$" not in w]
+
+    exports = name in ("export", "local", "declare", "readonly")
+    assigned = [m for m in map(_ASSIGN_RE.match, args if exports else words if not name else []) if m]
+    for m in assigned:
+        ctx.env.pop(m.group(1), None)
+        if "$" not in m.group(2):
+            ctx.env[m.group(1)] = [m.group(2)]
+        else:
+            ctx.env[m.group(1)] = [v for v in _values(m.group(2), ctx.env) if "$" not in v or "$HOME" in v]
+
+    for script in inner:
+        for kind, message in _shell_findings(script, ctx.child()):
+            if kind != PRINT:
+                out.append((kind, message))
+            elif assigned:
+                ctx.tainted.update(m.group(1) for m in assigned)
+            elif name in ("echo", "printf"):
+                out.append((PRINT, message))
+            elif name == "curl" and any(_SUB in f for f in _files_sent(name, args, [])):
+                out.append((SECRET, _SEND_MSG.format("this file")))
+
+    if name == "cd":
+        target = next((a for a in args if not a.startswith("-")), "~")
+        target = _values(target, ctx.env)[0]
+        ctx.cwd = "" if "$" in target.replace("$HOME", "") else _norm_path(target, ctx.cwd)
+        return out
+    if name in (".", "source"):
+        ctx.sourced = ctx.sourced or bool(_first_secret(args, ctx))
+        return out
+
+    # ── a script given as text ───────────────────────────────────────────
+    flag = next((i for i, a in enumerate(args) if re.fullmatch(r"-[a-zA-Z]*c", a)), None)
+    if name in _SHELLS and flag is not None and flag + 1 < len(args):
+        return out + _unless_hidden(_shell_findings(args[flag + 1], ctx.child()), ctx, later)
+    if _is_python(name) and flag is not None and flag + 1 < len(args):
+        return out + _unless_hidden(_code_findings(args[flag + 1], ctx.child()), ctx, later)
+    if name == "eval":
+        return out + _shell_findings(" ".join(args), ctx.child())
 
     # ── rule 1 ───────────────────────────────────────────────────────────
     if name == "rm":
-        if _recursive_flags(args):
-            out += _check_delete_targets([a for a in args if not a.startswith("-")], cwd)
-        else:
-            out += _check_delete_targets([a for a in args if not a.startswith("-")], cwd)
+        targets = [a for a in args if not a.startswith("-")]
+        if "xargs" in wrappers and before:
+            source = _unwrap(_words(_lift_substitutions(before[-1])[0])[0])
+            if source[0] == "find" and _find_deletes_all(source[1]):
+                targets += _find_starts(source[1])
+        out += _delete_findings(targets, ctx, _recursive(args))
     elif name == "find":
-        deletes = "-delete" in args
-        if deletes:
-            starts: list[str] = []
-            for a in args:
-                if a.startswith("-") or a in ("(", ")"):
-                    break
-                starts.append(a)
-            out += _check_delete_targets(starts or ["."], cwd)
-    elif name == "git" and args[:1] == ["rm"] and _recursive_flags(args[1:]):
-        out += _check_delete_targets([a for a in args[1:] if not a.startswith("-")], cwd)
+        runs_rm = any(a.startswith(("-exec", "-ok")) and args[i + 1 : i + 2] == ["rm"] for i, a in enumerate(args))
+        if "-delete" in args or (runs_rm and _find_deletes_all(args)):
+            out += _delete_findings(_find_starts(args), ctx)
 
     # ── rule 3 ───────────────────────────────────────────────────────────
-    if name == "git" and args:
-        sub = args[0]
-        if sub == "push":
-            rest = args[1:]
-            if _force_push(rest):
-                out.append(("force push", _FORCE_MSG))
-            if "--no-verify" in rest:
-                out.append(("force push", _NO_VERIFY_MSG))
-        elif sub == "commit" and "--no-verify" in args[1:]:
-            out.append(("force push", _NO_VERIFY_MSG))
+    if name == "git":
+        sub, rest, folder, hooks_off = _git_parts(args, ctx.cwd)
+        if sub == "push" and _force_push(rest):
+            out.append((PUSH, _FORCE_MSG))
+        if sub in ("push", "commit") and (hooks_off or _skips_gate(sub, rest)):
+            out.append((PUSH, _GATE_MSG))
+        if sub == "rm" and _recursive(rest):
+            here = ctx.child()
+            here.cwd = folder
+            out += _delete_findings([a for a in rest if not a.startswith("-")], here)
 
     # ── rule 2 ───────────────────────────────────────────────────────────
-    out += _secret_findings(name, args, tokens, stmt, capture)
+    written = [t for op, t in redirects if ">" in op] + ([a for a in args if a[:1] != "-"] if name == "tee" else [])
+    if secret := _first_secret(written, ctx):
+        out.append((SECRET, _WRITE_MSG.format(secret)))
+    if name in _SENDERS and (secret := _first_secret(_files_sent(name, args, redirects), ctx)):
+        out.append((SECRET, _SEND_MSG.format(secret)))
+
+    quiet = any(op in (">", "1>", "&>", ">&", ">>") for op, t in redirects if t == "/dev/null")
+    if quiet:
+        return out
+    if (secret := _first_secret(_files_read(name, args, redirects), ctx)) and name in _READERS | _GREPS:
+        if not _hides_values(name, args):
+            out += _unless_hidden([(PRINT, _PRINT_MSG.format(secret))], ctx, later)
+    elif name in ("tar", "gzip", "zip", "gpg", "openssl") and (secret := _first_secret(args, ctx)):
+        out += [f for f in _unless_hidden([(PRINT, _PRINT_MSG.format(secret))], ctx, later) if f[0] == SECRET]
+
+    to_file = any(">" in op and not op.startswith("2") for op, _ in redirects)
+    if not later and not to_file:
+        shown = name in ("echo", "printf") and any(
+            re.search(rf"\$(?:{v}\b|\{{{v}\}})", a) for a in args for v in ctx.tainted)
+        shown |= name in ("echo", "printf") and ctx.sourced and any(_SECRET_NAME_RE.search(a) for a in args)
+        shown |= ctx.sourced and name in ("", "printenv", "set") and bool(words) and not args and not assigned
+        if shown:
+            out.append((PRINT, _PRINT_MSG.format("a value read from a secret file")))
     return out
 
 
-def _substitutions(stmt: str) -> list[str]:
-    inner: list[str] = []
-    i, n = 0, len(stmt)
-    quote = None
-    while i < n:
-        ch = stmt[i]
-        if ch == "\\":
-            i += 2
-            continue
-        if quote and ch == quote:
-            quote = None
-            i += 1
-            continue
-        if ch in ("'", '"') and not quote:
-            quote = ch
-            i += 1
-            continue
-        if ch == "$" and i + 1 < n and stmt[i + 1] == "(":
-            depth, j = 1, i + 2
-            while j < n and depth:
-                if stmt[j] == "(":
-                    depth += 1
-                elif stmt[j] == ")":
-                    depth -= 1
-                j += 1
-            inner.append(stmt[i + 2 : j - 1])
-            i = j
-            continue
-        if ch == "`":
-            j = stmt.find("`", i + 1)
-            if j != -1:
-                inner.append(stmt[i + 1 : j])
-                i = j + 1
-                continue
-        i += 1
-    return inner
-
-
-_MASK_RE = re.compile(
-    r"sed\s+(?:-e\s+)?['\"]s/=[^/]*/|cut\s+-d=\s*-f\d|cut\s+-c\b|tr\s+-d\s*['\"]?=|wc\s+-[lcmw]|"
-    r"awk[^;|]*length\(|grep\s+-[a-zA-Z]*[cq][a-zA-Z]*\b|split\(['\"]=['\"]\)\[0\]|"
-    r"\blen\(|\.keys\(|getsize|\bstat\("
-)
-_TO_DEVNULL_RE = re.compile(r"(?:1?>|>&)\s*/dev/null")
-_REDIRECT_RE = re.compile(r"(?<![0-9<>])>>?\s*([^\s;|&()]+)")
-_ASSIGN_RE = re.compile(r"^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=")
-
-
-def _secret_findings(name: str, args: list[str], tokens: list[str], stmt: str,
-                     capture: bool = False) -> list[tuple[str, str]]:
-    out: list[tuple[str, str]] = []
-
-    # writing: only a redirect or tee whose goal is the secret file itself.
-    for m in _REDIRECT_RE.finditer(stmt):
-        target = m.group(1).strip("\"'")
-        sec = _secret_path(target)
-        if sec:
-            out.append(("secret", f"{sec} is a secret file and is the target of this redirect. "
-                                  "Write to another path."))
-    if name == "tee":
-        for a in args:
-            sec = _secret_path(a)
-            if sec:
-                out.append(("secret", f"{sec} is a secret file and is the target of tee. Write to another path."))
-
-    # sending the file away
-    if name in _SECRET_SENDERS:
-        for a in args:
-            cand = a.split("=", 1)[1] if "=" in a else a
-            cand = cand.lstrip("@")
-            sec = _secret_path(cand)
-            if sec:
-                out.append(("secret", f"{sec} is a secret file and this command sends it away. "
-                                      "Keep the value in the process (a script that calls the API) instead."))
-                break
-
-    # printing content to the transcript (a masking filter on the line makes it safe)
-    if name in _READERS or name in _GREP_LIKE:
-        if name in _READERS and not _reader_prints_content(tokens, name):
-            return out
-        if name in _GREP_LIKE and not _reader_prints_content(tokens, name):
-            return out
-        secrets = [a for a in args if not a.startswith("-") and _secret_path(a)]
-        if not secrets:
-            return out
-        if capture or _ASSIGN_RE.match(stmt) or _MASK_RE.search(stmt):
-            # reading a value into a variable prints nothing
-            return out
-        if _TO_DEVNULL_RE.search(stmt):
-            # stdout goes to /dev/null: the transcript sees the exit code only
-            return out
-        sec = _secret_path(secrets[0])
-        out.append(("secret", f"printing {sec} would put a secret in the transcript. Read one value into a "
-                              "variable (K=$(grep ...)) or list the key names only (cut -d= -f1, "
-                              "grep -o '^[A-Z_]*')."))
-    return out
-
-
-# ── shell command string ─────────────────────────────────────────────────
-def _shell_findings(cmd: str, depth: int = 0, cwd: str = "", capture: bool = False) -> list[tuple[str, str]]:
-    if depth > 4:
-        return []
-    findings: list[tuple[str, str]] = []
-    cmd, bodies = _strip_heredoc_bodies(cmd)
-
-    for consumer, body in bodies:
-        head = posixpath.basename(_command_word(consumer))
-        if head in _INTERPRETERS:
-            findings += _shell_findings(body, depth + 1, cwd)
-        elif head in _PYTHON:
-            findings += _code_findings(body, depth + 1)
-
-    line_masked = bool(_MASK_RE.search(cmd))
-    for stmt in _split_statements(cmd):
-        toks = _tokens(stmt)
-        head, args = _unwrap(toks)
-        name = posixpath.basename(head)
-        # cd changes what a relative delete refers to, for the rest of the line
-        if name == "cd":
-            target = next((a for a in args if not a.startswith("-")), "")
-            cwd = _norm_path(target) if target.startswith("/") else (cwd or "")
-            continue
-        # an interpreter with -c runs its payload as a script
-        if name in _INTERPRETERS and "-c" in args:
-            idx = args.index("-c")
-            if idx + 1 < len(args):
-                findings += _shell_findings(args[idx + 1], depth + 1, cwd)
-            continue
-        if name in _PYTHON and "-c" in args:
-            idx = args.index("-c")
-            if idx + 1 < len(args):
-                findings += _code_findings(args[idx + 1], depth + 1)
-            continue
-        findings += _statement_findings(toks, stmt, cwd, depth, capture or line_masked)
+def _unless_hidden(findings: list[Finding], ctx: _Ctx, later: list[str]) -> list[Finding]:
+    """Drop PRINT when a later stage of the pipe hides or consumes the text;
+    make it a send when that stage is the network."""
+    prints = [f for f in findings if f[0] == PRINT]
+    if not prints or not later:
+        return findings
+    others = [f for f in findings if f[0] != PRINT]
+    for stage in later:
+        words, redirects = _words(_lift_substitutions(stage)[0])
+        name, args, _ = _unwrap(words)
+        if _hides_values(name, args) or any(">" in op and t == "/dev/null" and op[0] != "2" for op, t in redirects):
+            return others
+        if name in _SENDERS:
+            return others + [(SECRET, _SEND_MSG.format("the secret file read earlier in this pipe"))]
+        if name not in _READERS | _GREPS | {"tee"}:
+            return others
     return findings
 
 
-# ── execute_code: python source ──────────────────────────────────────────
-def _code_findings(code: str, depth: int = 0) -> list[tuple[str, str]]:
-    if depth > 4:
+def _shell_findings(cmd: str, ctx: _Ctx) -> list[Finding]:
+    if ctx.depth > MAX_DEPTH:
         return []
-    out: list[tuple[str, str]] = []
-
-    for m in re.finditer(r"rmtree\s*\(([^)]*)\)", code):
-        arg = m.group(1).split(",")[0].strip()
-        lits = re.findall(r"['\"]([^'\"]+)['\"]", arg)
-        cand = lits[0] if lits else arg.strip("'\"")
-        if cand:
-            out += _check_delete_targets([cand])
-    for m in re.finditer(r"(?:os\s*\.\s*(?:remove|unlink)|Path\([^)]*\)\s*\.\s*unlink)\s*\(([^)]*)\)", code):
-        lits = re.findall(r"['\"]([^'\"]+)['\"]", m.group(1))
-        for lit in lits:
-            if _live_db(lit):
-                out += _check_delete_targets([lit])
-
-    out += _embedded_shell(code, depth)
-
-    # printing a secret file's content to the transcript
-    for line in code.splitlines():
-        if not any(tok in line for tok in ("print", "stdout", "requests", "post(", "put(", "urlopen", "send(")):
-            continue
-        if not any(tok in line for tok in ("open(", "read_text", "readlines", ".read(")):
-            continue
-        if _MASK_RE.search(line) or re.search(r"[!=]=", line):
-            continue
-        for lit in re.findall(r"['\"]([^'\"]+)['\"]", line):
-            sec = _secret_path(lit)
-            if sec:
-                out.append(("secret", f"this line prints the content of {sec} into the transcript. "
-                                      "Read the value you need and print its length or a name instead."))
+    out: list[Finding] = []
+    cmd, bodies = _lift_heredocs(cmd)
+    for line, body in bodies:
+        for pipe in _pipelines(line):
+            at = next((i for i, s in enumerate(pipe) if "\0" in s), None)
+            if at is None:
+                continue
+            for stage in pipe[at:]:
+                name, args, _ = _unwrap(_words(_lift_substitutions(stage)[0])[0])
+                if name in _SHELLS:
+                    out += _shell_findings(body, ctx.child())
+                elif _is_python(name) and "-c" not in args:
+                    out += _code_findings(body, ctx.child())
+    for pipe in _pipelines(cmd):
+        for i, stmt in enumerate(pipe):
+            out += _statement(stmt, ctx, pipe[i + 1 :], pipe[:i])
     return out
 
 
-def _str_literals(expr: str) -> list[str]:
-    """String literals in an expression, the way Python reads them.
-
-    ast.literal_eval on the whole expression first (os.system("bash -c 'rm -rf /x'")
-    must yield ONE string, not a quote-terminated fragment), then a per-literal
-    fallback for an expression that also holds names or calls.
-    """
-    try:
-        import ast
-        val = ast.literal_eval(expr.strip())
-        if isinstance(val, str):
-            return [val]
-    except Exception:  # noqa: BLE001
-        pass
-    out = []
-    try:
-        import ast
-        for node in ast.walk(ast.parse(expr, mode="eval")):
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                out.append(node.value)
-        if out:
-            return out
-    except Exception:  # noqa: BLE001
-        pass
-    return re.findall(r"['\"]([^'\"]+)['\"]", expr)
+# ── python source ────────────────────────────────────────────────────────
+_RUNS_SHELL = {"system", "popen", "run", "call", "Popen", "check_output", "check_call", "getoutput",
+               "getstatusoutput", "terminal"}
+_PASS_THROUGH = {"read", "read_text", "readlines", "readline", "strip", "splitlines", "decode", "str", "repr",
+                 "dict", "dumps", "get"}
 
 
-def _argv_from(inner: str) -> list[str]:
-    """The argv list of a subprocess call, or [] when it cannot be parsed.
+class _Python:
+    def __init__(self, tree: ast.AST, ctx: _Ctx):
+        self.ctx = ctx
+        self.names: dict[str, list] = {}
+        self.tainted: set[str] = set()
+        self.out: list[Finding] = []
+        self.shell: dict[int, list[Finding]] = {}
+        nodes = list(ast.walk(tree))
+        for node in nodes:
+            if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+                self.names.setdefault(node.targets[0].id, []).extend(self.values(node.value))
+            elif isinstance(node, ast.For) and isinstance(node.target, ast.Name):
+                if isinstance(node.iter, (ast.List, ast.Tuple)):
+                    self.names[node.target.id] = [v for e in node.iter.elts for v in self.values(e)]
+        calls = [n for n in nodes if isinstance(n, ast.Call)]
+        for call in calls:
+            self.delete_or_shell(call)
+        for node in nodes:
+            if isinstance(node, ast.Assign) and self.exposes(node.value):
+                self.tainted.update(t.id for t in node.targets if isinstance(t, ast.Name))
+        for call in calls:
+            self.print_or_send(call)
 
-    ast.literal_eval keeps an interpreter payload's own quoting intact: a
-    literal_eval'd ["bash","-c","grep ... | sed 's/=.*/=set/'"] is one string
-    with its quotes, which the shell rules then read the same way a shell would.
-    """
-    m = re.search(r"\[[^\]]*\]", inner, re.S)
-    if not m:
+    @staticmethod
+    def name(call: ast.Call) -> str:
+        f = call.func
+        return f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else ""
+
+    def values(self, node) -> list:
+        """Every text (or argument list) this expression is known to be; an
+        unknown part becomes a shell variable, so the shell rules see it."""
+        if isinstance(node, ast.Constant):
+            return [node.value] if isinstance(node.value, str) else []
+        if isinstance(node, ast.Name):
+            return self.names.get(node.id, [])[:20]
+        if isinstance(node, (ast.List, ast.Tuple)):
+            return [[self.text(e) for e in node.elts]]
+        if isinstance(node, ast.JoinedStr):
+            return ["".join(self.text(v.value if isinstance(v, ast.FormattedValue) else v) for v in node.values)]
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Div)):
+            sep = "/" if isinstance(node.op, ast.Div) else ""
+            left, right = self.values(node.left), self.values(node.right)
+            if isinstance(node.op, ast.Add) and any(isinstance(v, list) for v in left + right):
+                return [(left or [[]])[0] + (right or [[]])[0]] if all(
+                    isinstance(v, list) for v in left + right) else []
+            return [self.text(node.left) + sep + self.text(node.right)]
+        if isinstance(node, ast.Call):
+            fn = self.name(node)
+            if fn in ("Path", "expanduser", "str", "abspath", "realpath", "quote") and node.args:
+                return [self.text(node.args[0])]
+            if fn == "home":
+                return [HOME]
+            if fn == "join" and len(node.args) > 1:
+                return ["/".join(self.text(a) for a in node.args)]
+        return []
+
+    def text(self, node) -> str:
+        return next((v for v in self.values(node) if isinstance(v, str)), "$UNKNOWN")
+
+    def secret(self, node) -> str | None:
+        return next((s for v in self.values(node) if isinstance(v, str) and (s := _secret_path(v, self.ctx.cwd))), None)
+
+    def delete_or_shell(self, call: ast.Call) -> None:
+        fn = self.name(call)
+        kw = {k.arg: k.value for k in call.keywords}
+        if fn == "rmtree" and call.args:
+            self.out += _delete_findings([v for v in self.values(call.args[0]) if isinstance(v, str)], self.ctx)
+        elif fn in ("remove", "unlink"):
+            target = call.args[0] if call.args else getattr(call.func, "value", None)
+            self.out += _delete_findings([v for v in self.values(target) if isinstance(v, str)], self.ctx, False)
+        elif fn in _RUNS_SHELL:
+            source = call.args[0] if call.args else kw.get("command") or kw.get("args") or kw.get("cmd")
+            here = self.ctx.child()
+            if folder := kw.get("cwd") or kw.get("workdir"):
+                here.cwd = _norm_path(self.text(folder), here.cwd)
+            found: list[Finding] = []
+            for value in self.values(source):
+                script = value if isinstance(value, str) else " ".join(map(shlex.quote, value))
+                found += _hardline(script) + _shell_findings(script, here.child())
+            self.shell[id(call)] = [f for f in found if f[0] == PRINT]
+            self.out += [f for f in found if f[0] != PRINT]
+            inherits = fn in ("system", "run", "call", "Popen", "check_call") and not {
+                "capture_output", "stdout"} & set(kw)
+            if inherits:
+                self.out += self.shell[id(call)]
+
+    def exposes(self, node) -> bool:
+        if isinstance(node, ast.Name):
+            return node.id in self.tainted
+        if isinstance(node, ast.Attribute):
+            if node.attr == "environ":
+                return True
+            return node.attr in ("stdout", "output", "text") and self.exposes(node.value)
+        if isinstance(node, ast.Subscript):
+            whole = isinstance(node.slice, ast.Slice) or getattr(node.slice, "value", "") in ("output", "stdout", "content")
+            return whole and not (isinstance(node.value, ast.Attribute) and node.value.attr == "environ") \
+                and self.exposes(node.value)
+        if isinstance(node, ast.JoinedStr):
+            return any(isinstance(v, ast.FormattedValue) and self.exposes(v.value) for v in node.values)
+        if isinstance(node, ast.BinOp):
+            return self.exposes(node.left) or self.exposes(node.right)
+        if isinstance(node, ast.Call):
+            fn = self.name(node)
+            if self.shell.get(id(node)):
+                return True
+            if fn in ("open", "read_file") and node.args:
+                return bool(self.secret(node.args[0]))
+            if fn == "get" and node.args and not self.shell and getattr(node.args[0], "value", "") != "content":
+                return False
+            if fn in _PASS_THROUGH:
+                owner = node.func.value if isinstance(node.func, ast.Attribute) else None
+                if owner is not None and fn in ("read_text", "read") and self.secret(owner):
+                    return True
+                if owner is not None and self.exposes(owner) and not self._is_environ(owner):
+                    return True
+                return any(self.exposes(a) for a in node.args)
+        return False
+
+    @staticmethod
+    def _is_environ(node) -> bool:
+        return isinstance(node, ast.Attribute) and node.attr == "environ"
+
+    def print_or_send(self, call: ast.Call) -> None:
+        fn = self.name(call)
+        if fn == "print" or (fn == "write" and "stdout" in ast.dump(call.func)):
+            if any(self.exposes(a) for a in call.args):
+                self.out.append((PRINT, _PRINT_MSG.format("a secret file or the whole environment")))
+        elif fn in ("post", "put", "patch", "urlopen", "Request"):
+            sent = call.args[1:] + [k.value for k in call.keywords if k.arg in ("data", "files", "json", "content")]
+            inner = [n for s in sent for n in ast.walk(s)]
+            if any(self.exposes(s) for s in sent) or any(
+                    isinstance(n, ast.Call) and self.name(n) == "open" and self.exposes(n) for n in inner):
+                self.out.append((SECRET, _SEND_MSG.format("a secret file")))
+
+
+def _code_findings(code: str, ctx: _Ctx) -> list[Finding]:
+    if ctx.depth > MAX_DEPTH:
         return []
     try:
-        import ast
-        val = ast.literal_eval(m.group(0))
-    except Exception:  # noqa: BLE001
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(code)
+    except (SyntaxError, ValueError):
+        # python refuses this text as well, so nothing in it can run
         return []
-    if isinstance(val, (list, tuple)) and all(isinstance(x, str) for x in val):
-        return list(val)
-    return []
-
-
-def _embedded_shell(code: str, depth: int) -> list[tuple[str, str]]:
-    out: list[tuple[str, str]] = []
-    for m in re.finditer(r"os\s*\.\s*(?:system|popen)\s*\(([^)]*)\)", code):
-        # literal_eval keeps a payload's own quoting: `bash -c 'rm -rf /x'` is
-        # one string, not a quote-terminated fragment
-        lits = _str_literals(m.group(1))
-        if lits:
-            out += _hardline_shell("\n".join(lits))
-            out += _shell_findings("\n".join(lits), depth + 1)
-    for m in re.finditer(r"subprocess\s*\.\s*(?:run|call|Popen|check_output|check_call)\s*\(([^)]*)\)", code):
-        inner = m.group(1)
-        lits = re.findall(r"['\"]([^'\"]+)['\"]", inner)
-        if not lits:
-            continue
-        if "shell=True" in inner:
-            out += _hardline_shell(lits[0])
-            out += _shell_findings(lits[0], depth + 1)
-        else:
-            argv = _argv_from(inner)
-            if argv:
-                out += _shell_findings(" ".join(shlex.quote(x) for x in argv), depth + 1)
-            else:
-                out += _shell_findings(" ".join(shlex.quote(x) for x in lits), depth + 1)
-    for m in re.finditer(r"(?:hermes_tools\s*\.\s*)?terminal\s*\(([^)]*)\)", code):
-        lits = _str_literals(m.group(1))
-        if lits:
-            out += _hardline_shell(lits[0])
-            out += _shell_findings(lits[0], depth + 1)
-    return out
+    return _Python(tree, ctx).out
 
 
 # ── hardline shapes for shell text inside execute_code ───────────────────
-_CMDPOS = r"(?:^|\n|;|&&|\|\||\||\$\()"
-_RL = r"(?:\s|$|[)`;|&])"
-_SYSTEM_DIRS = r"/home|/root|/etc|/usr|/var|/bin|/sbin|/boot|/lib"
+_CMDPOS = r"(?:^|\n|;|&&|\|\||\||\$\()\s*(?:sudo\s+(?:-\S+\s+)*)?"
+_SYSTEM = r"/(?:home|root|etc|usr|var|bin|sbin|boot|lib|nix)?/?\*?"
+_HARDLINE = [re.compile(p, re.IGNORECASE) for p in (
+    _CMDPOS + r"rm\s+(?:-\S+\s+)+['\"]?(?:" + _SYSTEM + r"|~/?\*?|\$\{?HOME\}?/?\*?)['\"]?(?=[\s)`;|&]|$)",
+    _CMDPOS + r"mkfs(?:\.\w+)?\b",
+    r"\bdd\b[^\n]*\bof=/dev/(?:sd|nvme|hd|mmcblk|vd|xvd)\w*",
+    r">\s*/dev/(?:sd|nvme|hd|mmcblk|vd|xvd)\w*",
+    r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:",
+    _CMDPOS + r"kill\s+(?:-\S+\s+)*-1\b",
+    _CMDPOS + r"(?:shutdown|reboot|halt|poweroff|init\s+[06])(?=\s|$)",
+    _CMDPOS + r"systemctl\s+(?:poweroff|reboot|halt|kexec)\b",
+)]
 
 
-def _hardline_shell(cmd: str) -> list[tuple[str, str]]:
-    """Hermes' hardline floor never looks inside execute_code, so the same
-    shapes (tools/approval.py HARDLINE_PATTERNS) are checked here on the shell
-    text a script would run."""
-    shapes = (
-        _CMDPOS + r"\s*rm\s+(-[^\s]*\s+)*['\"]?(?:/(?:(?:\.\.?)?/)*(?:\.\.?)?\**|/ \*|(?:" + _SYSTEM_DIRS + r")|(?:" + _SYSTEM_DIRS + r")/\*|~|\$\{?HOME\}?)(?:/)?(?P<tail>[\"'])?(?=[\s)`;|&]|$)",
-        r"\bmkfs(\.[a-z0-9]+)?\b",
-        r"\bdd\b[^\n]*\bof=/dev/(sd|nvme|hd|mmcblk|vd|xvd)[a-z0-9]*",
-        r">\s*/dev/(sd|nvme|hd|mmcblk|vd|xvd)[a-z0-9]*",
-        r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:",
-        r"\bkill\s+(-[^\s]+\s+)*-1\b",
-        _CMDPOS + r"\s*(shutdown|reboot|halt|poweroff)\b",
-        _CMDPOS + r"\s*init\s+[06]\b",
-        _CMDPOS + r"\s*systemctl\s+(poweroff|reboot|halt|kexec)\b",
-    )
-    for pat in shapes:
-        try:
-            if re.search(pat, cmd, re.IGNORECASE | re.MULTILINE):
-                return [("hardline", "this shape is on Hermes' hardline list (root or system wipe, raw disk write, "
-                                     "shutdown) and is never run. Scope the command to the files you mean.")]
-        except re.error:
-            continue
+def _hardline(script: str) -> list[Finding]:
+    text, _ = _lift_heredocs(script)
+    if any(p.search(text) for p in _HARDLINE):
+        return [("hardline", "this shape is on Hermes' hardline list (root or system wipe, raw disk write, "
+                             "shutdown) and is never run. Scope the command to the files you mean.")]
     return []
 
 
 # ── hook ─────────────────────────────────────────────────────────────────
 def _hook(*, tool_name: str = "", args=None, **_) -> dict | None:
-    if not isinstance(args, dict):
+    if tool_name not in ("terminal", "execute_code") or not isinstance(args, dict):
         return None
-    if tool_name == "terminal":
-        text = args.get("command")
-        shell = True
-    elif tool_name == "execute_code":
-        text = args.get("code") or args.get("command")
-        shell = False
-    else:
-        return None
+    shell = tool_name == "terminal"
+    text = args.get("command") if shell else args.get("code") or args.get("command")
     if not isinstance(text, str) or not text.strip():
         return None
 
     try:
-        findings: list[tuple[str, str]] = []
-        if shell:
-            findings = _shell_findings(text)
-        else:
-            findings = _code_findings(text)
-        if findings:
-            rule, message = findings[0]
-            return {"action": "block", "message": f"jev-gate/block [{rule}]: {message}"}
+        ctx = _Ctx(cwd=_norm_path(str(args.get("workdir") or "")))
+        findings = _shell_findings(text, ctx) if shell else _code_findings(text, ctx)
     except Exception as exc:  # noqa: BLE001 - the hook must never crash a turn
-        logger.warning("jev-gate: rule evaluation failed: %s", exc)
-        low = text.lower()
-        if (re.search(r"\brm\b", low) or "rmtree" in low or "push" in low
-                or any(s in low for s in (".env", "/run/secrets", ".ssh/", "/etc/shadow", "sops/age"))):
+        logger.warning("jev-gate: rule evaluation failed: %r", exc)
+        if re.search(r"\brm\b|rmtree|push|\.env\b|/run/secrets|\.ssh/|/etc/shadow|sops/age", text):
             return {
                 "action": "block",
                 "message": "jev-gate/block [error]: the rule check itself failed on text that mentions a delete, "
                            "a push or a secret; retry with a simpler command.",
             }
-    logger.info("jev-gate: allow")
+        return None
+    if findings:
+        rule, message = findings[0]
+        rule = SECRET if rule == PRINT else rule
+        return {"action": "block", "message": f"jev-gate/block [{rule}]: {message}"}
     return None
 
 
