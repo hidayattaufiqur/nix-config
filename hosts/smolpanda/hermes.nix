@@ -35,6 +35,56 @@ let
     done
   '';
 
+  # ── Shared D365FO skills: TWO profiles only, and the same read-only shape ──
+  # Same way of building as sharedSkills, a second list and a second tree, because
+  # these are NOT for every profile: only mastermind and atlas do D365FO work, and
+  # the other five would carry eight more skill descriptions in every prompt for
+  # nothing. The list is the whole decision here too.
+  #
+  # Eight names come from ${enigma}/skills/, one (`d365fo-smolpanda`) from
+  # ${enigma}/hermes/shared-skills/. A missing folder in either place fails the
+  # BUILD, not a runtime lookup: a switch that silently dropped a skill would look
+  # like a working gateway until an agent needed it.
+  #
+  # Nothing is local to a profile: a local copy of the same name WINS over an
+  # external one and silently hides every future update of this tree, which is why
+  # the activation archives the local copies (see archive-d365fo-skill.py and the
+  # sharedD365foSkillNames list below).
+  d365foSharedSkillNames = [
+    "d365fo-architect"
+    "d365fo-developer"
+    "d365fo-fdd-delivery"
+    "d365fo-forms"
+    "d365fo-report-diagnostic"
+    "d365fo-ssrs"
+    "d365fo-toolchain"
+    "d365fo-ude-debug"
+  ];
+  # The one skill that lives in enigma's `hermes/shared-skills/` (a server-only page
+  # about what this host can and cannot do), not in `skills/`.
+  d365foSharedServerSkillNames = [ "d365fo-smolpanda" ];
+  # Every name the archive step and the post-switch check care about: the eight from
+  # `skills/` plus the server page. One list, so a name cannot be shared and
+  # unarchive-checked by someone reading two different places.
+  sharedD365foSkillNames = d365foSharedSkillNames ++ d365foSharedServerSkillNames;
+  sharedD365foSkills = pkgs.runCommand "hermes-skills-shared-d365fo" { } ''
+    mkdir -p $out
+    for s in ${lib.concatStringsSep " " d365foSharedSkillNames}; do
+      if [ ! -d "${enigma}/skills/$s" ]; then
+        echo "shared skill '$s' is not in the enigma input at ${enigma}/skills/$s" >&2
+        exit 1
+      fi
+      cp -a "${enigma}/skills/$s" "$out/$s"
+    done
+    for s in ${lib.concatStringsSep " " d365foSharedServerSkillNames}; do
+      if [ ! -d "${enigma}/hermes/shared-skills/$s" ]; then
+        echo "shared skill '$s' is not in the enigma input at ${enigma}/hermes/shared-skills/$s" >&2
+        exit 1
+      fi
+      cp -a "${enigma}/hermes/shared-skills/$s" "$out/$s"
+    done
+  '';
+
   # A FIXED path, not the store path, is what goes into external_dirs. The store
   # path changes on every rebuild of this tree, and the worker profiles' config
   # files are CLI-owned — a store path written into them would be a literal that
@@ -44,12 +94,30 @@ let
   # is followed like any other path.
   sharedSkillsPath = "/etc/hermes/shared-skills";
 
+  # The fixed path of the D365FO tree, same reasoning. It is a SECOND /etc entry so
+  # the two lists can move independently: a shared `ariadne` update points at this
+  # one's sibling, and a d365fo skill update points at this one, without the other
+  # moving.
+  sharedD365foSkillsPath = "/etc/hermes/shared-skills-d365fo";
+
+  # Which profiles get the D365FO tree. Only these two, by name. The activation and
+  # the post-switch check both read this list, so a profile cannot be patched but
+  # unchecked, or checked but not patched.
+  d365foSharedProfiles = [ "default" "atlas" ];
+
   # sharedSkillsEpoch: hash of the shared skills tree, so a new version of a skill
   # restarts the gateways the same way a new binary or SOUL does. A gateway reads
   # the skill index at session start; without this, an updated skill would only
   # be seen by sessions that start after somebody happened to restart it.
   sharedSkillsEpoch = builtins.substring 0 8
     (builtins.baseNameOf (builtins.unsafeDiscardStringContext "${sharedSkills}"));
+
+  # sharedD365foSkillsEpoch: its own epoch part, for the same reason, and only the
+  # units of the two profiles that get this tree carry it (atlas's gateway and the
+  # default gateway). A profile that is not in d365foSharedProfiles must NOT have
+  # this in its epoch: its unit would restart for a tree it never reads.
+  sharedD365foSkillsEpoch = builtins.substring 0 8
+    (builtins.baseNameOf (builtins.unsafeDiscardStringContext "${sharedD365foSkills}"));
 
   # ── Per-profile skills: one read-only tree, built from the enigma input ────
   # Skills a single profile gets and no other: the folder `profile-skills/<name>/`
@@ -463,7 +531,11 @@ let
       # does NOT move when this change ships (it is already what the default
       # profile and dossier carry), so without this token the file would be
       # rewritten and the running gateway would keep its old vision pin forever.
-      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}-${workerVisionEpoch}-${learningPauseEpoch}";
+      # 2026-12-25 (later): carries sharedD365foSkillsEpoch. atlas gets the shared
+      # D365FO skill tree through a NEW external_dirs entry, written by activation
+      # after restartTriggers hashes config.yaml, so the epoch is the only thing that
+      # makes the running gateway re-read the skill index and see the nine skills.
+      HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${sharedD365foSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}-${workerVisionEpoch}-${learningPauseEpoch}";
 
     }
     // lib.optionalAttrs (name == "dossier") {
@@ -607,7 +679,7 @@ in
       # Shared, Nix-built skill tree (enigma input). Local skills win on a name
       # collision, so no profile may hold a local copy of a name in
       # sharedSkillNames — see the Phase 3 migration note at the top of this file.
-      skills.external_dirs = [ sharedSkillsPath ];
+      skills.external_dirs = [ sharedSkillsPath sharedD365foSkillsPath ];
 
       skills.disabled = [
         "claude-design"
@@ -1181,6 +1253,69 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
       )
     '';
 
+  # ── shared D365FO skills: the second external dir, and the archive ───────
+  # One snippet for the whole change, chained after the last writer of atlas'
+  # config.yaml (hermes-writer-vision). Four steps, in this order, because each
+  # one's pre-state is the previous one's output and the undo snapshot must see
+  # the BEFORE state of everything this switch moves:
+  #
+  #   1. snapshot: atlas' config.yaml plus every live skill dir the archive step
+  #      is about to move. Idempotent (no-op once after.sha256 exists, so a boot
+  #      or a second switch cannot overwrite the original with the patched state).
+  #   2. atlas' config.yaml gains the second external_dirs entry, through the same
+  #      patcher the ariadne switch uses. The default profile needs no patch: its
+  #      config.yaml is Nix-generated from `skills.external_dirs` above.
+  #   3. archive: every local copy of a shared name (and the stale third-party
+  #      stub) moves to `<skills>/.archive/<name>-20261225`. Nothing deleted; an
+  #      existing archive is not overwritten; a failure is named and stops nothing
+  #      because activation runs after the switch has already landed.
+  #   4. mark: record the post-switch baseline + the archives it created, so the
+  #      rollback can tell "this switch moved it" from "something else did".
+  #
+  # NOT a silent `|| true` in the sense of hiding a failure: each step's own
+  # message goes to the journal and the post-switch check re-reads the real config
+  # and the real folder, so a skipped patch or a kept local copy fails the switch.
+  # Chained after hermes-profile-settings, which is itself after every other writer
+  # of atlas' config.yaml (jev, kanban caps, copilot retire, the ariadne pair, the
+  # vision pin, the learning pause). One snippet segment, so two writers never race
+  # one config.yaml and the snapshot sees the fully-written pre-state.
+  system.activationScripts.hermes-shared-d365fo-skills =
+    lib.stringAfter [ "users" "hermes-profile-settings" ] ''
+      (
+      set -u
+      # 1. the pre-switch snapshot
+      if ! out=$(${pkgs.util-linux}/bin/runuser -u smolpanda -- ${pkgs.python3}/bin/python3 ${./shared-d365fo-undo.py} snapshot --pre-generation /run/hermes-rebuild/rollback-target 2>&1); then
+        echo "shared-d365fo-undo: FAILED pre-switch snapshot: $out" >&2
+      fi
+      echo "shared-d365fo-undo: $out" >&2
+      # 2. atlas gets the second external_dirs entry. Only atlas: the default profile
+      #    is Nix-generated, and no other profile gets this tree at all.
+      cfg=/var/lib/hermes/.hermes/profiles/atlas/config.yaml
+      if [ -f "$cfg" ]; then
+        if ! out=$(${pkgs.python3}/bin/python3 ${./add-external-skill-dir.py} "$cfg" ${sharedD365foSkillsPath} 2>&1); then
+          echo "shared-d365fo-skills: FAILED external-dirs atlas: $out" >&2
+        fi
+        echo "shared-d365fo-skills: $out" >&2
+      else
+        echo "shared-d365fo-skills: FAILED external-dirs atlas: $cfg missing" >&2
+      fi
+      # 3. the archive. The name list comes from Nix (sharedD365foSkillNames plus the
+      #    third-party stub), so this file and the post-switch check agree on it. ONE
+      #    shell word for the whole list: the parser reads the single argument after
+      #    --names, so a second token would be dropped.
+      if ! out=$(${pkgs.util-linux}/bin/runuser -u smolpanda -- ${pkgs.python3}/bin/python3 ${./archive-shared-d365fo-skills.py} --names "${lib.concatStringsSep " " (sharedD365foSkillNames ++ [ "d365-fo-developer" ])}" 2>&1); then
+        echo "shared-d365fo-skills: archive reported a failure: $out" >&2
+      else
+        echo "shared-d365fo-skills: $out" >&2
+      fi
+      # 4. the post-switch baseline
+      if ! out=$(${pkgs.util-linux}/bin/runuser -u smolpanda -- ${pkgs.python3}/bin/python3 ${./shared-d365fo-undo.py} mark 2>&1); then
+        echo "shared-d365fo-undo: FAILED post-switch baseline: $out" >&2
+      fi
+      echo "shared-d365fo-undo: $out" >&2
+      )
+    '';
+
   # ── rollback scope: dossier's one config.yaml ────────────────────────────
   # The ariadne switch's undo restored SEVEN profile config.yaml files plus nine
   # live skill texts and moved seven archived skill dirs back. All of that is
@@ -1526,7 +1661,11 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
         # would leave the listener absent and every watcher POST refused.
         # 2026-11-29: hand counter replaced by soulEpoch, derived from the
         # SOUL.md sources — see the comment near d365foEpoch.
-        environment.HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}-${learningPauseEpoch}";
+        # 2026-12-25: carries sharedD365foSkillsEpoch. The default profile gets the
+        # shared D365FO skill tree through the second external_dirs entry written by
+        # activation (after restartTriggers hashes config.yaml), so the epoch is what
+        # makes the running gateway re-read the index and see the nine skills.
+        environment.HERMES_CONFIG_EPOCH = "${soulEpoch}-${researchSourcesEpoch}-${compressionEpoch}-${ariadneEpoch}-${sharedSkillsEpoch}-${sharedD365foSkillsEpoch}-${pixelAgentsEpoch}-${dispatchGateEpoch}-${copilotRetireEpoch}-${learningPauseEpoch}";
         serviceConfig.ReadWritePaths = [ "/home/smolpanda" ];
         # Cgroup memory caps (2026-11-24). Previously BOTH were infinity, which
         # is why the kernel OOM killer picked victims host-wide instead of
@@ -1830,6 +1969,10 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
               --settings-json ${profileSettingsFile "dossier"} \
               --settings-gateway ${profileGatewayFile "dossier"} \
               --settings-skills-dir ${profileSkillsPath "dossier"}
+              --d365fo-skills-dir ${sharedD365foSkillsPath}
+              --d365fo-skill-names "${lib.concatStringsSep " " sharedD365foSkillNames}"
+              --d365fo-archive-names "d365-fo-developer"
+              --shared-skills-dir ${sharedSkillsPath}
           ''}";
 
           # A FAILED SWITCH MUST BE VISIBLE. ExecStartPost only runs when ExecStart
@@ -1966,6 +2109,10 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
     # it cannot be pointed at one of these skills, and a switch that removes a profile
     # from the list drops its entry.
     "hermes/shared-skills".source = sharedSkills;
+    # The D365FO tree, for the two profiles that get it. Same fixed-path trick: the
+    # value written into atlas' config.yaml stays correct across rebuilds while the
+    # symlink under /etc is repointed to the new store path.
+    "hermes/shared-skills-d365fo".source = sharedD365foSkills;
   } // lib.listToAttrs (map (p: lib.nameValuePair "hermes/profile-skills/${p}" {
     source = profileSkillsTree p;
   }) profileSkillsFor);

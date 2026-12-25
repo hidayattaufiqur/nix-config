@@ -604,6 +604,163 @@ def profile_settings_check(profile: str, py: str, script: str, settings_json: st
     return True, out.splitlines()[-1] if out else "profile-settings: ok"
 
 
+def _external_dirs(cfg_text: str) -> list[str]:
+    """The `skills.external_dirs` entries of a config.yaml, read as text.
+
+    The generated default profile writes them as an indentless block sequence
+    (`  external_dirs:\\n  - /etc/...`), a CLI-owned worker writes them indented
+    (`  external_dirs:\\n    - /etc/...`) and an inline `[a, b]` shape is possible
+    too. All three are read here, because the check must not pass just because the
+    CLI happened to choose a shape it likes.
+    """
+    lines = cfg_text.splitlines()
+    start = None
+    for i, line in enumerate(lines):
+        if line.rstrip() == "skills:":
+            start = i
+            break
+    if start is None:
+        return []
+    # end of the skills block: the next top-level key
+    end = len(lines)
+    for j in range(start + 1, len(lines)):
+        if lines[j].strip() and not lines[j].startswith((" ", "\t", "#")):
+            end = j
+            break
+    block = lines[start + 1:end]
+    out: list[str] = []
+    for k, line in enumerate(block):
+        if line.strip().startswith("external_dirs:"):
+            rest = line.split(":", 1)[1].strip()
+            if rest.startswith("["):
+                out += [x.strip().strip("'\"") for x in rest.strip("[]").split(",") if x.strip()]
+            else:
+                base = len(line) - len(line.lstrip())
+                m = k + 1
+                while m < len(block):
+                    s = block[m]
+                    if not s.strip():
+                        m += 1
+                        continue
+                    ind = len(s) - len(s.lstrip())
+                    if ind < base or (s.strip() and not s.strip().startswith("- ") and ind <= base):
+                        break
+                    if s.strip().startswith("- "):
+                        out.append(s.strip()[2:].strip().strip("'\""))
+                    m += 1
+            break
+    return out
+
+
+def _walk_skill_names(root: Path, names: set[str]) -> list[str]:
+    """Live skill dirs under root (outside `.archive`) whose name is in `names`."""
+    found: list[str] = []
+    if not root.is_dir():
+        return found
+    for dirpath, dirnames, _ in os.walk(root):
+        here = Path(dirpath)
+        if here.name == ".archive" or ".archive" in here.parts:
+            continue
+        if here.name in names:
+            found.append(here.name)
+            dirnames[:] = []
+    return found
+
+
+def shared_d365fo_skills_ok(names: list[str], d365fo_dir: str,
+                           archive_extra: list[str] | None = None,
+                           shared_dir: str = SHARED_SKILLS_DIR,
+                           profiles_dir: Path | None = None) -> tuple[bool, str]:
+    """The shared D365FO tree is on the two profiles that get it, and nowhere else.
+
+    Three questions, each answered from the REAL file/folder, never from the
+    activation's own exit code:
+
+      1. default and atlas LIST the D365FO dir in `skills.external_dirs` AND the
+         folder's nine skill dirs are really there (`SKILL.md` present). A config
+         that names a path nothing is behind is not a working shared skill.
+      2. NO profile holds a local skill with one of the names (`.archive` excluded —
+         Hermes skips it), and no profile other than default/atlas names this dir.
+         A local copy WINS over an external one, silently, which is the whole reason
+         the archive step exists; a check that trusted the step would miss it.
+      3. no profile other than the two names this dir at all.
+    """
+    pd = profiles_dir or PROFILES_DIR
+    problems: list[str] = []
+    got: list[str] = []
+    for prof in ("default", "atlas"):
+        cfg = pd / "config.yaml" if prof == "default" else pd / "profiles" / prof / "config.yaml"
+        if not cfg.exists():
+            problems.append(f"{prof}: config.yaml missing")
+            continue
+        dirs = _external_dirs(cfg.read_text(encoding="utf-8", errors="replace"))
+        if d365fo_dir not in dirs:
+            problems.append(f"{prof}: skills.external_dirs has no {d365fo_dir}")
+        else:
+            got.append(prof)
+    folder = Path(d365fo_dir)
+    if not folder.is_dir():
+        problems.append(f"shared folder {d365fo_dir} is missing")
+    else:
+        for n in names:
+            if not (folder / n / "SKILL.md").is_file():
+                problems.append(f"shared folder lacks {n}/SKILL.md")
+    # every profile: no live local copy of a shared name; only the two may name the dir
+    all_names = set(names) | set(archive_extra or [])
+    for prof in ("default", "atlas", "dossier", "eris", "janus", "nix", "pandr"):
+        root = pd / "skills" if prof == "default" else pd / "profiles" / prof / "skills"
+        for n in _walk_skill_names(root, all_names):
+            if n in names:
+                problems.append(f"{prof}: local skill {n} shadows the shared one")
+            else:
+                problems.append(f"{prof}: local skill {n} is not archived")
+        if prof not in ("default", "atlas"):
+            cfg = pd / "profiles" / prof / "config.yaml"
+            if cfg.exists() and d365fo_dir in _external_dirs(cfg.read_text(encoding="utf-8", errors="replace")):
+                problems.append(f"{prof}: names {d365fo_dir}, which is default+atlas only")
+    if problems:
+        return False, "; ".join(problems)
+    return True, (f"shared D365FO tree on {', '.join(got)}: {len(names)} skills in {d365fo_dir}, "
+                  f"no local copy of any of them in 7 profiles")
+
+
+def ariadne_version_ok(shared_dir: str = SHARED_SKILLS_DIR) -> tuple[bool, str]:
+    """The `ariadne:` pin in the shared skill matches the installed binary.
+
+    A skill that names commands the CLI does not have is a skill that sends an agent
+    down a path that errors. Read the front-matter version, run the CLI, compare —
+    the same two facts the skill itself tells an agent to compare before the first
+    call.
+    """
+    f = Path(shared_dir) / "ariadne" / "SKILL.md"
+    if not f.is_file():
+        return False, f"{f} missing"
+    try:
+        text = f.read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        return False, f"{f} unreadable: {e}"
+    m = re.search(r'^\s*ariadne:\s*["\']?([^"\'\s]+)', text, re.M)
+    if not m:
+        return False, f"{f} has no ariadne: version"
+    pinned = m.group(1).strip()
+    try:
+        r = subprocess.run(["/run/current-system/sw/bin/ariadne", "version"],
+                           capture_output=True, text=True, timeout=60)
+    except Exception as e:  # noqa: BLE001
+        return False, f"ariadne version could not run: {type(e).__name__}"
+    out = (r.stdout or "") + (r.stderr or "")
+    if r.returncode != 0:
+        return False, f"ariadne version exited {r.returncode}: {out.strip()[:120]}"
+    vm = re.search(r"\b(\d+\.\d+\.\d+)\b", out)
+    if not vm:
+        return False, f"no version in `ariadne version` output: {out.strip()[:120]}"
+    installed = vm.group(1)
+    if installed != pinned:
+        return False, (f"ariadne skill pins {pinned} but the installed CLI is {installed} "
+                       f"(the skill names commands a lower CLI lacks)")
+    return True, f"ariadne skill pins {pinned} = installed CLI {installed}"
+
+
 def profile_skills_single_profile(skills_dir: str, owner: str) -> tuple[bool, str]:
     """The extra skills dir belongs to ONE profile and no other config names it.
 
@@ -625,7 +782,7 @@ def profile_skills_single_profile(skills_dir: str, owner: str) -> tuple[bool, st
                             else f"extra skills dir is {owner}'s only")
 
 
-def parse_args() -> tuple[str, str, str, str, dict]:
+def parse_args() -> tuple[str, str, str, str, dict, dict]:
     """--expect-url is the Nix option's value, passed by the unit.
 
     It must come from Nix, not from config.yaml: config.yaml is GENERATED from the
@@ -651,6 +808,14 @@ def parse_args() -> tuple[str, str, str, str, dict]:
     ap.add_argument("--settings-json", default="")
     ap.add_argument("--settings-gateway", default="")
     ap.add_argument("--settings-skills-dir", default="")
+    ap.add_argument("--d365fo-skills-dir", default="",
+                    help="the fixed /etc path of the shared D365FO tree (from Nix)")
+    ap.add_argument("--d365fo-skill-names", default="",
+                    help="space-separated list of the nine shared D365FO skill names, from Nix")
+    ap.add_argument("--d365fo-archive-names", default="",
+                    help="names archived everywhere but not shared: the third-party stub")
+    ap.add_argument("--shared-skills-dir", default=SHARED_SKILLS_DIR,
+                    help="the shared ariadne tree, for the version check")
     a = ap.parse_args()
     ps = {
         "profile": a.settings_profile,
@@ -660,11 +825,17 @@ def parse_args() -> tuple[str, str, str, str, dict]:
         "gateway_json": a.settings_gateway,
         "skills_dir": a.settings_skills_dir,
     }
-    return a.expect_url, a.expect_bank, a.expect_vision_provider, a.expect_vision_model, ps
+    d3 = {
+        "dir": a.d365fo_skills_dir,
+        "names": [n for n in a.d365fo_skill_names.replace(",", " ").split() if n],
+        "archive_names": [n for n in a.d365fo_archive_names.replace(",", " ").split() if n],
+        "shared_dir": a.shared_skills_dir,
+    }
+    return a.expect_url, a.expect_bank, a.expect_vision_provider, a.expect_vision_model, ps, d3
 
 
 def main() -> int:
-    expect_url, expect_bank, expect_vp, expect_vm, ps = parse_args()
+    expect_url, expect_bank, expect_vp, expect_vm, ps, d3 = parse_args()
     # Checked FIRST and regardless of whether anyone restarts: the activation
     # patchers run with `|| true`, so this is the only thing that proves the
     # patched settings actually landed. A failure leaves the rollback timer armed.
@@ -673,6 +844,25 @@ def main() -> int:
         log(f"ariadne profile config check FAILED: {detail}")
         return disarm_rollback(f"ariadne profile config: {detail}")
     log(f"ariadne profile config check passed: {detail}")
+    # The shared D365FO tree: read the real config and the real folder. Three ways it
+    # fails, each one a thing a working switch must never allow:
+    #   - default/atlas does not list the nine skills (config or folder)
+    #   - ANY profile still holds a local copy with a shared name (local wins silently)
+    #   - a profile other than the two names the tree
+    if d3["dir"] and d3["names"]:
+        ok, detail = shared_d365fo_skills_ok(d3["names"], d3["dir"],
+                                            archive_extra=d3["archive_names"])
+        if not ok:
+            log(f"shared D365FO skills check FAILED: {detail}")
+            return disarm_rollback(f"shared D365FO skills: {detail}")
+        log(f"shared D365FO skills check passed: {detail}")
+    else:
+        log("shared D365FO skills check SKIPPED: no --d365fo-skills-dir/names passed by the unit")
+    ok, detail = ariadne_version_ok(d3["shared_dir"])
+    if not ok:
+        log(f"ariadne version check FAILED: {detail}")
+        return disarm_rollback(f"ariadne version: {detail}")
+    log(f"ariadne version check passed: {detail}")
     if expect_vp and expect_vm:
         ok, detail = worker_vision_ok(expect_vp, expect_vm)
         if not ok:

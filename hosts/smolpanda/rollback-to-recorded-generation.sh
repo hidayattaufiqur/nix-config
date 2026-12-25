@@ -187,6 +187,33 @@ else
   say "no profile settings snapshot at $SETTINGS_DIR — skipping settings restore"
 fi
 
+# The shared D365FO skills change keeps its OWN snapshot too, for the same reason:
+# it moves the local skill copies into .archive and adds a second external_dirs entry
+# to atlas' config.yaml. A generation rollback does NOT undo either (the dirs are
+# runtime tree state, the config is CLI-owned), so this block puts atlas' config.yaml
+# back and moves every archived dir this switch created out of .archive again.
+# Same guard, same order: restore first, so the gateway restart reads the restored
+# config. Nothing is deleted: a dir is only moved back to a spot that is empty.
+SHARED_DIR=/home/smolpanda/.hermes/shared-d365fo-pre-switch
+SHARED_UNDO="$SHARED_DIR/shared-d365fo-undo.py"
+SHARED_PRE_GEN_FILE="$SHARED_DIR/pre-switch-generation"
+if [ -f "$SHARED_UNDO" ] && [ -s "$SHARED_PRE_GEN_FILE" ]; then
+  SHARED_PRE_GEN="$("$COREUTILS/cat" "$SHARED_PRE_GEN_FILE")"
+  if [ "$SHARED_PRE_GEN" = "$TARGET" ]; then
+    say "restoring shared-d365fo files from $SHARED_DIR (snapshot of $SHARED_PRE_GEN) before the rollback"
+    if "$COREUTILS/runuser" -u smolpanda -- "$COREUTILS/python3" "$SHARED_UNDO" restore >>"$LOG" 2>&1; then
+      say "shared-d365fo files restored"
+    else
+      say "shared-d365fo restore FAILED — atlas keeps the new config and the skills stay archived on the old generation"
+      notify "$(operator_mentions) **rollback: shared D365FO skills NOT restored** — run \`/run/current-system/sw/bin/python3 $SHARED_UNDO restore\` by hand after this."
+    fi
+  else
+    say "shared-d365fo snapshot belongs to generation $("$COREUTILS/basename" "$SHARED_PRE_GEN"), not $TARGET — skipping"
+  fi
+else
+  say "no shared-d365fo snapshot at $SHARED_DIR — skipping shared-d365fo restore"
+fi
+
 # Reset the PROFILE, not just /run/current-system. switch-to-configuration rewrites
 # /run/current-system and the boot entry, but the system profile
 # (/nix/var/nix/profiles/system) is what a reboot and `nixos-rebuild --rollback`
