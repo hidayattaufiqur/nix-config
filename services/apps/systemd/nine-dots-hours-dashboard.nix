@@ -53,7 +53,6 @@ in
       Group = "users";
       WorkingDirectory = projectDir;
       Environment = [
-        "DASHBOARD_YEAR=2026"
         "NOTION_MONTH_DB_ID=2334188b-6f6a-81e5-bfb9-f0d9604052ab"
         "OUTPUT_JSON=${publicDir}/data.json"
       ];
