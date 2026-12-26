@@ -19,6 +19,7 @@
     ./notion-graph-sync.nix
     ./hermes-backup.nix
     ./vaultwarden.nix
+    ./site-photos.nix
     ./nix-clean.nix
     # Minecraft stack disabled 2026-08-08 — not in use (server, backend,
     # discord bot, web dashboard). Re-enable by uncommenting:
