@@ -4,7 +4,7 @@
 { pkgs, currentVaultwarden, ... }:
 let
   # Open only until the one account exists.
-  signupsAllowed = true;
+  signupsAllowed = false;
   port = 8222;
   httpsPort = 8445;
 in
