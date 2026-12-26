@@ -21,6 +21,13 @@
   sops.secrets."9router-api-key" = {
     sopsFile = ../../secrets/secrets-extra.yaml;
   };
+  # Same credential as COMMANDCODE_API_KEY inside hermes-extra, lifted to its
+  # own scalar because the Hindsight container cannot read an env blob and
+  # reading one key out of a blob is not a sops operation. One value, two
+  # entries: rotate both or neither.
+  sops.secrets."commandcode-api-key" = {
+    sopsFile = ../../secrets/secrets-extra.yaml;
+  };
 
   # Env file for the Hindsight Docker container.
   # HINDSIGHT_API_LLM_* drives fact extraction and reflection.
@@ -29,6 +36,24 @@
     # rotation lands in the server and the gateways together instead of
     # leaving them disagreeing about the key.
     restartUnits = [ "hindsight.service" ];
+    # NOTE: `content` is a sops TEMPLATE, not Nix -- a `#` line inside the string
+    # lands in the rendered .env file. Comments go here, outside it.
+    #
+    # Reranker chain (recall: candidates sorted before the final cut):
+    #   member 0  typesafe  Jev on CommandCode System One -- 300 candidates in
+    #                       ~1.5s, against ~28s for the local cross-encoder on CPU.
+    #   member 1  rrf       passthrough, keeps the fusion order. A Jev outage
+    #                       degrades the ranking instead of failing the recall.
+    # Only these two members are built; the local model is never loaded.
+    #
+    # Failover timing: member 1 is tried only after member 0 has raised. One
+    # attempt, no retries (MAX_RETRIES=0), and the attempt is bounded by the
+    # per-phase 8s timeout -- measured 8.7s for the whole chain when Jev
+    # accepts the connection and never answers. A retry would add a second
+    # attempt's timeout to that, so the bound would be budget + timeout and
+    # could reach 16s; MAX_RETRIES=0 is what keeps it under 10s. A transient
+    # Jev error therefore degrades this one recall to fusion order instead of
+    # retrying.
     content = ''
       HINDSIGHT_API_LLM_PROVIDER=openai
       HINDSIGHT_API_LLM_API_KEY=${config.sops.placeholder."9router-api-key"}
@@ -38,6 +63,13 @@
       HINDSIGHT_API_TENANT_API_KEY=${config.sops.placeholder."hindsight-access-key"}
       HINDSIGHT_CP_ACCESS_KEY=${config.sops.placeholder."hindsight-access-key"}
       HINDSIGHT_CP_DATAPLANE_API_URL=http://127.0.0.1:8888
+      HINDSIGHT_API_RERANKER_PROVIDER=typesafe
+      HINDSIGHT_API_RERANKER_TYPESAFE_API_KEY=${config.sops.placeholder."commandcode-api-key"}
+      HINDSIGHT_API_RERANKER_TYPESAFE_MODEL=typesafe/jev
+      HINDSIGHT_API_RERANKER_TYPESAFE_BASE_URL=https://api.commandcode.ai/provider
+      HINDSIGHT_API_RERANKER_1_PROVIDER=rrf
+      HINDSIGHT_API_RERANKER_TYPESAFE_TIMEOUT=8
+      HINDSIGHT_API_RERANKER_MAX_RETRIES=0
     '';
   };
 
