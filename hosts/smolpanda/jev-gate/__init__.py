@@ -76,7 +76,7 @@ _CASE_LABEL_RE = re.compile(r"^(?:case\s.+?\sin\s+)?[\w*?|.\"'-]+\)\s*", re.S)
 _FUNCTION_RE = re.compile(r"^(?:function\s+)?[\w-]+\s*\(\)\s*(?=\{)")
 _HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][\w.-]*)\1")
 _SECRET_NAME_RE = re.compile(r"\$\{?\w*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD)\w*\}?(?![\w:%#/])")
-_ENV_FILE_RE = re.compile(r"^(?:.*\.env|\.env[.~_-](?!example|sample|template|dist|d\.ts).*)$")
+_ENV_FILE_RE = re.compile(r"^.*\.env(?:[.~_-](?!example|sample|template|dist|d\.ts).*)?$")
 _LIVE_DB_FILES = [f"{db}{tail}" for db in ("state.db", "kanban.db") for tail in ("", "-wal", "-shm")]
 _SUB = "$__SUB"
 
@@ -324,7 +324,7 @@ def _protected(p: str) -> bool:
     parts = p.split("/")
     listed = (*BUILTIN_PROTECTED, *_extra_protected())
     return (
-        any(q == p or q.startswith(p + "/") or fnmatch.fnmatchcase(q, p) for q in listed)
+        any(q == p or q.startswith(p.rstrip("/") + "/") or fnmatch.fnmatchcase(q, p) for q in listed)
         or (p.startswith(HOME + "/") and len(parts) == 4)
         or (p.startswith(HOME + "/Fun/Projects/") and len(parts) == 6)
         or (p.startswith("/var/lib/hermes/.hermes/profiles/") and len(parts) == 7)
@@ -364,8 +364,9 @@ def _recursive(args: list[str]) -> bool:
 def _values(word: str, env: dict[str, list[str]]) -> list[str]:
     """The word with every variable set earlier in the same text filled in."""
     out = [word]
-    while (m := re.search(r"(?<!\$)\{([^{}]*,[^{}]*)\}", out[0])) and len(out) < 40:
-        out = [w.replace(m.group(0), part, 1) for w in out for part in m.group(1).split(",")]
+    while len(out) < 40 and (m := next(filter(None, (re.search(r"(?<!\$)\{([^{}]*,[^{}]*)\}", w) for w in out)), None)):
+        out = [v for w in out for v in ([w.replace(m.group(0), part, 1) for part in m.group(1).split(",")]
+                                        if m.group(0) in w else [w])]
     for m in re.finditer(r"\$\{(\w+)\}|\$(\w+)", word):
         known = env.get(m.group(1) or m.group(2))
         if known:
@@ -392,47 +393,157 @@ def _delete_findings(targets: list[str], ctx: _Ctx, recursive: bool = True) -> l
     return out
 
 
+_HERMES_HOMES = ("/var/lib/hermes/.hermes", f"{HOME}/.hermes", "/var/lib/hermes/.hermes/profiles/some-profile")
+_FIND_NO_VALUE = {"-empty", "-readable", "-writable", "-executable", "-nouser", "-nogroup", "-depth", "-mount",
+                  "-xdev", "-daystart", "-ignore_readdir_race", "-noleaf", "-warn", "-nowarn", "-quit"}
+_FIND_OUTPUT = {"-print": 0, "-print0": 0, "-ls": 0, "-printf": 1, "-fprint": 1, "-fprint0": 1, "-fls": 1, "-fprintf": 2}
+
+
 def _find_starts(args: list[str]) -> list[str]:
     starts: list[str] = []
     for a in args:
+        if a in ("-H", "-L", "-P") and not starts:
+            continue
         if a.startswith("-") or a in ("(", "!"):
             break
         starts.append(a)
     return starts or ["."]
 
 
-def _find_filter(args: list[str]) -> str | None:
-    """None when the find reaches everything (a pattern of only wildcards is no
-    filter), else its name pattern, or "" for another kind of filter."""
-    pattern = None
-    for i, a in enumerate(args):
-        if i and args[i - 1] in ("-not", "!"):
-            continue
-        value = args[i + 1] if i + 1 < len(args) else ""
-        if re.match(r"-(i?name|i?path|i?wholename|i?regex)$", a) and not value.strip("*.?/"):
-            continue
-        if a in ("-name", "-iname"):
+class _Find:
+    """Walks one find expression for one path. A test is True, False, or None
+    when the text alone cannot tell; None counts as a match."""
+
+    def __init__(self, words: list[str], path: str, depth: int):
+        self.words, self.path, self.depth, self.at = words, path, depth, 0
+        self.printed = self.acted = False
+        self.commands: list[list[str]] = []
+
+    def run(self) -> "_Find":
+        result = self._any(True)
+        self.printed = self.printed or (not self.acted and result is not False)
+        return self
+
+    def _next(self) -> str:
+        self.at += 1
+        return self.words[self.at - 1] if self.at <= len(self.words) else ""
+
+    def _peek(self) -> str:
+        return self.words[self.at] if self.at < len(self.words) else ")"
+
+    def _any(self, live: bool):
+        result = self._all(live)
+        while self._peek() in ("-o", "-or", ","):
+            comma = self._next() == ","
+            right = self._all(live and (comma or result is not True))
+            if comma:
+                result = right
+            elif result is not True:
+                result = right if result is False or right is True else None
+        return result
+
+    def _all(self, live: bool):
+        result = True
+        while self._peek() not in (")", "-o", "-or", ","):
+            if self._peek() in ("-a", "-and"):
+                self._next()
+                continue
+            value = self._one(live and result is not False)
+            if result is not False and value is not True:
+                result = value
+        return result
+
+    def _one(self, live: bool):
+        word = self._next()
+        if word in ("!", "-not"):
+            value = self._one(live)
+            return None if value is None else not value
+        if word == "(":
+            value = self._any(live)
+            self._next()
             return value
-        if re.match(r"-(i?path|i?wholename|i?regex|[acm](time|min)$|newer|empty|size)", a):
-            pattern = ""
-    return pattern
+        if word.startswith(("-exec", "-ok")):
+            command = list(itertools.takewhile(lambda w: w not in (";", "+"), self.words[self.at :]))
+            self.at += len(command)
+            batch = self._next() == "+"
+            self.acted = True
+            if live:
+                self.commands.append(command)
+            return True if batch else None
+        if word in _FIND_OUTPUT:
+            self.at += _FIND_OUTPUT[word]
+            self.acted = True
+            self.printed = self.printed or live
+            return True
+        if word in ("-prune", "-true"):
+            return True
+        if word == "-false":
+            return False
+        if word == "-delete":
+            self.acted = True
+            return True
+        if word in _FIND_NO_VALUE or not word.startswith("-"):
+            return None
+        value = self._next()
+        if word in ("-maxdepth", "-mindepth") and value.isdigit():
+            return self.depth <= int(value) if word == "-maxdepth" else self.depth >= int(value)
+        kind = word.lstrip("-")
+        path, pattern = (self.path.lower(), value.lower()) if kind.startswith("i") else (self.path, value)
+        if kind in ("name", "iname"):
+            return fnmatch.fnmatchcase(posixpath.basename(path), pattern)
+        if kind in ("path", "ipath", "wholename", "iwholename"):
+            return fnmatch.fnmatchcase(path, pattern)
+        if kind in ("regex", "iregex"):
+            try:
+                return bool(re.fullmatch(re.sub(r"\\([(){}|])", r"\1", pattern), path))
+            except re.error:
+                return None
+        return None
 
 
-def _found_paths(name: str, args: list[str]) -> list[str]:
-    """The paths a find, ls or echo hands to -exec or xargs, as far as known."""
+def _find_candidates(start: str, words: list[str]) -> list[str]:
+    """What the rules care about and this find could reach: the start itself,
+    the protected and secret paths below it, and a match of its own patterns."""
+    limit = next((int(b) for a, b in zip(words, words[1:]) if a == "-maxdepth" and b.isdigit()), 4)
+    repos = [f"{HOME}/some-folder", f"{HOME}/Fun/Projects/some-repo", f"{HOME}/Fun/Projects/some-repo/.git"]
+    state = [f"{h}/{f}" for h in _HERMES_HOMES for f in (".env", *_LIVE_DB_FILES)]
+    known = [*BUILTIN_PROTECTED, *_extra_protected(), *repos, _HERMES_HOMES[2], *state]
+    out = [start, *(k for k in known if k.startswith(start.rstrip("/") + "/"))]
+    if start.startswith("/var/lib/hermes/.hermes/profiles/") and start.count("/") == 6:
+        out += [f"{start}/{f}" for f in (".env", *_LIVE_DB_FILES)]
+    for test, value in zip(words, words[1:]):
+        if not re.match(r"-i?(name|path|wholename)$", test):
+            continue
+        if value.startswith("/") and value.startswith(start) and not re.search(r"[*?\[]", value):
+            out.append(value)
+        name = posixpath.basename(value)
+        names = [name] if name else []
+        if name.strip("*") and fnmatch.fnmatchcase(".env", name.lower() if test.startswith("-i") else name):
+            names.append(".env")
+        if limit:
+            out += [posixpath.join(start, *["_"] * (min(limit, 4) - 1), n) for n in names]
+    return list(dict.fromkeys(out))
+
+
+def _find_runs(args: list[str], ctx: _Ctx) -> list[tuple[str, _Find]]:
+    starts = _find_starts(args)
+    first = next((i for i, a in enumerate(args) if a in ("(", "!") or (a.startswith("-") and a not in ("-H", "-L", "-P"))),
+                 len(args))
+    words = args[first:]
+    out = []
+    for raw in (v for s in starts for v in _values(s, ctx.env)):
+        start = _norm_path(raw, ctx.cwd)
+        for path in _find_candidates(start, words):
+            below = path[len(start) :].strip("/")
+            out.append((path, _Find(words, path, len(below.split("/")) if below else 0).run()))
+    return out
+
+
+def _found_paths(name: str, args: list[str], ctx: _Ctx) -> list[str]:
+    """The paths a find, ls or echo hands to xargs, as far as known."""
     if name in ("ls", "echo", "printf"):
         return [a for a in args if not a.startswith("-")]
-    if name != "find":
-        return []
-    starts, pattern = _find_starts(args), _find_filter(args)
-    if pattern is None:
-        return starts
-    # the depth of a match is unknown, so only its name counts, not the folder it is in
-    names = [pattern] if pattern else []
-    if pattern and pattern != "*":
-        names += [f for f in (".env", *_LIVE_DB_FILES) if fnmatch.fnmatchcase(f, pattern)]
-    hermes = [d for d in starts if "/var/lib/hermes/.hermes".startswith(_norm_path(d)) or "profiles" in d]
-    return [f"{d}/_/_/_/{n}" for d in starts for n in names if n not in _LIVE_DB_FILES or n == pattern or d in hermes]
+    return [path for path, found in _find_runs(args, ctx) if found.printed] if name == "find" else []
 
 
 # ── rule 2: secrets ──────────────────────────────────────────────────────
@@ -569,7 +680,7 @@ def _statement(stmt: str, ctx: _Ctx, later: list[str], before: list[str]) -> lis
     words, redirects = _words(text)
     name, args, wrappers = _unwrap(words)
     if "xargs" in wrappers and before:
-        paths = _found_paths(*_unwrap(_words(_lift_substitutions(before[-1])[0])[0])[:2])
+        paths = _found_paths(*_unwrap(_words(_lift_substitutions(before[-1])[0])[0])[:2], ctx)
         placed = [a.replace("{}", path) for a in args for path in paths if "{}" in a]
         args = [a for a in args if "{}" not in a] + (placed or paths)
     out: list[Finding] = []
@@ -622,10 +733,8 @@ def _statement(stmt: str, ctx: _Ctx, later: list[str], before: list[str]) -> lis
     elif name == "find":
         if "-delete" in args:
             out += _delete_findings(_find_starts(args), ctx)
-        run = next((i for i, a in enumerate(args) if a.startswith(("-exec", "-ok"))), None)
-        if run is not None:
-            command = list(itertools.takewhile(lambda a: a not in (";", "+"), args[run + 1 :]))
-            for path in _found_paths(name, args):
+        for path, found in _find_runs(args, ctx):
+            for command in found.commands:
                 filled = " ".join(shlex.quote(a.replace("{}", path)) for a in command)
                 out += _unless_hidden(_shell_findings(filled, ctx.child()), ctx, later)
 
