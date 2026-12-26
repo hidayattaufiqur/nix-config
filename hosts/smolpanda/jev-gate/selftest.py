@@ -468,6 +468,8 @@ ALLOW = [
     ("find /home/smolpanda/Fun/Projects/enigma -mindepth 1 -name '*.log' -exec rm -rf {} +", True),
     ("find /home/smolpanda/Fun/Projects/enigma -name '.git*' -exec ls -d {} +", True),
     ("find /home/smolpanda/Fun/Projects -mindepth 2 -name node_modules -exec rm -rf {} +", True),
+    ("find /home/smolpanda -maxdepth 1 -type d -exec cat {} +", True),
+    ("find /home/smolpanda -type d | xargs head -1", True),
     ("find /tmp/x" + " -name '*'" * 5000 + " -exec rm -rf {} +", True),
 ]
 

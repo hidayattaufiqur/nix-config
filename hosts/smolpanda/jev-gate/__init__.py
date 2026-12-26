@@ -65,6 +65,7 @@ _WRAPPERS = {"sudo", "doas", "env", "exec", "nohup", "setsid", "time", "command"
 _SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 _READERS = {"cat", "head", "tail", "less", "more", "bat", "sed", "awk", "gawk", "strings", "xxd", "od",
             "base64", "nl", "tac", "rev", "sort", "uniq", "tr", "fold", "column", "jq", "yq", "cut", "paste", "diff"}
+_FLAT_READERS = _READERS - {"diff"}
 _GREPS = {"grep", "egrep", "fgrep", "rg", "zgrep"}
 _SCRIPT_FIRST = _GREPS | {"sed", "awk", "gawk", "jq", "yq"}
 _SENDERS = {"curl", "scp", "rsync", "nc", "ncat", "netcat", "sftp", "wget", "ssh"}
@@ -559,6 +560,12 @@ def _find_runs(args: list[str], ctx: _Ctx) -> list[tuple[str, _Find]]:
     return out
 
 
+def _is_folder(path: str, args: list[str]) -> bool:
+    """A folder as far as the find with these arguments knows. `cat <folder>` prints nothing."""
+    only_folders = ("-type", "d") in zip(args, args[1:]) and not {"-o", "-or", ",", "!", "-not"} & set(args)
+    return only_folders or posixpath.basename(path) == ".ssh"
+
+
 def _found_paths(name: str, args: list[str], ctx: _Ctx) -> list[str]:
     """The paths a find, ls or echo hands to xargs, as far as known."""
     if name in ("ls", "echo", "printf"):
@@ -700,9 +707,12 @@ def _statement(stmt: str, ctx: _Ctx, later: list[str], before: list[str]) -> lis
     words, redirects = _words(text)
     name, args, wrappers = _unwrap(words)
     if "xargs" in wrappers and before:
-        paths = _found_paths(*_unwrap(_words(_lift_substitutions(before[-1])[0])[0])[:2], ctx)
-        placed = [a.replace("{}", path) for a in args for path in paths if "{}" in a]
-        args = [a for a in args if "{}" not in a] + (placed or paths)
+        source, source_args, _ = _unwrap(_words(_lift_substitutions(before[-1])[0])[0])
+        paths = _found_paths(source, source_args, ctx)
+        skip = source == "find" and name in _FLAT_READERS
+        texts = [p for p in paths if not (skip and _is_folder(p, source_args))]
+        placed = [a.replace("{}", path) for a in args if "{}" in a for path in (texts if a == "{}" else paths)]
+        args = [a for a in args if "{}" not in a] + (placed or texts)
     out: list[Finding] = []
 
     loop = re.match(r"for\s+(\w+)\s+in\s", text)
@@ -755,6 +765,8 @@ def _statement(stmt: str, ctx: _Ctx, later: list[str], before: list[str]) -> lis
             out += _delete_findings(_find_starts(args), ctx)
         for path, found in _find_runs(args, ctx):
             for command in found.commands:
+                if command and command[0] in _FLAT_READERS and _is_folder(path, args):
+                    command = [a for a in command if a != "{}"]
                 filled = " ".join(shlex.quote(a.replace("{}", path)) for a in command)
                 out += _unless_hidden(_shell_findings(filled, ctx.child()), ctx, later)
 
