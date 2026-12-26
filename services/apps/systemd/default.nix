@@ -4,6 +4,7 @@
   system.activationScripts.hermes-backup-script = {
     text = ''
       install -m 0755 -o smolpanda -g users ${./hermes-backup.sh} /var/lib/hermes/.hermes/scripts/hermes-backup.sh
+      install -m 0755 -o smolpanda -g users ${./hermes-backup-offsite.sh} /var/lib/hermes/.hermes/scripts/hermes-backup-offsite.sh
     '';
     deps = [ ];
   };
