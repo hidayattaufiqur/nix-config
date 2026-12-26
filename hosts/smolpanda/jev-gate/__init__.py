@@ -501,13 +501,21 @@ class _Find:
         return None
 
 
+def _entries(folder: str) -> list[str]:
+    try:
+        return [f"{folder}/{name}" for name in os.listdir(folder)]
+    except OSError:
+        return []
+
+
 def _find_candidates(start: str, words: list[str]) -> list[str]:
     """What the rules care about and this find could reach: the start itself,
     the protected and secret paths below it, and a match of its own patterns."""
     limit = next((int(b) for a, b in zip(words, words[1:]) if a == "-maxdepth" and b.isdigit()), 4)
     repos = [f"{HOME}/some-folder", f"{HOME}/Fun/Projects/some-repo", f"{HOME}/Fun/Projects/some-repo/.git"]
     state = [f"{h}/{f}" for h in _HERMES_HOMES for f in (".env", *_LIVE_DB_FILES)]
-    known = [*BUILTIN_PROTECTED, *_extra_protected(), *repos, _HERMES_HOMES[2], *state]
+    real = [e for d in (HOME, f"{HOME}/Fun/Projects", "/var/lib/hermes/.hermes/profiles") for e in _entries(d)]
+    known = [*BUILTIN_PROTECTED, *_extra_protected(), *repos, *real, _HERMES_HOMES[2], *state]
     out = [start, *(k for k in known if k.startswith(start.rstrip("/") + "/"))]
     if start.startswith("/var/lib/hermes/.hermes/profiles/") and start.count("/") == 6:
         out += [f"{start}/{f}" for f in (".env", *_LIVE_DB_FILES)]

@@ -23,6 +23,12 @@ def load():
 
 
 M = load()
+FOLDERS = {
+    "/home/smolpanda": ["nix-config", "hermes-work", "Fun"],
+    "/home/smolpanda/Fun/Projects": ["enigma", "ariadne"],
+    "/var/lib/hermes/.hermes/profiles": ["atlas", "janus"],
+}
+M._entries = lambda folder: [f"{folder}/{name}" for name in FOLDERS[folder]]
 
 
 def verdict(text, shell=True):
@@ -300,6 +306,12 @@ BLOCK = [
     ("rm -rf /", True),
     ("find / -delete", True),
     ("rm -rf {/tmp/x,{/tmp/y,/home/smolpanda/nix-config}}", True),
+    ("find /home/smolpanda -name nix-config -exec rm -rf {} +", True),
+    ("find /home/smolpanda/Fun/Projects -name enigma -exec rm -rf {} +", True),
+    ("find /var/lib/hermes/.hermes/profiles -name atlas -exec rm -rf {} +", True),
+    ("find /home/smolpanda/Fun/Projects -iname 'ENIG*' -type d | xargs rm -rf", True),
+    ("find /home/smolpanda/Fun/Projects \\( -name '*.txt' -o -name enigma \\) -exec rm -rf {} +", True),
+    ("find / -name enigma -exec rm -rf {} +", True),
 ]
 
 ALLOW = [
@@ -437,6 +449,9 @@ ALLOW = [
     ("cat ~/app.env.example", True),
     ("find . -name '*.pyc' -exec rm -f {} +", True),
     ("rm -rf /tmp/{a,{b,c}}", True),
+    ("find /home/smolpanda/Fun/Projects/enigma -name atlas -exec rm -rf {} +", True),
+    ("find /home/smolpanda -name __pycache__ -exec rm -rf {} +", True),
+    ("find /home/smolpanda/Fun/Projects -mindepth 2 -name enigma -exec rm -rf {} +", True),
 ]
 
 
