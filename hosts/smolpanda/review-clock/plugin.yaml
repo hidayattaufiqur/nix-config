@@ -1,0 +1,14 @@
+name: review-clock
+version: 0.1.0
+description: "Shows a kanban worker how much of its card's time is used, after every tool result. For janus, from 75% on, only writing the verdict file and finishing the card go through. No card, no limit or an unreadable board: does nothing."
+author: smolpanda
+kind: standalone
+platforms:
+  - linux
+provides_tools: []
+provides_hooks:
+  - pre_tool_call
+  - transform_tool_result
+hooks:
+  - pre_tool_call
+  - transform_tool_result

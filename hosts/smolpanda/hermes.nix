@@ -844,7 +844,7 @@ in
       # block message tells the model to retry with one task or do the work
       # in-session. Ships enforcing, fails OPEN, logs every verdict to
       # plugins/dispatch-gate/decisions.jsonl.
-      plugins.enabled = [ "jev-gate" "proactive-gate" "dispatch-gate" ];
+      plugins.enabled = [ "jev-gate" "proactive-gate" "dispatch-gate" "review-clock" ];
 
       security = {
         allow_data_training_tiers_noninteractive = true;
@@ -1155,6 +1155,18 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
   system.activationScripts.hermes-jev-gate-worker-config =
     lib.stringAfter [ "users" "hermes-jev-gate" ] ''
       ${pkgs.python3}/bin/python3 ${./jev-gate/worker-patch.py}
+    '';
+
+  # ── review-clock plugin: a card's clock in front of the model ────────────
+  # Workers are fresh processes, so the next card loads the installed files; no epoch needed.
+  system.activationScripts.hermes-review-clock =
+    lib.stringAfter [ "users" "hermes-jev-gate-worker-config" "hermes-profile-settings" ] ''
+      for prof in "" profiles/eris profiles/janus profiles/nix profiles/pandr; do
+        dest="/var/lib/hermes/.hermes/$prof/plugins/review-clock"
+        install -o smolpanda -g users -m 0660 -D ${./review-clock/plugin.yaml} "$dest/plugin.yaml"
+        install -o smolpanda -g users -m 0660 -D ${./review-clock/__init__.py} "$dest/__init__.py"
+      done
+      ${pkgs.python3}/bin/python3 ${./review-clock/worker-patch.py}
     '';
 
   # ── kanban concurrency caps in the worker-gateway profiles ───────────────
