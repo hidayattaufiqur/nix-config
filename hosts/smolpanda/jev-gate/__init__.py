@@ -417,13 +417,18 @@ class _Find:
 
     def __init__(self, words: list[str], path: str, depth: int):
         self.words, self.path, self.depth, self.at = words, path, depth, 0
-        self.printed = self.acted = False
+        self.printed = self.printed_text = self.acted = False
+        self.folder = posixpath.basename(path) == ".ssh"
         self.commands: list[list[str]] = []
 
     def run(self) -> "_Find":
-        result = self._any(True)
-        self.printed = self.printed or (not self.acted and result is not False)
+        if self._any(True) is not False and not self.acted:
+            self._print()
         return self
+
+    def _print(self) -> None:
+        self.printed = True
+        self.printed_text = self.printed_text or not self.folder
 
     def _next(self) -> str:
         self.at += 1
@@ -433,14 +438,17 @@ class _Find:
         return self.words[self.at] if self.at < len(self.words) else ")"
 
     def _any(self, live: bool):
+        folder = self.folder
         result = self._all(live)
         while self._peek() in ("-o", "-or", ","):
+            self.folder = folder
             comma = self._next() == ","
             right = self._all(live and (comma or result is not True))
             if comma:
                 result = right
             elif result is not True:
                 result = right if result is False or right is True else None
+            self.folder = folder
         return result
 
     def _all(self, live: bool):
@@ -457,7 +465,9 @@ class _Find:
     def _one(self, live: bool):
         word = self._next()
         if word in ("!", "-not"):
+            folder = self.folder
             value = self._one(live)
+            self.folder = folder
             return None if value is None else not value
         if word == "(":
             value = self._any(live)
@@ -469,12 +479,14 @@ class _Find:
             batch = self._next() == "+"
             self.acted = True
             if live:
-                self.commands.append(command)
+                skip = self.folder and command[:1] and command[0] in _FLAT_READERS
+                self.commands.append([a for a in command if not (skip and a == "{}")])
             return True if batch else None
         if word in _FIND_OUTPUT:
             self.at += _FIND_OUTPUT[word]
             self.acted = True
-            self.printed = self.printed or live
+            if live:
+                self._print()
             return True
         if word in ("-prune", "-true"):
             return True
@@ -488,6 +500,9 @@ class _Find:
         value = self._next()
         if word in ("-maxdepth", "-mindepth") and value.isdigit():
             return self.depth <= int(value) if word == "-maxdepth" else self.depth >= int(value)
+        if word == "-type":
+            self.folder = self.folder or value == "d"
+            return None
         kind = word.lstrip("-")
         path, pattern = (self.path.lower(), value.lower()) if kind.startswith("i") else (self.path, value)
         if kind in ("name", "iname"):
@@ -560,17 +575,14 @@ def _find_runs(args: list[str], ctx: _Ctx) -> list[tuple[str, _Find]]:
     return out
 
 
-def _is_folder(path: str, args: list[str]) -> bool:
-    """A folder as far as the find with these arguments knows. `cat <folder>` prints nothing."""
-    only_folders = ("-type", "d") in zip(args, args[1:]) and not {"-o", "-or", ",", "!", "-not"} & set(args)
-    return only_folders or posixpath.basename(path) == ".ssh"
-
-
-def _found_paths(name: str, args: list[str], ctx: _Ctx) -> list[str]:
-    """The paths a find, ls or echo hands to xargs, as far as known."""
+def _found_paths(name: str, args: list[str], ctx: _Ctx) -> tuple[list[str], list[str]]:
+    """The paths a find, ls or echo hands to xargs, as far as known: all of them, and
+    those that may be a file. `cat <folder>` prints nothing."""
     if name in ("ls", "echo", "printf"):
-        return [a for a in args if not a.startswith("-")]
-    return [path for path, found in _find_runs(args, ctx) if found.printed] if name == "find" else []
+        paths = [a for a in args if not a.startswith("-")]
+        return paths, paths
+    runs = _find_runs(args, ctx) if name == "find" else []
+    return [p for p, found in runs if found.printed], [p for p, found in runs if found.printed_text]
 
 
 # ── rule 2: secrets ──────────────────────────────────────────────────────
@@ -707,10 +719,8 @@ def _statement(stmt: str, ctx: _Ctx, later: list[str], before: list[str]) -> lis
     words, redirects = _words(text)
     name, args, wrappers = _unwrap(words)
     if "xargs" in wrappers and before:
-        source, source_args, _ = _unwrap(_words(_lift_substitutions(before[-1])[0])[0])
-        paths = _found_paths(source, source_args, ctx)
-        skip = source == "find" and name in _FLAT_READERS
-        texts = [p for p in paths if not (skip and _is_folder(p, source_args))]
+        paths, files = _found_paths(*_unwrap(_words(_lift_substitutions(before[-1])[0])[0])[:2], ctx)
+        texts = files if name in _FLAT_READERS else paths
         placed = [a.replace("{}", path) for a in args if "{}" in a for path in (texts if a == "{}" else paths)]
         args = [a for a in args if "{}" not in a] + (placed or texts)
     out: list[Finding] = []
@@ -765,8 +775,6 @@ def _statement(stmt: str, ctx: _Ctx, later: list[str], before: list[str]) -> lis
             out += _delete_findings(_find_starts(args), ctx)
         for path, found in _find_runs(args, ctx):
             for command in found.commands:
-                if command and command[0] in _FLAT_READERS and _is_folder(path, args):
-                    command = [a for a in command if a != "{}"]
                 filled = " ".join(shlex.quote(a.replace("{}", path)) for a in command)
                 out += _unless_hidden(_shell_findings(filled, ctx.child()), ctx, later)
 
