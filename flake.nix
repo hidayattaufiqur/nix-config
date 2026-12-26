@@ -5,6 +5,8 @@ inputs = {
   nixpkgs-6e99f2a2.url = "github:nixos/nixpkgs/6e99f2a27d600612004fbd2c3282d614bfee6421";
   nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.11";
   nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixos-unstable";
+  # Vaultwarden has to keep up with the Bitwarden apps; `nixpkgs` stands still at 2026-06-30.
+  nixpkgs-vaultwarden.url = "github:NixOS/nixpkgs/nixos-26.11";
   home-manager = {
     url = "github:nix-community/home-manager/release-25.11";
     inputs.nixpkgs.follows = "nixpkgs";
@@ -212,7 +214,7 @@ outputs = { self, home-manager, nixpkgs, nixpkgs-unstable, nixpkgs-6e99f2a2, dis
        };
 
        smolpanda = nixpkgs.lib.nixosSystem {
-         specialArgs = specialArgs // { inherit sops-install-secrets; };
+         specialArgs = specialArgs // { inherit sops-install-secrets; currentVaultwarden = inputs.nixpkgs-vaultwarden.legacyPackages.${system}.vaultwarden; };
          system = system;
          modules = [
            disko.nixosModules.disko

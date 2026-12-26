@@ -1,7 +1,7 @@
 # Password manager for the owner's own devices, used through the Bitwarden apps.
 # Reachable over HTTPS inside the tailnet only: it listens on 127.0.0.1 and `tailscale serve` is
 # the one way in. No admin page (no ADMIN_TOKEN).
-{ pkgs, ... }:
+{ pkgs, currentVaultwarden, ... }:
 let
   # Open only until the one account exists.
   signupsAllowed = true;
@@ -11,6 +11,8 @@ in
 {
   services.vaultwarden = {
     enable = true;
+    package = currentVaultwarden;
+    webVaultPackage = currentVaultwarden.webvault;
     config = {
       ROCKET_ADDRESS = "127.0.0.1";
       ROCKET_PORT = port;
