@@ -512,13 +512,22 @@ def _find_candidates(start: str, words: list[str]) -> list[tuple[str, str]]:
     """What the rules care about and this find could reach, as (path to judge,
     path the find sees): the start itself, the protected and secret paths below
     it, and a match of its own patterns. Any child of a folder stands for all."""
-    limit = next((int(b) for a, b in zip(words, words[1:]) if a == "-maxdepth" and b.isdigit()), 4)
+    depths = {a: int(b) for a, b in zip(words, words[1:]) if a in ("-mindepth", "-maxdepth") and b.isdigit()}
+    limit, deepest = depths.get("-maxdepth", 4), depths.get("-mindepth", 1)
+
+    def child(folder: str) -> tuple[str, str]:
+        below = folder[len(start) :].strip("/")
+        levels = min(max(deepest - len(below.split("/") if below else []), 1), 50)
+        return posixpath.join(folder, "*"), posixpath.join(folder, *["qzchild"] * levels)
+
+    if len(words) > 300:
+        return [(start, start), child(start)]
     repos = [f"{HOME}/qzfolder", f"{HOME}/Fun/Projects/qzrepo"]
     state = [f"{h}/{f}" for h in _HERMES_HOMES for f in (".env", *_LIVE_DB_FILES)]
     real = [e for d in (HOME, f"{HOME}/Fun/Projects", "/var/lib/hermes/.hermes/profiles") for e in _entries(d)]
     known = [*BUILTIN_PROTECTED, *_extra_protected(), *repos, *real, _HERMES_HOMES[2], *state]
     out = [start, *(k for k in known if k.startswith(start.rstrip("/") + "/"))]
-    children = [(posixpath.join(d, "*"), posixpath.join(d, *["qzchild"] * n)) for d in out for n in (1, 2, 4)]
+    children = [child(d) for d in out]
     out += [posixpath.join(d, ".git") for d in out]
     if start.startswith("/var/lib/hermes/.hermes/profiles/") and start.count("/") == 6:
         out += [f"{start}/{f}" for f in (".env", *_LIVE_DB_FILES)]
@@ -532,7 +541,7 @@ def _find_candidates(start: str, words: list[str]) -> list[tuple[str, str]]:
         if name.strip("*") and fnmatch.fnmatchcase(".env", name.lower() if test.startswith("-i") else name):
             names.append(".env")
         if limit:
-            out += [posixpath.join(start, *["_"] * (min(limit, 4) - 1), n) for n in names]
+            out += [posixpath.join(start, *["_"] * (min(max(min(limit, 4), deepest), 50) - 1), n) for n in names]
     return list(dict.fromkeys([*((p, p) for p in out), *children]))
 
 

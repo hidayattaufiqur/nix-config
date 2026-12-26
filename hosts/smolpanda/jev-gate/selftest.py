@@ -320,6 +320,10 @@ BLOCK = [
     ("cd /home/smolpanda/Fun/Projects/enigma && find . -mindepth 1 -not -name README.md -exec rm -rf {} +", True),
     ("find /home/smolpanda/Fun/Projects/enigma -mindepth 2 -type f -exec rm -rf {} +", True),
     ("find ~/nix-config -mindepth 3 -not -name '*.md' | xargs rm -rf", True),
+    ("find /home/smolpanda/Fun/Projects/enigma -mindepth 3 -maxdepth 3 -type d -exec rm -rf {} +", True),
+    ("find /home/smolpanda/Fun/Projects -mindepth 6 -exec rm -rf {} +", True),
+    ("find ~/nix-config" + " -name '*'" * 5000 + " -exec rm -rf {} +", True),
+    ("find /home/smolpanda -mindepth 5 -name '.env*' -exec cat {} +", True),
 ]
 
 ALLOW = [
@@ -464,6 +468,7 @@ ALLOW = [
     ("find /home/smolpanda/Fun/Projects/enigma -mindepth 1 -name '*.log' -exec rm -rf {} +", True),
     ("find /home/smolpanda/Fun/Projects/enigma -name '.git*' -exec ls -d {} +", True),
     ("find /home/smolpanda/Fun/Projects -mindepth 2 -name node_modules -exec rm -rf {} +", True),
+    ("find /tmp/x" + " -name '*'" * 5000 + " -exec rm -rf {} +", True),
 ]
 
 
