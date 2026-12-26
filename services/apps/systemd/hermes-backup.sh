@@ -120,6 +120,16 @@ if [ "$HINDSIGHT_DUMP_OK" != "1" ]; then
   notify "**Hermes backup: Hindsight dump failed** ($HINDSIGHT_DUMP_NOTE). The Hermes state archive is still written; old snapshots are not pruned and nothing is uploaded tonight. journalctl -u hermes-backup -n 50"
 fi
 
+# 2b. The password manager's own nightly copy (its data folder is closed to this user).
+#     A missing or old copy is reported, but doesn't hold back the rest of the backup.
+VAULT_COPY="${VAULT_COPY:-/var/backup/vaultwarden/vault.tar}"
+if [ -d "$(dirname "$VAULT_COPY")" ]; then
+  if [ -z "$(find "$VAULT_COPY" -mmin -1560 2>/dev/null)" ] || ! install -m 0600 -D "$VAULT_COPY" "$TMP/vaultwarden/vault.tar"; then
+    echo "vault copy missing, old or unreadable" >&2
+    notify "**Hermes backup: the password vault is missing from tonight's backup** (its copy is missing, older than 26 hours or unreadable). journalctl -u vaultwarden-copy -n 30"
+  fi
+fi
+
 # 3. Hardlink-copy the root skills dir (per-profile skills/ are the same tree,
 #    so one copy in the tarball covers all profiles — no duplication), plus a
 #    per-profile skill-metadata marker. Then tar everything.
