@@ -312,6 +312,14 @@ BLOCK = [
     ("find /home/smolpanda/Fun/Projects -iname 'ENIG*' -type d | xargs rm -rf", True),
     ("find /home/smolpanda/Fun/Projects \\( -name '*.txt' -o -name enigma \\) -exec rm -rf {} +", True),
     ("find / -name enigma -exec rm -rf {} +", True),
+    ("find /home/smolpanda/Fun/Projects/enigma -mindepth 1 -maxdepth 1 -exec rm -rf {} +", True),
+    ("find /home/smolpanda/Fun/Projects/enigma -mindepth 1 -name '*' -exec rm -rf {} +", True),
+    ("find ~/nix-config -mindepth 1 | xargs rm -rf", True),
+    ("find /home/smolpanda/Fun/Projects/enigma -name .git -exec rm -rf {} +", True),
+    ("find /home/smolpanda/Fun/Projects -mindepth 2 -maxdepth 2 -exec rm -rf {} +", True),
+    ("cd /home/smolpanda/Fun/Projects/enigma && find . -mindepth 1 -not -name README.md -exec rm -rf {} +", True),
+    ("find /home/smolpanda/Fun/Projects/enigma -mindepth 2 -type f -exec rm -rf {} +", True),
+    ("find ~/nix-config -mindepth 3 -not -name '*.md' | xargs rm -rf", True),
 ]
 
 ALLOW = [
@@ -452,6 +460,10 @@ ALLOW = [
     ("find /home/smolpanda/Fun/Projects/enigma -name atlas -exec rm -rf {} +", True),
     ("find /home/smolpanda -name __pycache__ -exec rm -rf {} +", True),
     ("find /home/smolpanda/Fun/Projects -mindepth 2 -name enigma -exec rm -rf {} +", True),
+    ("find /home/smolpanda/Fun/Projects/enigma/dist -mindepth 1 -exec rm -rf {} +", True),
+    ("find /home/smolpanda/Fun/Projects/enigma -mindepth 1 -name '*.log' -exec rm -rf {} +", True),
+    ("find /home/smolpanda/Fun/Projects/enigma -name '.git*' -exec ls -d {} +", True),
+    ("find /home/smolpanda/Fun/Projects -mindepth 2 -name node_modules -exec rm -rf {} +", True),
 ]
 
 

@@ -393,7 +393,7 @@ def _delete_findings(targets: list[str], ctx: _Ctx, recursive: bool = True) -> l
     return out
 
 
-_HERMES_HOMES = ("/var/lib/hermes/.hermes", f"{HOME}/.hermes", "/var/lib/hermes/.hermes/profiles/some-profile")
+_HERMES_HOMES = ("/var/lib/hermes/.hermes", f"{HOME}/.hermes", "/var/lib/hermes/.hermes/profiles/qzprofile")
 _FIND_NO_VALUE = {"-empty", "-readable", "-writable", "-executable", "-nouser", "-nogroup", "-depth", "-mount",
                   "-xdev", "-daystart", "-ignore_readdir_race", "-noleaf", "-warn", "-nowarn", "-quit"}
 _FIND_OUTPUT = {"-print": 0, "-print0": 0, "-ls": 0, "-printf": 1, "-fprint": 1, "-fprint0": 1, "-fls": 1, "-fprintf": 2}
@@ -508,15 +508,18 @@ def _entries(folder: str) -> list[str]:
         return []
 
 
-def _find_candidates(start: str, words: list[str]) -> list[str]:
-    """What the rules care about and this find could reach: the start itself,
-    the protected and secret paths below it, and a match of its own patterns."""
+def _find_candidates(start: str, words: list[str]) -> list[tuple[str, str]]:
+    """What the rules care about and this find could reach, as (path to judge,
+    path the find sees): the start itself, the protected and secret paths below
+    it, and a match of its own patterns. Any child of a folder stands for all."""
     limit = next((int(b) for a, b in zip(words, words[1:]) if a == "-maxdepth" and b.isdigit()), 4)
-    repos = [f"{HOME}/some-folder", f"{HOME}/Fun/Projects/some-repo", f"{HOME}/Fun/Projects/some-repo/.git"]
+    repos = [f"{HOME}/qzfolder", f"{HOME}/Fun/Projects/qzrepo"]
     state = [f"{h}/{f}" for h in _HERMES_HOMES for f in (".env", *_LIVE_DB_FILES)]
     real = [e for d in (HOME, f"{HOME}/Fun/Projects", "/var/lib/hermes/.hermes/profiles") for e in _entries(d)]
     known = [*BUILTIN_PROTECTED, *_extra_protected(), *repos, *real, _HERMES_HOMES[2], *state]
     out = [start, *(k for k in known if k.startswith(start.rstrip("/") + "/"))]
+    children = [(posixpath.join(d, "*"), posixpath.join(d, *["qzchild"] * n)) for d in out for n in (1, 2, 4)]
+    out += [posixpath.join(d, ".git") for d in out]
     if start.startswith("/var/lib/hermes/.hermes/profiles/") and start.count("/") == 6:
         out += [f"{start}/{f}" for f in (".env", *_LIVE_DB_FILES)]
     for test, value in zip(words, words[1:]):
@@ -530,7 +533,7 @@ def _find_candidates(start: str, words: list[str]) -> list[str]:
             names.append(".env")
         if limit:
             out += [posixpath.join(start, *["_"] * (min(limit, 4) - 1), n) for n in names]
-    return list(dict.fromkeys(out))
+    return list(dict.fromkeys([*((p, p) for p in out), *children]))
 
 
 def _find_runs(args: list[str], ctx: _Ctx) -> list[tuple[str, _Find]]:
@@ -541,9 +544,9 @@ def _find_runs(args: list[str], ctx: _Ctx) -> list[tuple[str, _Find]]:
     out = []
     for raw in (v for s in starts for v in _values(s, ctx.env)):
         start = _norm_path(raw, ctx.cwd)
-        for path in _find_candidates(start, words):
-            below = path[len(start) :].strip("/")
-            out.append((path, _Find(words, path, len(below.split("/")) if below else 0).run()))
+        for path, seen in _find_candidates(start, words):
+            below = seen[len(start) :].strip("/")
+            out.append((path, _Find(words, seen, len(below.split("/")) if below else 0).run()))
     return out
 
 
