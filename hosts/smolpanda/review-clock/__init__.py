@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 import sqlite3
 import time
 
@@ -10,7 +11,7 @@ logger = logging.getLogger(__name__)
 BOARD = "/var/lib/hermes/.hermes/kanban.db"
 STOP_AT = 0.75
 FINISHING = {"kanban_complete", "kanban_block", "kanban_comment", "kanban_show", "kanban_heartbeat"}
-VERDICT_FILES = ("-janus.md", "/verdict.md")
+VERDICT_FILE = re.compile(r"(-janus(-\d+)?|/verdict)\.md\Z")
 
 _run: tuple[float, float] | None = None
 _looked = False
@@ -63,7 +64,7 @@ def _stop_checks(*, tool_name: str = "", args=None, **_) -> dict | None:
     if tool_name in FINISHING:
         return None
     path = args.get("path") if isinstance(args, dict) else None
-    if tool_name == "write_file" and isinstance(path, str) and f"/{path}".endswith(VERDICT_FILES):
+    if tool_name == "write_file" and isinstance(path, str) and VERDICT_FILE.search(f"/{path}"):
         return None
     return {
         "action": "block",
