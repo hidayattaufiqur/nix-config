@@ -16,6 +16,10 @@ in
 
   services.tailscale.enable = true;
 
+  # The 26.05 default, dbus-broker, cannot be switched to on a running system. Change it together
+  # with a planned reboot.
+  services.dbus.implementation = "dbus";
+
   # Version hygiene (card t_6c0a1a00): pinned nixpkgs ships 1.90.9, which is
   # below the TS-2026-014..017 fix line (1.104.4). Same mechanism as the
   # CVE-2026-98432 kernel pin: take the one attribute from upkgs, no flake bump.
@@ -230,7 +234,7 @@ in
      git
      htop
      jq
-     python3
+     python313 # the virtualenvs outside Nix (keep2notion, browser-use) were made with 3.13
      tmux
      wget
    ]) ++ [ upkgs.neovim ];

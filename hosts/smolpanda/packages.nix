@@ -11,7 +11,6 @@
     tcpdump
     bat
     fzf
-    fzf-zsh
     nmap
     busybox
     speedtest-cli
@@ -63,7 +62,7 @@
     # Wrapped python with the KB stack importable (psycopg2 + llama-cpp-python).
     # Plain python3Packages.* as system packages only expose their bin/, not
     # their lib/ to python3 — wrapping is required for `import psycopg2`.
-    (python3.withPackages (ps: [ ps.psycopg2 ps.llama-cpp-python ]))
+    (python313.withPackages (ps: [ ps.psycopg2 ps.llama-cpp-python ]))
     llama-cpp
 
     ## LSP servers
@@ -103,9 +102,9 @@
   };
 
   # Cap systemd journal size to prevent log accumulation
-  services.journald.extraConfig = ''
-    SystemMaxUse=300M
-    SystemKeepFree=1G
-    MaxRetentionSec=2week
-  '';
+  services.journald.settings.Journal = {
+    SystemMaxUse = "300M";
+    SystemKeepFree = "1G";
+    MaxRetentionSec = "2week";
+  };
 }
