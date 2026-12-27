@@ -42,6 +42,7 @@ allow = [
 ]
 refuse += [pair.format(name, "x7") for name in ("ANY_NAME", "anything", "any-name")
            for pair in ("{}={}", "export {} = {}", '{{"{}": "{}"}}', "'{}': '{}'")]
+refuse += [f'{{"offset": {value}}}' for value in ("-5", "-1.5", ".5", "true", "null", "[1]")]
 for text in refuse:
     n = len(sent)
     assert tool("memory_save", fact=text, about="x").get("isError") and len(sent) == n, f"saved: {text[:20]}"

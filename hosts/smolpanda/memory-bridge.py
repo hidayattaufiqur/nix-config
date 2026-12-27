@@ -29,7 +29,7 @@ SECRET = re.compile(
     r"|\bbearer\s+\S{8,}|\bauthorization\W{0,3}:\s*\S"
     r"|\w+://[^\s/:@]+:[^\s/@]+@"
     # A fact is a sentence, so an assignment or a JSON pair is refused whatever its name.
-    r"|[\w\])][\"'`]?\s*:?=>?\s*[^\s=]|[\"'`]\s*:\s*[\"'`\d\[{]|\w[_-][\w-]{1,60}\s*:\s*\S"
+    r"|[\w\])][\"'`]?\s*:?=>?\s*[^\s=]|[\"'`]\s*:\s*\S|\w[_-][\w-]{1,60}\s*:\s*\S"
     # A label with a value right after it, however short: a refused harmless sentence only needs rewording.
     rf"|\b{LABEL}\b[\"'`*]*\s*(?:[:=(]|->|\W-\W|[^\x00-\x7f]|(?:is|was|adalah|yaitu)\b)\s*\S"
     rf"|\b{LABEL}\b[^.\n]{{0,60}}?(?:[:=]|\b(?:is|to|adalah|jadi)\b)\s*\W?(?=[^\s\d]*\d)(?=[^\sa-z]*[a-z])\S{{4,}}"
