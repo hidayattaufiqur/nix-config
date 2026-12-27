@@ -16,14 +16,16 @@ import urllib.request
 ENV_FILE = os.environ.get("MEMORY_ENV_FILE", "/var/lib/hermes/.hermes/.env")
 MAX_SAVE = 4000
 LABEL = (
-    r"(?:\w*(?:password|passwd|passphrase|passcode|pwd|token|secret(?!ar)|credential|api_?key|_key)\w*"
-    r"|(?:api|access|private|secret|signing|encryption|account|ssh|licen[cs]e)[ -]?keys?|kunci api"
-    r"|\w*kata[ _]sandi|sandi|(?:recovery|backup|login|verification) codes?|2fa code|pin|otp|pass|pw|bearer)"
+    r"(?:\w{0,30}(?:password|passwd|passphrase|passcode|pwd|token|secret(?!ar)|credential|kata[ _-]sandi|kunci api"
+    r"|(?:api|access|private|secret|signing|encryption|account|ssh|licen[cs]e)[ _-]?key|[_-]key"
+    r"|(?:recovery|backup|login|verification|2fa)[ _-]code)[\w.-]{0,30}"
+    r"|(?:\w{0,30}_)?(?:sandi|pin|otp|pass|pw)s?(?:[_.-]?\d+|[_.-]\w{1,30})?)"
 )
 SECRET = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY"
     r"|\b(?:sk|pk|rk|ghp|gho|ghs|glpat|xox[abp]|ntn|secret|AKIA|AIza)[-_]?[A-Za-z0-9_-]{16,}"
     r"|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r"|\bbearer\s+\S{8,}|\bauthorization\W{0,3}:\s*\S"
     r"|\w+://[^\s/:@]+:[^\s/@]+@"
     # A label with a value right after it, however short: a refused harmless sentence only needs rewording.
     rf"|\b{LABEL}\b[\"'`*]*\s*(?:[:=(]|->|\W-\W|[^\x00-\x7f]|(?:is|was|adalah|yaitu)\b)\s*\S"

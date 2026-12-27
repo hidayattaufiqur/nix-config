@@ -20,11 +20,14 @@ refuse = [f"{label}{sep}{MIXED[:12]}" for label in ("password", "api_key", "toke
 refuse += [f"{prefix}{MIXED}" for prefix in ("ghp_", "sk-proj-", "ntn_", "")]
 refuse += [".".join(["eyJ" + MIXED[:12]] * 2), " ".join(["-----BEGIN", "RSA", "PRIVATE", "KEY-----"])]
 LABELS = ("DB_PASSWORD", "SERVICE_API_KEY", "APP_TOKEN", "PRIVATE_KEY", "SECRET_KEY", "clientSecret", "access token",
-          "private key", "passphrase", "Kata sandi", "DB_KATA_SANDI", "recovery code", "PIN", "password")
+          "private key", "passphrase", "Kata sandi", "DB_KATA_SANDI", "recovery code", "PIN", "password",
+          "token-prod", "prod-db-password-2", "X-Api-Key")
 refuse += [f"{label}{sep}{value}" for label in LABELS for sep in ("=", ": ", " is ", " = \"")
            for value in ("abc12", "abcdefgh", "two short words")]
 refuse += [f"The password {rest}" for rest in ("for the test server is abc12", "of the vault changed to abc-12", "abc12x")] + ["abc-12x is the new password"]
-refuse += ["Authorization: Bearer abcdefgh1", "postgres://" + "user:abc" + "@host/db", "Note.\nThe " + "pwd" + ": x"]
+refuse += [f"{{\"{label}\":\"{value}\"}}" for label in LABELS for value in ("x", "abc 12")]
+refuse += [f"Authorization: Bearer {value}" for value in ("abcdefgh1", "abcdefghijkl", MIXED)]
+refuse += [ "postgres://" + "user:abc" + "@host/db", "Note.\nThe " + "pwd" + ": x"]
 allow = [
     "Budi moved to the finance team on 5 January 2027.", "They use a password manager now.",
     "The client wants the token refresh fixed before go-live.", "Decision: DOT_SalesInvoiceSummaryController stays.",
