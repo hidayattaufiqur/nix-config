@@ -16,7 +16,8 @@ import urllib.request
 ENV_FILE = os.environ.get("MEMORY_ENV_FILE", "/var/lib/hermes/.hermes/.env")
 MAX_SAVE = 4000
 LABEL = (
-    r"(?:\w{0,30}(?:password|passwd|passphrase|passcode|pwd|token|secret(?!ar)|credential|kata[ _-]sandi|kunci api"
+    r"(?:\w{0,30}(?:password|passwd|passphrase|passcode|pwd|token|secret(?!ar)|credential|kata[ _-](?:sandi|kunci|laluan)"
+    r"|kunci[ _-](?:api|akses|rahasia)"
     r"|(?:api|access|private|secret|signing|encryption|account|ssh|licen[cs]e)[ _-]?key|[_-]key"
     r"|(?:recovery|backup|login|verification|2fa)[ _-]code)[\w.-]{0,30}"
     r"|(?:\w{0,30}_)?(?:sandi|pin|otp|pass|pw)s?(?:[_.-]?\d+|[_.-]\w{1,30})?)"
@@ -27,6 +28,8 @@ SECRET = re.compile(
     r"|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
     r"|\bbearer\s+\S{8,}|\bauthorization\W{0,3}:\s*\S"
     r"|\w+://[^\s/:@]+:[^\s/@]+@"
+    # A fact is a sentence, so an assignment or a JSON pair is refused whatever its name.
+    r"|[\w\])][\"'`]?\s*:?=>?\s*[^\s=]|[\"'`]\s*:\s*[\"'`\d\[{]|\w[_-][\w-]{1,60}\s*:\s*\S"
     # A label with a value right after it, however short: a refused harmless sentence only needs rewording.
     rf"|\b{LABEL}\b[\"'`*]*\s*(?:[:=(]|->|\W-\W|[^\x00-\x7f]|(?:is|was|adalah|yaitu)\b)\s*\S"
     rf"|\b{LABEL}\b[^.\n]{{0,60}}?(?:[:=]|\b(?:is|to|adalah|jadi)\b)\s*\W?(?=[^\s\d]*\d)(?=[^\sa-z]*[a-z])\S{{4,}}"
@@ -101,7 +104,7 @@ def save(args, source):
     if SECRET.search(f"{about}\n{fact}"):
         raise ValueError(
             "Not saved: this looks like it holds a password or key. "
-            "If it only talks about one, say it without 'password is', ':' or '=' after that word."
+            "Write it as a plain sentence, without NAME=value, JSON or 'password is'."
         )
     if not fact or len(fact) > MAX_SAVE:
         raise ValueError(f"Not saved: a fact is 1 to {MAX_SAVE} characters.")

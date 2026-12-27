@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Self-test without a memory server: python3 test-memory-bridge.py"""
 import importlib.util
+import time
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location("bridge", Path(__file__).with_name("memory-bridge.py"))
@@ -21,7 +22,8 @@ refuse += [f"{prefix}{MIXED}" for prefix in ("ghp_", "sk-proj-", "ntn_", "")]
 refuse += [".".join(["eyJ" + MIXED[:12]] * 2), " ".join(["-----BEGIN", "RSA", "PRIVATE", "KEY-----"])]
 LABELS = ("DB_PASSWORD", "SERVICE_API_KEY", "APP_TOKEN", "PRIVATE_KEY", "SECRET_KEY", "clientSecret", "access token",
           "private key", "passphrase", "Kata sandi", "DB_KATA_SANDI", "recovery code", "PIN", "password",
-          "token-prod", "prod-db-password-2", "X-Api-Key")
+          "token-prod", "prod-db-password-2", "X-Api-Key",
+          "kunci_api", "APP_KUNCI_API_PROD", "KUNCI-API-PROD")
 refuse += [f"{label}{sep}{value}" for label in LABELS for sep in ("=", ": ", " is ", " = \"")
            for value in ("abc12", "abcdefgh", "two short words")]
 refuse += [f"The password {rest}" for rest in ("for the test server is abc12", "of the vault changed to abc-12", "abc12x")] + ["abc-12x is the new password"]
@@ -35,12 +37,20 @@ allow = [
     "They store passwords in Bitwarden since 26 December 2026.", "Spinning: the pinned kernel is 6.12.",
     "The token budget was discussed with Siti on 3 March.", "Key decision: the hours page stays public.",
     "The client uses Key Vault for secrets, decided in the design meeting.", "Their secretary is Rina.",
+    "Go-live moved to 14:30 on 1 February 2027.", "Three phases: design, build, test.", "Agreed with Budi: no change to DOT_SalesInvoiceSummaryController.",
+    "The board is at https://example.org/wiki/Main_Page now.",
 ]
+refuse += [pair.format(name, "x7") for name in ("ANY_NAME", "anything", "any-name")
+           for pair in ("{}={}", "export {} = {}", '{{"{}": "{}"}}', "'{}': '{}'")]
 for text in refuse:
     n = len(sent)
     assert tool("memory_save", fact=text, about="x").get("isError") and len(sent) == n, f"saved: {text[:20]}"
 for text in allow:
     assert "isError" not in tool("memory_save", fact=text, about="x"), f"refused: {text}"
+start = time.monotonic()
+for part in ("_key", "a", "a_b-", "x:", "password-", "= ", "eyJ"):
+    bridge.SECRET.search((part * 4000)[:4000])
+assert time.monotonic() - start < 10, "the filter hangs on repeated text"
 assert sent[-1][1]["items"][0]["tags"] == ["source:test"]
 assert tool("memory_save", fact="a " * 3000, about="x")["isError"]
 assert tool("memory_search", query="q")["content"][0]["text"] == "- x [2026-01-02]"
