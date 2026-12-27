@@ -69,11 +69,11 @@
     "enigma": {
       "flake": false,
       "locked": {
-        "lastModified": 1798219492,
-        "narHash": "sha256-sN6HmaSydcx/u+O6NVp1Y67aUlAv6sB6kHrVPBaUuSY=",
+        "lastModified": 1798364308,
+        "narHash": "sha256-BzQVOMV4F8TIrCvWuawd/wSo+sYqtcem0pNK5iZQwag=",
         "ref": "main",
-        "rev": "7d61e02fa842ac7f416851fefe23cd1232282339",
-        "revCount": 127,
+        "rev": "c226c00ecb8732ed0c93781cb000c5d47023ad77",
+        "revCount": 137,
         "type": "git",
         "url": "ssh://git@enigma-read/hidayattaufiqur/enigma"
       },
