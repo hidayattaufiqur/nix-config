@@ -19,10 +19,19 @@ refuse = [f"{label}{sep}{MIXED[:12]}" for label in ("password", "api_key", "toke
           for sep in (": ", "=", " is ")]
 refuse += [f"{prefix}{MIXED}" for prefix in ("ghp_", "sk-proj-", "ntn_", "")]
 refuse += [".".join(["eyJ" + MIXED[:12]] * 2), " ".join(["-----BEGIN", "RSA", "PRIVATE", "KEY-----"])]
+LABELS = ("DB_PASSWORD", "SERVICE_API_KEY", "APP_TOKEN", "PRIVATE_KEY", "SECRET_KEY", "clientSecret", "access token",
+          "private key", "passphrase", "Kata sandi", "DB_KATA_SANDI", "recovery code", "PIN", "password")
+refuse += [f"{label}{sep}{value}" for label in LABELS for sep in ("=", ": ", " is ", " = \"")
+           for value in ("abc12", "abcdefgh", "two short words")]
+refuse += [f"The password {rest}" for rest in ("for the test server is abc12", "of the vault changed to abc-12", "abc12x")] + ["abc-12x is the new password"]
+refuse += ["Authorization: Bearer abcdefgh1", "postgres://" + "user:abc" + "@host/db", "Note.\nThe " + "pwd" + ": x"]
 allow = [
     "Budi moved to the finance team on 5 January 2027.", "They use a password manager now.",
     "The client wants the token refresh fixed before go-live.", "Decision: DOT_SalesInvoiceSummaryController stays.",
     "Ticket ABC-1234 is about the grinding output report in PROD.", "Password rotation is due in March.",
+    "They store passwords in Bitwarden since 26 December 2026.", "Spinning: the pinned kernel is 6.12.",
+    "The token budget was discussed with Siti on 3 March.", "Key decision: the hours page stays public.",
+    "The client uses Key Vault for secrets, decided in the design meeting.", "Their secretary is Rina.",
 ]
 for text in refuse:
     n = len(sent)

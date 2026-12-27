@@ -15,13 +15,22 @@ import urllib.request
 
 ENV_FILE = os.environ.get("MEMORY_ENV_FILE", "/var/lib/hermes/.hermes/.env")
 MAX_SAVE = 4000
+LABEL = (
+    r"(?:\w*(?:password|passwd|passphrase|passcode|pwd|token|secret(?!ar)|credential|api_?key|_key)\w*"
+    r"|(?:api|access|private|secret|signing|encryption|account|ssh|licen[cs]e)[ -]?keys?|kunci api"
+    r"|\w*kata[ _]sandi|sandi|(?:recovery|backup|login|verification) codes?|2fa code|pin|otp|pass|pw|bearer)"
+)
 SECRET = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY"
     r"|\b(?:sk|pk|rk|ghp|gho|ghs|glpat|xox[abp]|ntn|secret|AKIA|AIza)[-_]?[A-Za-z0-9_-]{16,}"
     r"|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
-    r"|\b(?:password|passwd|pwd|kata sandi|passphrase|token|api[ _-]?key|client[ _-]?secret|access[ _-]?key)\b"
-    r"[\"']?\s*(?:[:=]|\bis\b|\badalah\b)\s*[\"']?[^\s\"']{6,}"
-    r"|\b(?=[A-Za-z0-9+/_-]*[a-z])(?=[A-Za-z0-9+/_-]*[A-Z])(?=[A-Za-z0-9+/_-]*[0-9])[A-Za-z0-9+/_-]{40,}",
+    r"|\w+://[^\s/:@]+:[^\s/@]+@"
+    # A label with a value right after it, however short: a refused harmless sentence only needs rewording.
+    rf"|\b{LABEL}\b[\"'`*]*\s*(?:[:=(]|->|\W-\W|[^\x00-\x7f]|(?:is|was|adalah|yaitu)\b)\s*\S"
+    rf"|\b{LABEL}\b[^.\n]{{0,60}}?(?:[:=]|\b(?:is|to|adalah|jadi)\b)\s*\W?(?=[^\s\d]*\d)(?=[^\sa-z]*[a-z])\S{{4,}}"
+    rf"|\b{LABEL}\s+\W?(?=[^\s\d]*\d)\S{{4,}}"
+    rf"|(?=\S*\d)(?=\S*[a-z])\S{{5,}}\s+(?:is|was|adalah)\s+(?:\w+\s+){{0,4}}{LABEL}\b"
+    r"|\b(?=[A-Za-z0-9+/_-]*[a-z])(?=[A-Za-z0-9+/_-]*[0-9])[A-Za-z0-9+/_-]{40,}",
     re.I | re.M,
 )
 TOOLS = [
@@ -88,7 +97,10 @@ def search(args):
 def save(args, source):
     fact, about = args["fact"].strip(), args["about"].strip()
     if SECRET.search(f"{about}\n{fact}"):
-        raise ValueError("Not saved: this looks like it holds a password or key.")
+        raise ValueError(
+            "Not saved: this looks like it holds a password or key. "
+            "If it only talks about one, say it without 'password is', ':' or '=' after that word."
+        )
     if not fact or len(fact) > MAX_SAVE:
         raise ValueError(f"Not saved: a fact is 1 to {MAX_SAVE} characters.")
     post("/memories", {"items": [{"content": fact, "context": about, "tags": [f"source:{source}"]}], "async": True})
