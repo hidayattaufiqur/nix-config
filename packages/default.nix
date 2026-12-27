@@ -21,7 +21,6 @@
     dash-to-dock
     blur-my-shell
     appindicator
-    quick-settings-tweaker
     rounded-window-corners-reborn
     focus # transparent inactive windows
     cronomix # a todo, pomodoro, stopwatch, and alarms app
@@ -39,7 +38,7 @@
     # Basic apps
     brave
     spotify-player
-    zotero
+    # zotero # built on an insecure Firefox ESR 140 for now
     vlc
     rofi
     microsoft-edge
@@ -164,7 +163,6 @@
     tcpdump
     bat
     fzf
-    fzf-zsh
     nmap
     busybox
     speedtest-cli
@@ -177,7 +175,7 @@
     unrar
     zip
     unzip
-    neofetch
+    fastfetch
     tlp
     git
     wget
