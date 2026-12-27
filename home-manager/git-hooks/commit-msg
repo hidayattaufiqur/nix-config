@@ -658,6 +658,7 @@ JEV_ALL=""
 # part:score for every slice whose secret came back over the block threshold.
 # Only these are re-scored — see the confirmation pass below.
 JEV_OVER=""
+JEV_PII_OVER=""
 # ── deletions are subtracted before scoring ─────────────────────────────────
 # jev answers "does this text state a personal value", and a `-` line stating one
 # reads as YES. It has no notion of direction: it cannot tell a disclosure being
@@ -680,20 +681,30 @@ JEV_OVER=""
 # A complete sops value is ciphertext, and its random letters scored 0.56 and 0.52
 # as a secret. The classifier reads "ENC[encrypted]" instead. A value that is not
 # complete, or anything next to it, is still scored.
-strip_deletions() { # stdin = a diff slice; stdout = the same slice minus `-` lines
+#
+# "new" also drops the unchanged lines around a change. They are in HEAD already, and a
+# published address beside a harmless new line scored 0.77. Every slice is still scored
+# whole first. Over the limit it is scored again with "new": still over blocks, under it
+# the reviewer tier reads the whole slice.
+strip_deletions() { # stdin = a diff slice; stdout = the same slice minus `-` lines; $1 = "new" or nothing
   "$PY" -c '
 import re, sys
 b64 = "[A-Za-z0-9+/=]"
 sops = re.compile(r"ENC\[AES256_GCM,data:%s+,iv:%s{44},tag:%s{24},type:[a-z]+\]" % (b64, b64, b64))
+new = sys.argv[1:] == ["new"]
 for line in sys.stdin:
     if line.startswith("-") and not line.startswith("--- "):
         continue
-    sys.stdout.write(sops.sub("ENC[encrypted]", line))'
+    if new and line.startswith(" "):
+        continue
+    if new:
+        line = re.sub(r"^(@@ -[0-9,]+ [+][0-9,]+ @@).*", r"\1", line)
+    sys.stdout.write(sops.sub("ENC[encrypted]", line))' "$@"
 }
 
-jev_call() { # $1 = chunk file, $2 = part number; prints the classifier'"'"'s JSON
+jev_call() { # $1 = chunk file, $2 = part number, $3 = "new" or nothing; prints the classifier'"'"'s JSON
   { printf -- '--- COMMIT MESSAGE ---\n%s\n\n--- STAGED DIFF (part %s of %s) ---\n' "$MSG" "$2" "$NCHUNKS"
-    strip_deletions < "$1"
+    strip_deletions ${3:-} < "$1"
   } | "$PY" -c 'import json,sys;print(json.dumps({"state":sys.stdin.read()}))' \
     | timeout "$JEV_TIMEOUT" "$PY" "$JEV_SCORE" 2>/dev/null
 }
@@ -713,6 +724,7 @@ for f in "${CHUNKS[@]}"; do
   ge "$P" "$JEV_PII" && JEV_PII="$P"
   ge "$S" "$JEV_SECRET" && JEV_SECRET="$S"
   ge "$S" "$JEV_BLOCK_SECRET" && JEV_OVER="${JEV_OVER:+$JEV_OVER }$i:$S"
+  ge "$P" "$JEV_BLOCK_PII" && JEV_PII_OVER="${JEV_PII_OVER:+$JEV_PII_OVER }$i:$P"
 done
 
 # A classifier outage is not a verdict. It used to be folded in by setting both
@@ -741,7 +753,7 @@ fi
 # 0.04-0.44. The classifier's own spread on identical input is wider than its
 # distance from the 0.50 threshold, so a single sample is not evidence.
 #
-# One over-threshold sample now earns a SECOND call on that same slice. Both
+# One over-threshold sample now earns a SECOND call on that slice's new lines. Both
 # over -> block, and the pair goes in the refusal so it is auditable. Either
 # under -> jev is undecided on this content, and the agent tier reads the slice
 # instead. Cost is bounded: only slices already over are re-scored (~1s each).
@@ -751,7 +763,7 @@ fi
 jev_confirm() { # $1 = part number, $2 = the first score; sets JEV_CONFIRMED
   local _f="${CHUNKS[$(( $1 - 1 ))]}" _s2 _out
   [ -f "$_f" ] || return 0
-  _out="$(jev_call "$_f" "$1")" || _out=""
+  _out="$(jev_call "$_f" "$1" new)" || _out=""
   [ -n "$_out" ] && JEV_ALL+=" $_out"
   _s2="$(printf '%s' "$_out" | "$PY" -c 'import json,sys;print(json.load(sys.stdin)["secret"])' 2>/dev/null)"
   # A confirmation that could not run is not a confirmation: the first sample
@@ -810,7 +822,22 @@ if [ "$GATE_POLICY" = "credentials" ]; then
   exit 0
 fi
 
-if [ "$JEV_SCORED" -gt 0 ] && ge "$JEV_PII" "$JEV_BLOCK_PII"; then
+JEV_PII_CONFIRMED=""
+for _os in $JEV_PII_OVER; do
+  _n="${_os%%:*}"
+  _out="$(jev_call "${CHUNKS[$((_n - 1))]}" "$_n" new)" || _out=""
+  [ -n "$_out" ] && JEV_ALL+=" $_out"
+  _p2="$(printf '%s' "$_out" | "$PY" -c 'import json,sys;d=json.load(sys.stdin);print(max(d["pii"],d["hint"]))' 2>/dev/null)"
+  # No answer keeps the block: the first score stands.
+  if [ -z "$_p2" ] || ge "$_p2" "$JEV_BLOCK_PII"; then
+    JEV_PII_CONFIRMED="${JEV_PII_CONFIRMED:+$JEV_PII_CONFIRMED, }part $_n"
+  else
+    NEEDS_AGENT=1
+    note "gate: jev pii=${_os#*:} on part $_n, new lines alone $_p2 — agent review, not a block"
+  fi
+done
+
+if [ -n "$JEV_PII_CONFIRMED" ]; then
   printf '\n\033[31mjev\033[0m %s\n' "$JEV_ALL" >&2
   warn_or_fail "jev pii=$JEV_PII hint/have, worst of $JEV_SCORED slices" "this commit discloses personal data (jev: pii=$JEV_PII worst of $JEV_SCORED slices).
        Keep it in \$HERMES_HOME, or describe the mechanism rather than the content." "$JEV_ALL"
