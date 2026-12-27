@@ -79,6 +79,12 @@ _HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][\w.-]*)\1")
 _SECRET_NAME_RE = re.compile(r"\$\{?\w*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD)\w*\}?(?![\w:%#/])")
 _ENV_FILE_RE = re.compile(r"^.*\.env(?:[.~_-](?!example|sample|template|dist|d\.ts).*)?$")
 _LIVE_DB_FILES = [f"{db}{tail}" for db in ("state.db", "kanban.db") for tail in ("", "-wal", "-shm")]
+_ONE_LINERS = {
+    "node": re.compile(r"\s-(?:p|-print)\b|\s-(?:e|-eval)\b.*(?:console\.|stdout)", re.S),
+    "perl": re.compile(r"\s-\w*(?:p\w*|n\w*e\b.*print|e\b.*print)", re.S),
+    "ruby": re.compile(r"\s-\w*(?:p\w*|n\w*e\b.*(?:put|print)|e\b.*(?:put|print|\bp\b))", re.S),
+}
+_JS_ENV_RE = re.compile(r"\b(?:process|import\.meta|Deno)\.env\b[\w.]*")
 _SUB = "$__SUB"
 
 DELETE, SECRET, PRINT, PUSH = "delete", "secret", "print", "force push"
@@ -319,9 +325,8 @@ def _norm_path(raw: str, cwd: str = "") -> str:
 
 
 def _protected(p: str) -> bool:
-    p = re.sub(r"(?:/\.?\*)+$", "", p)
-    if p.endswith("/.git"):
-        p = p[: -len("/.git")]
+    p = re.sub(r"(?:/\.?\*+)+$", "", p)
+    p = re.sub(r"/\.git(?:/(?:objects|refs|logs)(?:/.*)?)?$", "", p)
     parts = p.split("/")
     listed = (*BUILTIN_PROTECTED, *_extra_protected())
     return (
@@ -624,6 +629,17 @@ def _files_read(name: str, args: list[str], redirects: list[tuple[str, str]]) ->
     return files
 
 
+def _files_written(name: str, args: list[str]) -> list[str]:
+    plain = [a for a in args if not a.startswith("-")]
+    if name in ("tee", "truncate"):
+        return plain
+    if name in ("cp", "mv", "install"):
+        return plain[-1:] if len(plain) > 1 else []
+    if name == "sed" and any(re.match(r"-[A-Za-z]*i|--in-place", a) for a in args):
+        return plain
+    return [a[3:] for a in args if a.startswith("of=")] if name == "dd" else []
+
+
 def _files_sent(name: str, args: list[str], redirects: list[tuple[str, str]]) -> list[str]:
     files = [t for op, t in redirects if op in ("<", "0<")]
     if name == "ssh":
@@ -694,8 +710,13 @@ def _skips_gate(sub: str, args: list[str]) -> bool:
 
 
 def _force_push(args: list[str]) -> bool:
+    deletes = any(a == "--delete" or re.match(r"-[A-Za-z]*d", a) for a in args)
     for a in args:
-        if a in ("--fo", "--for", "--forc", "--force", "--mirror") or a.startswith("--force-"):
+        if a in ("--fo", "--for", "--forc", "--force") or a.startswith("--force-"):
+            return True
+        if len(a) > 3 and "--mirror".startswith(a):
+            return True
+        if re.fullmatch(r"(:)?(?:refs/heads/)?(?:main|master)", a) and (deletes or a.startswith(":")):
             return True
         if re.match(r"-[A-Za-z]*f", a):
             return True
@@ -746,7 +767,8 @@ def _statement(stmt: str, ctx: _Ctx, later: list[str], before: list[str]) -> lis
                 ctx.tainted.update(m.group(1) for m in assigned)
             elif name in ("echo", "printf"):
                 out.append((PRINT, message))
-            elif name in _SENDERS and any(_SUB in f for f in _files_sent(name, args, redirects)):
+            elif name in _SENDERS and any(
+                    _SUB in f for f in _files_sent(name, args, redirects) + (args if name == "ssh" else [])):
                 out.append((SECRET, _SEND_MSG.format("this file")))
 
     if name == "cd":
@@ -766,6 +788,9 @@ def _statement(stmt: str, ctx: _Ctx, later: list[str], before: list[str]) -> lis
         return out + _unless_hidden(_code_findings(args[flag + 1], ctx.child()), ctx, later)
     if name == "eval":
         return out + _shell_findings(" ".join(args), ctx.child())
+
+    if name in _ONE_LINERS and _ONE_LINERS[name].search(text) and (secret := _first_secret(re.findall(r"[\w./~$-]+", _JS_ENV_RE.sub("", text)), ctx)):
+        out += _unless_hidden([(PRINT, _PRINT_MSG.format(secret))], ctx, later)
 
     # ── rule 1 ───────────────────────────────────────────────────────────
     if name == "rm":
@@ -791,7 +816,7 @@ def _statement(stmt: str, ctx: _Ctx, later: list[str], before: list[str]) -> lis
             out += _delete_findings([a for a in rest if not a.startswith("-")], here)
 
     # ── rule 2 ───────────────────────────────────────────────────────────
-    written = [t for op, t in redirects if ">" in op] + ([a for a in args if a[:1] != "-"] if name == "tee" else [])
+    written = [t for op, t in redirects if ">" in op] + _files_written(name, args)
     if secret := _first_secret(written, ctx):
         out.append((SECRET, _WRITE_MSG.format(secret)))
     if name in _SENDERS and (secret := _first_secret(_files_sent(name, args, redirects), ctx)):
@@ -807,6 +832,8 @@ def _statement(stmt: str, ctx: _Ctx, later: list[str], before: list[str]) -> lis
         out += _unless_hidden([(PRINT, _PRINT_MSG.format(secret))], ctx, later)
 
     to_file = any(">" in op and not op.startswith("2") for op, _ in redirects)
+    if not to_file and "-i" not in words and _shows_environment(name, args, wrappers) and not _finds_no_secret(later):
+        out += _unless_hidden([(PRINT, _PRINT_MSG.format("the environment"))], ctx, later)
     if not later and not to_file:
         shown = name in ("echo", "printf") and any(
             re.search(rf"\$(?:{v}\b|\{{{v}\}})", a) for a in args for v in ctx.tainted)
@@ -815,6 +842,28 @@ def _statement(stmt: str, ctx: _Ctx, later: list[str], before: list[str]) -> lis
         if shown:
             out.append((PRINT, _PRINT_MSG.format("a value read from a secret file")))
     return out
+
+
+def _shows_environment(name: str, args: list[str], wrappers: list[str]) -> bool:
+    """`env` and `printenv` list every key this process was started with."""
+    if name == "printenv":
+        names = [a for a in args if not a.startswith("-")]
+        return not names or any(_SECRET_NAME_RE.search(f"${n}") for n in names)
+    return not name and wrappers[-1:] == ["env"] and "command" not in wrappers
+
+
+def _finds_no_secret(later: list[str]) -> bool:
+    """True when the grep behind `env` matches no secret this process was started with."""
+    name, args, _ = _unwrap(_words(_lift_substitutions(later[0])[0])[0]) if later else ("", [], [])
+    flags = "".join(a[1:] for a in args if re.match(r"-[A-Za-z]", a))
+    plain = [a for a in args if not a.startswith("-")]
+    if name not in _GREPS or len(plain) != 1 or set(flags) - set("iEoew"):
+        return False
+    try:
+        pattern = re.compile(plain[0].replace("\\|", "|"), re.I if "i" in flags else 0)
+    except re.error:
+        return False
+    return not any(pattern.search(f"{k}={v}") for k, v in os.environ.items() if _SECRET_NAME_RE.search(f"${k}"))
 
 
 def _unless_hidden(findings: list[Finding], ctx: _Ctx, later: list[str]) -> list[Finding]:
