@@ -128,6 +128,13 @@
     done
   '';
 
+  # Search and save for coding agents on other machines, over SSH, so the key stays here.
+  environment.systemPackages = [
+    (pkgs.writeShellScriptBin "memory-bridge" ''
+      exec ${pkgs.python3}/bin/python3 ${./memory-bridge.py} "$@"
+    '')
+  ];
+
   systemd.services.hindsight = {
     description = "Hindsight Agent Memory (self-hosted, embedded pg0)";
     after = [ "network.target" "docker.service" "9router.service" ];

@@ -611,8 +611,11 @@ let
       # ponytail: one env blob for both profiles — split ORVIX_TOKEN into its
       # own sops key (EnvironmentFile per profile) if that boundary matters
       # more than one extra key to rotate.
+      # The memory file also names the local server. Without that the memory provider uses its
+      # public cloud.
       EnvironmentFile = lib.optionals (name == "atlas" || name == "dossier") [
         config.sops.secrets."hermes-extra".path
+        config.sops.templates."hermes-hindsight.env".path
       ];
       UMask = "0007";
       NoNewPrivileges = true;
