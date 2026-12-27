@@ -1,7 +1,10 @@
-{ pkgs, ... }:
+{ lib, pkgs, ... }:
 {
   security.acme.acceptTerms = true;
   security.acme.defaults.email = "hidayattaufiqur@gmail.com";
+
+  # 26.11 sets 0700; fno-deploy (smolpanda) must reach its own folder in here
+  systemd.services.nginx.serviceConfig.StateDirectoryMode = lib.mkForce "0711";
 
   services.nginx = {
     # Harden and optimize nginx with sensible defaults
