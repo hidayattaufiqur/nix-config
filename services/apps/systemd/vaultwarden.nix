@@ -1,7 +1,7 @@
 # Password manager for the owner's own devices, used through the Bitwarden apps.
 # Reachable over HTTPS inside the tailnet only: it listens on 127.0.0.1 and `tailscale serve` is
 # the one way in. No admin page (no ADMIN_TOKEN).
-{ pkgs, ... }:
+{ config, pkgs, ... }:
 let
   # Open only until the one account exists.
   signupsAllowed = false;
@@ -31,6 +31,7 @@ in
       RemainAfterExit = true;
       Restart = "on-failure";
       RestartSec = "10s";
+      ExecStartPre = "${pkgs.coreutils}/bin/timeout 60 ${config.services.tailscale.package}/bin/tailscale wait";
       ExecStart = "${pkgs.tailscale}/bin/tailscale serve --bg --https=${toString httpsPort} http://127.0.0.1:${toString port}";
       ExecStop = "${pkgs.tailscale}/bin/tailscale serve --https=${toString httpsPort} off";
     };
