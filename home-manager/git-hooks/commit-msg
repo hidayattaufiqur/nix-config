@@ -407,8 +407,13 @@ fi
 # So: hint/values block at 0.60 (clears 0.39 docs, catches 0.76 vague), secret
 # blocks at 0.50 (clears 0.23 discussion, catches 0.91 literal). A margin of
 # 0.21 on the tightest edge.
-JEV_BLOCK_PII="${JANUS_GATE_PII_THRESHOLD:-0.60}"
-JEV_BLOCK_SECRET="${JANUS_GATE_SECRET_THRESHOLD:-0.50}"
+#
+# 2026-12-27: both limits are 0.65 now. Seven commits in two days were refused at
+# 0.51-0.62. Under the limit janus reads the slice, which takes about 10 seconds. A
+# credentials-only repo has no janus tier, so its secret limit stays 0.50.
+JEV_BLOCK_PII="${JANUS_GATE_PII_THRESHOLD:-0.65}"
+case "$GATE_POLICY" in credentials) _secret=0.50 ;; *) _secret=0.65 ;; esac
+JEV_BLOCK_SECRET="${JANUS_GATE_SECRET_THRESHOLD:-$_secret}"
 # Between these bounds the classifier is unsure and an agent reads it.
 JEV_ESCALATE_LOW="${JANUS_GATE_ESCALATE_LOW:-0.25}"
 
@@ -671,13 +676,19 @@ JEV_OVER=""
 # CONTENT (the resulting files), not the diff, so a credential or a personal
 # value still blocks on the bytes actually being committed. Only the
 # classifier's view of removals changes.
+#
+# A complete sops value is ciphertext, and its random letters scored 0.56 and 0.52
+# as a secret. The classifier reads "ENC[encrypted]" instead. A value that is not
+# complete, or anything next to it, is still scored.
 strip_deletions() { # stdin = a diff slice; stdout = the same slice minus `-` lines
   "$PY" -c '
-import sys
+import re, sys
+b64 = "[A-Za-z0-9+/=]"
+sops = re.compile(r"ENC\[AES256_GCM,data:%s+,iv:%s{44},tag:%s{24},type:[a-z]+\]" % (b64, b64, b64))
 for line in sys.stdin:
     if line.startswith("-") and not line.startswith("--- "):
         continue
-    sys.stdout.write(line)'
+    sys.stdout.write(sops.sub("ENC[encrypted]", line))'
 }
 
 jev_call() { # $1 = chunk file, $2 = part number; prints the classifier'"'"'s JSON
