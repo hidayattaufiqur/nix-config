@@ -885,10 +885,10 @@ in
           models = [ "hermes-agent" ];
         };
       };
-      # Dashboard via Tailscale (100.64.254.88) - password gate for non-loopback bind
+      # Dashboard via Tailscale (100.64.254.88) - password gate for non-loopback bind.
+      # The password is HERMES_DASHBOARD_BASIC_AUTH_PASSWORD in hermes-extra (sops).
       dashboard.basic_auth = {
         username = "hidayattaufiqur";
-        password_hash = "scrypt$16384$8$1$dnqw18ACuX7e/Vri87pRIg==$KvBE3wLmfCZVllMFJYGD1wT1fqONdta4XSQZIVkbquo=";
       };
       # Declarative fallback chain (mirrors runtime config.yaml): the gateway
       # walks this when the primary model fails. 9router/hermes-agent first —
