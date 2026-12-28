@@ -7,6 +7,7 @@ let
   site = "${role.homeDir}/Fun/Projects/hidayattaufiqur.dev-next/site";
   hermesHome = "HERMES_HOME=/var/lib/hermes/.hermes";
   systemPath = "/run/current-system/sw/bin";
+  liveFolder = "/var/lib/nginx/hidayattaufiqur.dev";
 in
 {
   systemd.services.site-photos = {
@@ -20,6 +21,8 @@ in
       Group = "users";
       WorkingDirectory = site;
       Environment = [ hermesHome "PATH=${pkgs.rsync}/bin:${systemPath}" ];
+      # The folder sits in the state directory of nginx, and a system upgrade once gave it all to nginx.
+      ExecStartPre = "+${pkgs.coreutils}/bin/chown -R ${role.user}:users ${liveFolder}";
       ExecStart = "${pkgs.nodejs_24}/bin/node photo-sync/publish.mjs";
       TimeoutStartSec = "15min";
       Nice = 10;
