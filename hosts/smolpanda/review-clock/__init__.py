@@ -1,5 +1,7 @@
-"""review-clock plugin: a model cannot feel time pass, so its card's clock is put in front of it."""
+"""review-clock plugin: a model cannot feel time pass, so its card's clock is put in front of it.
+A change that keeps failing review goes to eris, who asks if the approach is wrong."""
 
+import json
 import logging
 import os
 import re
@@ -11,10 +13,16 @@ logger = logging.getLogger(__name__)
 BOARD = "/var/lib/hermes/.hermes/kanban.db"
 STOP_AT = 0.75
 FINISHING = {"kanban_complete", "kanban_block", "kanban_comment", "kanban_show", "kanban_heartbeat"}
+FAILS_BEFORE_ERIS = 2
+FAILED = re.compile(r"\A\W*(FAIL|BLOCK)\b|\bverdict\b[^.\n]{0,80}?\b(FAIL|BLOCK)\b", re.IGNORECASE)
 VERDICT_FILE = re.compile(r"(-janus(-\d+)?|/verdict)\.md\Z")
 
 _run: tuple[float, float] | None = None
 _looked = False
+
+
+def _board() -> sqlite3.Connection:
+    return sqlite3.connect(f"file:{os.environ.get('HERMES_KANBAN_DB') or BOARD}?mode=ro", uri=True, timeout=2)
 
 
 def _card_run() -> tuple[float, float] | None:
@@ -26,7 +34,7 @@ def _card_run() -> tuple[float, float] | None:
     if not run_id:
         return None
     try:
-        board = sqlite3.connect(f"file:{os.environ.get('HERMES_KANBAN_DB') or BOARD}?mode=ro", uri=True, timeout=2)
+        board = _board()
         try:
             row = board.execute(
                 "select started_at, max_runtime_seconds from task_runs where id = ?", (int(run_id),)
@@ -63,6 +71,8 @@ def _stop_checks(*, tool_name: str = "", args=None, **_) -> dict | None:
         return None
     if tool_name in FINISHING:
         return None
+    if tool_name == "kanban_create" and isinstance(args, dict) and args.get("assignee") == "eris":
+        return None
     path = args.get("path") if isinstance(args, dict) else None
     if tool_name == "write_file" and isinstance(path, str) and VERDICT_FILE.search(f"/{path}"):
         return None
@@ -73,6 +83,60 @@ def _stop_checks(*, tool_name: str = "", args=None, **_) -> dict | None:
     }
 
 
+def _failed(args: dict, metadata: dict) -> bool:
+    verdict = metadata.get("verdict")
+    if isinstance(verdict, str) and verdict.strip():
+        return verdict.strip().upper().startswith(("FAIL", "BLOCK"))
+    return any(isinstance(args.get(k), str) and FAILED.search(args[k][:300]) for k in ("summary", "result"))
+
+
+def _is_eris_card(card) -> bool:
+    try:
+        board = _board()
+        try:
+            return board.execute(
+                "select 1 from tasks where id = ? and assignee = 'eris'", (str(card),)
+            ).fetchone() is not None
+        finally:
+            board.close()
+    except sqlite3.Error as exc:
+        logger.warning("review-clock: eris card %s not checked: %s", card, exc)
+        return True
+
+
+def _ask_eris(*, tool_name: str = "", args=None, **_) -> dict | None:
+    if tool_name != "kanban_complete" or not isinstance(args, dict) or not _reviewer():
+        return None
+    if not os.environ.get("HERMES_KANBAN_RUN_ID", "").strip():
+        return None
+    metadata = args.get("metadata")
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except ValueError:
+            metadata = None
+    metadata = metadata if isinstance(metadata, dict) else {}
+    if not _failed(args, metadata):
+        return None
+    fails = metadata.get("fails_since_eris")
+    if type(fails) is not int or fails < 1:
+        return {
+            "action": "block",
+            "message": "review-clock: a FAIL needs metadata.fails_since_eris: how many times this change has failed "
+                       "since its last eris card, this one included. Add it and complete the card again.",
+        }
+    if fails < FAILS_BEFORE_ERIS or _is_eris_card(metadata.get("eris_card")):
+        return None
+    return {
+        "action": "block",
+        "message": f"review-clock: this change has failed {fails} times, so eris looks at the approach before the next "
+                   "fix. Create a card with kanban_create: assignee eris, title 'Rethink: <the change>', "
+                   "max_runtime_seconds 600, the paths of all verdicts so far in the body. Then complete this card "
+                   "with its id in metadata.eris_card. If the card cannot be created, use kanban_block and say why.",
+    }
+
+
 def register(ctx) -> None:
     ctx.register_hook("pre_tool_call", _stop_checks)
+    ctx.register_hook("pre_tool_call", _ask_eris)
     ctx.register_hook("transform_tool_result", _show_time)
