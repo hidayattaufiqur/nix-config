@@ -109,7 +109,7 @@ for what, earlier, want in [
     ("only its own new verdict file", [now], False),
     ("an old verdict file", [before], True),
     ("an old one and its own", [before, now], True),
-    ("only its own commit", ["92a87ab"], False),
+    ("an earlier fail of the same commit", ["92a87ab"], True),
     ("another commit", ["e2167a8"], True),
     ("an entry that is no text", [{"file": now}], True),
 ]:
