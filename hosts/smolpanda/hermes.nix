@@ -1580,6 +1580,9 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
     dest="/var/lib/hermes/.hermes/scripts"
     mkdir -p "$dest"
     install -o smolpanda -g users -m 0660 -D ${harness}/scripts/nix-installed/quota_snapshot.py "$dest/quota_snapshot.py"
+    # quota_live.py writes its own live.json and never latest.json (which holds the
+    # _sent_keys the subscription watchdog relies on). Installed with its importer.
+    install -o smolpanda -g users -m 0660 -D ${harness}/scripts/nix-installed/quota_live.py "$dest/quota_live.py"
     install -o smolpanda -g users -m 0660 -D ${harness}/scripts/nix-installed/render_report.py "$dest/render_report.py"
     install -o smolpanda -g users -m 0660 -D ${harness}/scripts/nix-installed/timesheet_card.py "$dest/timesheet_card.py"
     install -o smolpanda -g users -m 0770 -D ${harness}/scripts/nix-installed/quota_watch.sh "$dest/quota_watch.sh"
