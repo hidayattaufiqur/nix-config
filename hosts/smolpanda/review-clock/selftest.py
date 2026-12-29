@@ -32,6 +32,8 @@ def session(minutes_used, limit=20, profile="janus", run="1", board=True):
         c.execute("create table task_runs (id integer, started_at integer, max_runtime_seconds integer)")
         c.execute("insert into task_runs values (1, ?, ?)", (time.time() - minutes_used * 60, limit and limit * 60))
         c.execute("insert into task_runs values (2, ?, ?)", (time.time(), limit and limit * 60))
+        c.execute("create table tasks (id text, assignee text)")
+        c.executemany("insert into tasks values (?, ?)", [("t_eris", "eris"), ("t_nix", "nix")])
         c.commit()
         c.close()
     for k, v in {"HERMES_KANBAN_DB": db, "HERMES_KANBAN_RUN_ID": run, "HERMES_PROFILE": profile, "HERMES_HOME": ""}.items():
@@ -64,6 +66,8 @@ for tool, args, want in [
     ("write_file", {"path": "verdict.md", "content": ""}, False),
     ("kanban_complete", {}, False),
     ("kanban_create", {}, True),
+    ("kanban_create", {"assignee": "nix"}, True),
+    ("kanban_create", {"assignee": "eris"}, False),
 ]:
     check(f"late {tool} {args}", blocked(m, tool, **args), want)
 check("late, no arguments", m._stop_checks(tool_name="terminal", args=None) is not None, True)
@@ -75,6 +79,33 @@ for name, how in {"no limit": {"limit": None}, "no card": {"run": ""}, "bad run"
                   "unknown run": {"run": "9"}, "no board": {"board": False}}.items():
     m = session(19, **how)
     check(name, (m._show_time(result="x"), blocked(m, "terminal", command="ls")), (None, False))
+
+def refused(clock, tool="kanban_complete", summary="", **metadata):
+    return clock._ask_eris(tool_name=tool, args={"summary": summary, "metadata": metadata}) is not None
+
+
+m = session(5)
+for what, args, want in [
+    ("pass", {"verdict": "PASS"}, False),
+    ("pass that names an old fail", {"verdict": "PASS", "summary": "VERDICT: PASS. The earlier FAIL is fixed"}, False),
+    ("fail without a count", {"verdict": "FAIL"}, True),
+    ("fail only in the summary", {"summary": "VERDICT: FAIL 92a87ab"}, True),
+    ("fail at the start of the summary", {"summary": "FAIL on nix-config 887b282"}, True),
+    ("count that is no number", {"verdict": "FAIL", "fails_since_eris": "2"}, True),
+    ("first fail", {"verdict": "FAIL", "fails_since_eris": 1}, False),
+    ("second fail", {"verdict": "FAIL", "fails_since_eris": 2}, True),
+    ("second fail, card of another", {"verdict": "FAIL", "fails_since_eris": 2, "eris_card": "t_nix"}, True),
+    ("second fail, unknown card", {"verdict": "BLOCK", "fails_since_eris": 2, "eris_card": "t_x"}, True),
+    ("second fail with eris", {"verdict": "FAIL", "fails_since_eris": 2, "eris_card": "t_eris"}, False),
+    ("other tool", {"tool": "kanban_block", "verdict": "FAIL"}, False),
+]:
+    check(f"eris: {what}", refused(m, **args), want)
+check("eris: metadata as text",
+      m._ask_eris(tool_name="kanban_complete", args={"metadata": '{"verdict": "FAIL", "fails_since_eris": 2}'}) is not None, True)
+check("eris: no arguments", m._ask_eris(tool_name="kanban_complete", args=None), None)
+check("eris: other profile", refused(session(5, profile="nix"), verdict="FAIL"), False)
+check("eris: no card", refused(session(5, run=""), verdict="FAIL"), False)
+check("eris: unreadable board", refused(session(5, board=False), verdict="FAIL", fails_since_eris=2, eris_card="t_eris"), False)
 
 patch = load("worker-patch").patch
 for name, text in {

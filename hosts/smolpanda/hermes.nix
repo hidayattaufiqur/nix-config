@@ -185,6 +185,9 @@ let
   soulFor = name: builtins.toFile "SOUL-${name}.md"
     (sharedSoul + "\n" + builtins.readFile "${personas}/${name}-SOUL.md");
   soulProfiles = [ "atlas" "dossier" "eris" "janus" "nix" "pandr" ];
+  descriptions = builtins.fromJSON (builtins.readFile "${personas}/descriptions.json");
+  profileMetaFor = name: builtins.toFile "profile-${name}.yaml"
+    (builtins.toJSON { description = descriptions.${name}; description_auto = false; } + "\n");
 
   # The Hindsight endpoint, defined once. The gateway config and the post-switch
   # verifier both read it from here, so "what the option says" and "what the check
@@ -1086,6 +1089,7 @@ in
       install -o smolpanda -g users -m 0660 -D ${soulFor "default"} /var/lib/hermes/.hermes/SOUL.md
     '' + lib.concatStrings (map (n: ''
       install -o smolpanda -g users -m 0660 -D ${soulFor n} /var/lib/hermes/.hermes/profiles/${n}/SOUL.md
+      install -o smolpanda -g users -m 0600 -D ${profileMetaFor n} /var/lib/hermes/.hermes/profiles/${n}/profile.yaml
     '') soulProfiles)
   );
 
