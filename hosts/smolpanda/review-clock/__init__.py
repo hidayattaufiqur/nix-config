@@ -14,7 +14,7 @@ BOARD = "/var/lib/hermes/.hermes/kanban.db"
 STOP_AT = 0.75
 FINISHING = {"kanban_complete", "kanban_block", "kanban_comment", "kanban_show", "kanban_heartbeat"}
 FAILS_BEFORE_ERIS = 2
-FAILED = re.compile(r"\A\W*(FAIL|BLOCK)\b|\bverdict\b[^.\n]{0,80}?\b(FAIL|BLOCK)\b", re.IGNORECASE)
+FAILED = re.compile(r"(\A|\bverdict\b)\W*(FAIL|BLOCK)", re.IGNORECASE)
 VERDICT_FILE = re.compile(r"(-janus(-\d+)?|/verdict)\.md\Z")
 
 _run: tuple[float, float] | None = None
@@ -86,7 +86,7 @@ def _stop_checks(*, tool_name: str = "", args=None, **_) -> dict | None:
 def _failed(args: dict, metadata: dict) -> bool:
     verdict = metadata.get("verdict")
     if isinstance(verdict, str) and verdict.strip():
-        return verdict.strip().upper().startswith(("FAIL", "BLOCK"))
+        return FAILED.match(verdict) is not None
     return any(isinstance(args.get(k), str) and FAILED.search(args[k][:300]) for k in ("summary", "result"))
 
 
@@ -118,13 +118,15 @@ def _ask_eris(*, tool_name: str = "", args=None, **_) -> dict | None:
     metadata = metadata if isinstance(metadata, dict) else {}
     if not _failed(args, metadata):
         return None
-    fails = metadata.get("fails_since_eris")
-    if type(fails) is not int or fails < 1:
+    earlier = metadata.get("earlier_fails")
+    if not isinstance(earlier, list):
         return {
             "action": "block",
-            "message": "review-clock: a FAIL needs metadata.fails_since_eris: how many times this change has failed "
-                       "since its last eris card, this one included. Add it and complete the card again.",
+            "message": "review-clock: a FAIL needs metadata.earlier_fails: a list of every earlier FAIL of this change "
+                       "since its last eris card, as verdict file or commit, or [] if there is none. A FAIL counts even "
+                       "if its finding is fixed by now and yours is a different one. Add it and complete the card again.",
         }
+    fails = len(earlier) + 1
     if fails < FAILS_BEFORE_ERIS or _is_eris_card(metadata.get("eris_card")):
         return None
     return {

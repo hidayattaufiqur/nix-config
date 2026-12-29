@@ -88,24 +88,27 @@ m = session(5)
 for what, args, want in [
     ("pass", {"verdict": "PASS"}, False),
     ("pass that names an old fail", {"verdict": "PASS", "summary": "VERDICT: PASS. The earlier FAIL is fixed"}, False),
-    ("fail without a count", {"verdict": "FAIL"}, True),
+    ("pass with a fail in the same sentence", {"summary": "VERDICT: PASS, the earlier FAIL is fixed"}, False),
+    ("fail in quotes", {"verdict": '"FAIL"'}, True),
+    ("fail in bold", {"summary": "VERDICT: **FAIL** on 92a87ab"}, True),
+    ("fail without a list", {"verdict": "FAIL"}, True),
     ("fail only in the summary", {"summary": "VERDICT: FAIL 92a87ab"}, True),
     ("fail at the start of the summary", {"summary": "FAIL on nix-config 887b282"}, True),
-    ("count that is no number", {"verdict": "FAIL", "fails_since_eris": "2"}, True),
-    ("first fail", {"verdict": "FAIL", "fails_since_eris": 1}, False),
-    ("second fail", {"verdict": "FAIL", "fails_since_eris": 2}, True),
-    ("second fail, card of another", {"verdict": "FAIL", "fails_since_eris": 2, "eris_card": "t_nix"}, True),
-    ("second fail, unknown card", {"verdict": "BLOCK", "fails_since_eris": 2, "eris_card": "t_x"}, True),
-    ("second fail with eris", {"verdict": "FAIL", "fails_since_eris": 2, "eris_card": "t_eris"}, False),
+    ("list that is no list", {"verdict": "FAIL", "earlier_fails": "v1.md"}, True),
+    ("first fail", {"verdict": "FAIL", "earlier_fails": []}, False),
+    ("second fail", {"verdict": "FAIL", "earlier_fails": ["v1.md"]}, True),
+    ("second fail, card of another", {"verdict": "FAIL", "earlier_fails": ["v1.md"], "eris_card": "t_nix"}, True),
+    ("second fail, unknown card", {"verdict": "BLOCK", "earlier_fails": ["v1.md"], "eris_card": "t_x"}, True),
+    ("second fail with eris", {"verdict": "FAIL", "earlier_fails": ["v1.md"], "eris_card": "t_eris"}, False),
     ("other tool", {"tool": "kanban_block", "verdict": "FAIL"}, False),
 ]:
     check(f"eris: {what}", refused(m, **args), want)
 check("eris: metadata as text",
-      m._ask_eris(tool_name="kanban_complete", args={"metadata": '{"verdict": "FAIL", "fails_since_eris": 2}'}) is not None, True)
+      m._ask_eris(tool_name="kanban_complete", args={"metadata": '{"verdict": "FAIL", "earlier_fails": ["v1.md"]}'}) is not None, True)
 check("eris: no arguments", m._ask_eris(tool_name="kanban_complete", args=None), None)
 check("eris: other profile", refused(session(5, profile="nix"), verdict="FAIL"), False)
 check("eris: no card", refused(session(5, run=""), verdict="FAIL"), False)
-check("eris: unreadable board", refused(session(5, board=False), verdict="FAIL", fails_since_eris=2, eris_card="t_eris"), False)
+check("eris: unreadable board", refused(session(5, board=False), verdict="FAIL", earlier_fails=["v1.md"], eris_card="t_eris"), False)
 
 patch = load("worker-patch").patch
 for name, text in {
