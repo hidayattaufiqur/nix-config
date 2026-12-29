@@ -90,6 +90,18 @@ def _failed(args: dict, metadata: dict) -> bool:
     return any(isinstance(args.get(k), str) and FAILED.search(args[k][:300]) for k in ("summary", "result"))
 
 
+def _from_this_review(entry, metadata: dict) -> bool:
+    if not isinstance(entry, str):
+        return False
+    if entry.strip() == metadata.get("commit"):
+        return True
+    run = _card_run()
+    try:
+        return run is not None and os.path.getmtime(entry.strip()) >= run[0]
+    except (OSError, ValueError):
+        return False
+
+
 def _is_eris_card(card) -> bool:
     try:
         board = _board()
@@ -126,7 +138,7 @@ def _ask_eris(*, tool_name: str = "", args=None, **_) -> dict | None:
                        "since its last eris card, as verdict file or commit, or [] if there is none. A FAIL counts even "
                        "if its finding is fixed by now and yours is a different one. Add it and complete the card again.",
         }
-    fails = len(earlier) + 1
+    fails = sum(not _from_this_review(e, metadata) for e in earlier) + 1
     if fails < FAILS_BEFORE_ERIS or _is_eris_card(metadata.get("eris_card")):
         return None
     return {

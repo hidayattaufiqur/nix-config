@@ -103,6 +103,17 @@ for what, args, want in [
     ("other tool", {"tool": "kanban_block", "verdict": "FAIL"}, False),
 ]:
     check(f"eris: {what}", refused(m, **args), want)
+now, before = tempfile.mkstemp()[1], tempfile.mkstemp()[1]
+os.utime(before, (time.time() - 3600,) * 2)
+for what, earlier, want in [
+    ("only its own new verdict file", [now], False),
+    ("an old verdict file", [before], True),
+    ("an old one and its own", [before, now], True),
+    ("only its own commit", ["92a87ab"], False),
+    ("another commit", ["e2167a8"], True),
+    ("an entry that is no text", [{"file": now}], True),
+]:
+    check(f"eris: {what}", refused(m, verdict="FAIL", commit="92a87ab", earlier_fails=earlier), want)
 check("eris: metadata as text",
       m._ask_eris(tool_name="kanban_complete", args={"metadata": '{"verdict": "FAIL", "earlier_fails": ["v1.md"]}'}) is not None, True)
 check("eris: no arguments", m._ask_eris(tool_name="kanban_complete", args=None), None)
