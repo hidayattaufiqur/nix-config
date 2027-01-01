@@ -18,6 +18,7 @@
     (import ../../home-manager/programs/dconf-laptop.nix)
     (import ../../home-manager/programs/look.nix)
     (import ../../home-manager/programs/gnome-shell.nix)
+    ./vicinae.nix
     (import ../../home-manager/programs/firefox.nix { pinnedPkgs = pinnedPkgs; })
   ];
 
