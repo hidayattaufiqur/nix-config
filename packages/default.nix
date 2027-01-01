@@ -43,11 +43,20 @@
     rofi
     spotify
     telegram-desktop
+    discord
+    obs-studio
     qbittorrent
+    nemo-with-extensions
+    nemo-fileroller
+    gparted
+    calibre
+    thunderbird
+    blanket
+    libreoffice
 
     # Dev apps 
+    vscode
     go
-    neovim
     vimPlugins.nvim-treesitter
     vim
     atac # a TUI API client
@@ -81,26 +90,17 @@
     # Basic Apps
     # (callPackage ./hanabi/default.nix{}).hanabi
     # spotify-tui # unmaintained as per nixpkgs version 24.05
-    discord
-    nemo-with-extensions
-    nemo-fileroller
     # stremio # removed in nixpkgs 25.11 (pulls insecure qtwebengine-5.15, unmaintained upstream), kept for history
     # re-enable by adding "qtwebengine-5.15.19" to nixpkgs.config.permittedInsecurePackages if desired
-    gparted
-    obs-studio
-    calibre
-    thunderbird
-    blanket
-    libreoffice    
 
     # Dev apps 
+    neovim
     sops
     gofumpt
     lazygit
     rustup
     redis
     perl
-    vscode
     docker
     docker-compose
     jdk    

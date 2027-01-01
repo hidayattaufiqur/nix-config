@@ -4,7 +4,7 @@
      vimAlias = true;
      viAlias = true;
      defaultEditor = true;
-     package = upkgs.neovim-unwrapped;
+     package = pkgs.neovim-unwrapped;
      plugins = with upkgs.vimPlugins; [
       { plugin = auto-save-nvim; type = "lua"; config = builtins.readFile ./custom/configs/autosave.lua; }
       { plugin = vim-wakatime; type = "lua"; }

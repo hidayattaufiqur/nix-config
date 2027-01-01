@@ -1,4 +1,4 @@
-{ config, pkgs, pinnedPkgs, ... }:
+{ config, pkgs, upkgs, pinnedPkgs, ... }:
 {
   home.username = "nixos";
   home.homeDirectory = "/home/nixos";
@@ -46,7 +46,7 @@
     pkgs.xdotool
     pkgs.wtype
     pkgs.zip 
-    pkgs.winbox
+    upkgs.winbox
 
     # # it is sometimes useful to fine-tune packages, for example, by applying
     # # overrides. you can do that directly here, just don"t forget the

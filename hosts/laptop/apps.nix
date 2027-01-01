@@ -2,17 +2,17 @@
 {
   # The Bitwarden app lets the browser extension unlock with a fingerprint, through polkit.
   environment.systemPackages = [
-    pkgs.bitwarden-desktop
-    pkgs.gnomeExtensions.vicinae
-    pkgs.stremio-linux-shell
+    upkgs.bitwarden-desktop
+    upkgs.gnomeExtensions.vicinae
+    upkgs.stremio-linux-shell
 
     upkgs.claude-code
     upkgs.opencode
     upkgs.t3code
-    pkgs.bun
-    pkgs.gh
-    pkgs.pnpm
-    pkgs.uv
+    upkgs.bun
+    upkgs.gh
+    upkgs.pnpm
+    upkgs.uv
   ];
 
   # Notion's official Linux app only comes as a Flatpak:

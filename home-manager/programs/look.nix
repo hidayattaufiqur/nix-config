@@ -1,4 +1,4 @@
-{ pkgs, ... }:
+{ pkgs, upkgs, ... }:
 let
   palette = "darkblue"; # darkblue, royalblue or black
   icons = "whitesur"; # whitesur or papirus
@@ -161,7 +161,7 @@ in
   xdg.dataFile."dbus-1/services/org.freedesktop.FileManager1.service".text = ''
     [D-BUS Service]
     Name=org.freedesktop.FileManager1
-    Exec=${pkgs.nemo-with-extensions}/bin/nemo --no-default-window
+    Exec=${upkgs.nemo-with-extensions}/bin/nemo --no-default-window
   '';
 
   dconf.settings = {

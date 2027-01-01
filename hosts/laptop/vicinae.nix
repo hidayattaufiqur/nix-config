@@ -1,10 +1,10 @@
-{ lib, pkgs, ... }:
+{ lib, pkgs, upkgs, ... }:
 let
   customKeys = "org/gnome/settings-daemon/plugins/media-keys/custom-keybindings";
 in
 {
   home.packages = [
-    pkgs.vicinae
+    upkgs.vicinae
     pkgs.playerctl
   ];
 
@@ -15,7 +15,7 @@ in
       PartOf = [ "graphical-session.target" ];
     };
     Service = {
-      ExecStart = "${lib.getExe pkgs.vicinae} server --replace";
+      ExecStart = "${lib.getExe upkgs.vicinae} server --replace";
       Restart = "on-failure";
       KillMode = "process";
     };
@@ -72,7 +72,7 @@ in
     "${customKeys}/vicinae" = {
       name = "Vicinae";
       binding = "<Alt>space";
-      command = "${lib.getExe pkgs.vicinae} toggle";
+      command = "${lib.getExe upkgs.vicinae} toggle";
     };
   };
 }
