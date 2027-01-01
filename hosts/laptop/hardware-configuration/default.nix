@@ -16,20 +16,20 @@
   boot.extraModulePackages = [ ];
   boot.kernelPackages = pkgs.linuxPackages_latest; # use latest kernel version
 
-  networking.hostName = "nixos"; # Define your hostname.
+  networking.hostName = "swift"; # Define your hostname.
   # networking.wireless.enable = true;  # Enables wireless support via wpa_supplicant.
 
   # Dual Booting using Grub 
    boot.loader = { 
      efi = { 
        efiSysMountPoint = "/boot/efi"; # if using grub
-       canTouchEfiVariables = true;
+       canTouchEfiVariables = false; # must be false with efiInstallAsRemovable
      };
 
      grub = { 
       enable = true; 
       devices = [ "nodev" ];
-      # efiInstallAsRemovable = true;
+      efiInstallAsRemovable = true; # the Acer firmware only starts EFI/BOOT/BOOTX64.EFI
       efiSupport = true;  
       useOSProber = true; # enable auto detection of bootable partitions
       configurationLimit = 7;

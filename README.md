@@ -34,12 +34,12 @@ Writing about this stuff on my blog:
 
 ```bash
 # Rebuild and switch a host
-sudo nixos-rebuild switch --flake .#nixos        # laptop
+sudo nixos-rebuild switch --flake .#swift        # laptop
 sudo nixos-rebuild switch --flake .#nixos-box    # desktop
 sudo nixos-rebuild switch --flake .#smolpanda    # primary host
 
 # Apply home-manager changes
-home-manager switch --flake .#nixos
+home-manager switch --flake .#swift
 ```
 
 ## Caveats and known issues

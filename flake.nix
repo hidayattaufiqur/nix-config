@@ -172,7 +172,7 @@ outputs = { self, home-manager, nixpkgs, nixpkgs-unstable, nixpkgs-6e99f2a2, dis
   in
   {
     nixosConfigurations = {
-      nixos = nixpkgs.lib.nixosSystem {
+      swift = nixpkgs.lib.nixosSystem {
         specialArgs = specialArgs;
         system = system;
         modules = [
