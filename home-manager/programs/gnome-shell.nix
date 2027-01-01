@@ -15,9 +15,12 @@ let
   '';
   customKeys = "org/gnome/settings-daemon/plugins/media-keys/custom-keybindings";
   # GNOME opens Rofi's transient window behind the focused one, so activate it.
+  # xdotool's own --sync only looks twice a second, which made Rofi feel slow.
   rofiInFront = pkgs.writeShellScript "rofi-in-front" ''
-    ${pkgs.coreutils}/bin/timeout 5 ${pkgs.xdotool}/bin/xdotool \
-      search --sync --onlyvisible --class '^Rofi$' windowactivate &
+    ${pkgs.coreutils}/bin/timeout 5 ${pkgs.bash}/bin/sh -c '
+      until ${pkgs.xdotool}/bin/xdotool search --onlyvisible --class "^Rofi$" windowactivate; do
+        ${pkgs.coreutils}/bin/sleep 0.01
+      done' 2>/dev/null &
     exec rofi -x11 -show "$1" -transient-window -no-lazy-grab -normal-window -steal-focus
   '';
   rofi = mode: "${rofiInFront} ${mode}";
