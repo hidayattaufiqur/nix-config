@@ -145,6 +145,11 @@
     gedit  # text editor
   ];
 
+  xdg.mime.defaultApplications = {
+    "inode/directory" = "nemo.desktop";
+    "application/x-gnome-saved-search" = "nemo.desktop";
+  };
+
   environment.shellAliases = {
     "wireshark" = "QT_STYLE_OVERRIDE=Adwaita-Dark wireshark";
   }; 

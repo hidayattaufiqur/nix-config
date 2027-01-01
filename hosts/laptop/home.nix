@@ -15,8 +15,9 @@
     (import ../../home-manager/programs/git.nix)
     (import ../../home-manager/programs/zsh.nix)
     (import ../../home-manager/programs/tmux.nix)
-    (import ../../home-manager/programs/mimeapps.nix)
     (import ../../home-manager/programs/dconf-laptop.nix)
+    (import ../../home-manager/programs/look.nix)
+    (import ../../home-manager/programs/gnome-shell.nix)
     (import ../../home-manager/programs/firefox.nix { pinnedPkgs = pinnedPkgs; })
   ];
 

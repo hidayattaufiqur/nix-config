@@ -1,0 +1,178 @@
+{ lib, ... }:
+let
+  inherit (lib.hm.gvariant) mkEmptyArray type;
+  workspaceLabel = state: background: color: ''
+    .space-bar-workspace-label.${state} {
+      margin: 0 2px;
+      background-color: ${background};
+      color: ${color};
+      border-color: rgba(0,0,0,0);
+      font-weight: 700;
+      border-radius: 4px;
+      border-width: 0px;
+      padding: 3px 5px;
+    }
+  '';
+  customKeys = "org/gnome/settings-daemon/plugins/media-keys/custom-keybindings";
+  rofi = mode: "rofi -show ${mode} -transient-window -no-lazy-grab -normal-window -steal-focus";
+in
+{
+  dconf.settings = {
+    "org/gnome/shell" = {
+      disable-user-extensions = false;
+      disabled-extensions = mkEmptyArray type.string;
+      enabled-extensions = [
+        "app-hider@lynith.dev"
+        "appindicatorsupport@rgcjonas.gmail.com"
+        "blur-my-shell@aunetx"
+        "compiz-alike-magic-lamp-effect@hermes83.github.com"
+        "dash-to-dock@micxgx.gmail.com"
+        "gsconnect@andyholmes.github.io"
+        "just-perfection-desktop@just-perfection"
+        "rounded-window-corners@fxgn"
+        "space-bar@luchrioh"
+        "tiling-assistant@leleat-on-github"
+      ];
+      favorite-apps = [
+        "thunderbird.desktop"
+        "nemo.desktop"
+        "brave-browser.desktop"
+        "org.telegram.desktop.desktop"
+        "discord.desktop"
+        "spotify.desktop"
+        "code.desktop"
+      ];
+    };
+    "org/gnome/shell/app-switcher".current-workspace-only = true;
+    "org/gnome/shell/keybindings".show-screenshot-ui = [ "<Shift><Super>s" ];
+
+    "org/gnome/shell/extensions/appindicator" = {
+      icon-size = 14;
+      icon-saturation = 1.0;
+    };
+
+    "org/gnome/shell/extensions/blur-my-shell/panel" = {
+      override-background = true;
+      override-background-dynamically = false;
+      pipeline = "pipeline_default";
+      static-blur = true;
+      style-panel = 0;
+    };
+    "org/gnome/shell/extensions/blur-my-shell/dash-to-dock" = {
+      blur = true;
+      override-background = true;
+      pipeline = "pipeline_default";
+      static-blur = true;
+      style-dash-to-dock = 0;
+    };
+
+    "org/gnome/shell/extensions/dash-to-dock" = {
+      apply-custom-theme = false;
+      background-color = "rgb(17,18,22)";
+      background-opacity = 0.95;
+      click-action = "focus-minimize-or-appspread";
+      custom-background-color = true;
+      custom-theme-shrink = true;
+      dash-max-icon-size = 38;
+      dock-position = "LEFT";
+      extend-height = false;
+      height-fraction = 0.9;
+      isolate-locations = true;
+      middle-click-action = "launch";
+      running-indicator-style = "DOTS";
+      scroll-action = "do-nothing";
+      shift-click-action = "minimize";
+      shift-middle-click-action = "launch";
+      show-apps-at-top = true;
+      show-icons-notifications-counter = false;
+      show-mounts = false;
+      show-show-apps-button = false;
+      transparency-mode = "FIXED";
+    };
+
+    "org/gnome/shell/extensions/just-perfection" = {
+      hot-corner = false;
+      notification-banner-position = 2;
+      panel-button-padding-size = 6;
+      panel-icon-size = 14;
+      panel-indicator-padding-size = 0;
+      panel-size = 24;
+      startup-status = 1;
+      theme = false;
+      top-panel-position = 1;
+      window-demands-attention-focus = false;
+    };
+
+    "org/gnome/shell/extensions/space-bar/appearance" = {
+      active-workspace-padding-h = 5;
+      empty-workspace-padding-h = 5;
+      inactive-workspace-padding-h = 5;
+      workspace-margin = 2;
+      workspaces-bar-padding = 0;
+      application-styles =
+        ".space-bar { -natural-hpadding: 0px; }\n"
+        + workspaceLabel "active" "rgba(255,255,255,0.3)" "rgba(255,255,255,1)"
+        + workspaceLabel "inactive" "rgba(0,0,0,0)" "rgba(255,255,255,1)"
+        + workspaceLabel "inactive.empty" "rgba(0,0,0,0)" "rgba(255,255,255,0.5)";
+    };
+    "org/gnome/shell/extensions/space-bar/behavior" = {
+      scroll-wheel = "workspaces-bar";
+      show-empty-workspaces = false;
+    };
+
+    "org/gnome/shell/extensions/tiling-assistant" = {
+      active-window-hint = 1;
+      single-screen-gap = 4;
+      window-gap = 4;
+    };
+
+    "org/gnome/mutter" = {
+      dynamic-workspaces = true;
+      edge-tiling = false;
+      workspaces-only-on-primary = true;
+    };
+    "org/gnome/desktop/interface" = {
+      clock-format = "12h";
+      clock-show-date = false;
+      show-battery-percentage = true;
+    };
+    "org/gnome/desktop/wm/keybindings" = {
+      close = [ "<Shift><Control>q" ];
+      toggle-fullscreen = [ "F11" ];
+      toggle-maximized = [ "<Super>Down" ];
+    };
+
+    "org/gnome/settings-daemon/plugins/media-keys".custom-keybindings =
+      map (n: "/${customKeys}/custom${toString n}/") (lib.range 0 5);
+    "${customKeys}/custom0" = {
+      name = "Open Terminal";
+      binding = "<Control><Alt>t";
+      command = "alacritty";
+    };
+    "${customKeys}/custom1" = {
+      name = "Rofi Drun";
+      binding = "<Alt>space";
+      command = rofi "drun";
+    };
+    "${customKeys}/custom2" = {
+      name = "Files";
+      binding = "<Super>e";
+      command = "nemo";
+    };
+    "${customKeys}/custom3" = {
+      name = "Rofi Emoji";
+      binding = "<Alt>e";
+      command = rofi "emoji";
+    };
+    "${customKeys}/custom4" = {
+      name = "Rofi Calc";
+      binding = "<Alt>c";
+      command = rofi "calc";
+    };
+    "${customKeys}/custom5" = {
+      name = "Rofi Window";
+      binding = "<Alt>w";
+      command = rofi "window";
+    };
+  };
+}
