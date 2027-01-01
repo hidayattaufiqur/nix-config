@@ -148,6 +148,12 @@ let
     (lib.concatStringsSep "-" (map (p: builtins.baseNameOf
       (builtins.unsafeDiscardStringContext "${profileSkillsTree p}")) profileSkillsFor)));
 
+  # Igris starts a fresh chat in every channel at 03:00; threads and direct messages
+  # are never reset. gateway.json, because config.yaml has no reset rule per chat type.
+  resetRules = pkgs.writeText "hermes-reset-rules.json" (builtins.toJSON {
+    reset_by_type.group = { mode = "daily"; at_hour = 3; };
+  });
+
   # profileSettingsEpoch: hash of the two settings files plus the patcher, for the
   # same reason as copilotRetireEpoch: a profile's config.yaml and gateway.json are
   # written at activation, AFTER restartTriggers hashes them, so the epoch is what
@@ -1093,6 +1099,10 @@ in
     '') soulProfiles)
   );
 
+  system.activationScripts.hermes-reset-rules = lib.stringAfter [ "users" ] ''
+    install -o smolpanda -g users -m 0660 -D ${resetRules} /var/lib/hermes/.hermes/gateway.json
+  '';
+
   # ── state.db recovery swap (one-shot, 2026-12-17) ─────────────────────────
   # state.db's messages_fts_trigram_data b-tree was corrupt (integrity_check:
   # "invalid page number", "2nd reference to page"): the gateway could not write
@@ -1751,6 +1761,7 @@ sys.exit(0 if c.execute('PRAGMA quick_check').fetchone()[0]=='ok' else 1)
         # Without this, a nixos-rebuild switch regenerates them but the running
         # process never re-reads them.
         restartTriggers = [
+          resetRules
           "/var/lib/hermes/.hermes/config.yaml"
           "/var/lib/hermes/.hermes/.env"
           "/var/lib/hermes/.hermes/SOUL.md"
