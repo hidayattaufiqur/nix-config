@@ -1,4 +1,4 @@
-{ lib, ... }:
+{ lib, pkgs, ... }:
 let
   inherit (lib.hm.gvariant) mkEmptyArray type;
   workspaceLabel = state: background: color: ''
@@ -14,7 +14,13 @@ let
     }
   '';
   customKeys = "org/gnome/settings-daemon/plugins/media-keys/custom-keybindings";
-  rofi = mode: "rofi -x11 -show ${mode} -normal-window -steal-focus";
+  # GNOME opens Rofi's transient window behind the focused one, so activate it.
+  rofiInFront = pkgs.writeShellScript "rofi-in-front" ''
+    ${pkgs.coreutils}/bin/timeout 5 ${pkgs.xdotool}/bin/xdotool \
+      search --sync --onlyvisible --class '^Rofi$' windowactivate &
+    exec rofi -x11 -show "$1" -transient-window -no-lazy-grab -normal-window -steal-focus
+  '';
+  rofi = mode: "${rofiInFront} ${mode}";
 in
 {
   dconf.settings = {
@@ -135,6 +141,11 @@ in
       clock-format = "12h";
       clock-show-date = false;
       show-battery-percentage = true;
+    };
+    "org/gnome/desktop/peripherals/touchpad" = {
+      click-method = "areas";
+      tap-to-click = true;
+      two-finger-scrolling-enabled = true;
     };
     "org/gnome/desktop/wm/keybindings" = {
       close = [ "<Shift><Control>q" ];
