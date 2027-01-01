@@ -144,6 +144,15 @@ local plugins = {
     end,
   },
   {
+    "MeanderingProgrammer/render-markdown.nvim",
+    version = "*",
+    ft = "markdown",
+    keys = {
+      { "<leader>mp", "<cmd>RenderMarkdown toggle<cr>", desc = "Toggle markdown preview" },
+    },
+    opts = {},
+  },
+  {
     'wakatime/vim-wakatime',
     lazy = false,
   },
