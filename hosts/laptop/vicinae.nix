@@ -30,7 +30,7 @@ in
     pop_to_root_on_close = true;
     # Ctrl+N and Ctrl+P move down and up.
     keybinding = "emacs";
-    # The "@" ones come from Vicinae's own store.
+    # The "@" ones are extensions in ~/.local/share/vicinae/extensions.
     providers = lib.recursiveUpdate
       (lib.mapAttrs (_: entrypoints: {
         entrypoints = lib.mapAttrs (_: alias: { inherit alias; }) entrypoints;
@@ -43,6 +43,10 @@ in
         "@luleyleo/store.vicinae.wiktionary".define = "def";
         "@leonkohli/store.vicinae.process-manager".kill = "kill";
         "@dagimg-dot/store.vicinae.player-pilot".player-pilot = "pp";
+        "@hidayat/notion-timesheet" = {
+          start-task = "st";
+          finish-task = "fin";
+        };
       })
       {
         "@luleyleo/store.vicinae.wiktionary".preferences = {

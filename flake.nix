@@ -178,7 +178,7 @@ outputs = { self, home-manager, nixpkgs, nixpkgs-unstable, nixpkgs-6e99f2a2, dis
         modules = [
           ./hosts/laptop
           # nur.nixosModules.nur
-          # sops-nix.nixosModules.sops
+          sops-nix.nixosModules.sops
           home-manager.nixosModules.home-manager
           {
             home-manager = {
