@@ -1,0 +1,50 @@
+diff --git a/libfprint/drivers/elanpress.c b/libfprint/drivers/elanpress.c
+index 5e803a9..a189b27 100644
+--- a/libfprint/drivers/elanpress.c
++++ b/libfprint/drivers/elanpress.c
+@@ -232,6 +232,14 @@ elanpress_reset_capture (FpiDeviceElanPress *self)
+   g_clear_pointer (&self->last_frame, g_free);
+ }
+ 
++/* The 0c72 drops off the bus when a frame it was asked for is not read to the
++ * end, so its transfers are never cancelled; a whole frame takes milliseconds. */
++static GCancellable *
++elanpress_transfer_cancellable (FpDevice *dev)
++{
++  return elanpress_is_acer_0c72 (dev) ? NULL : fpi_device_get_cancellable (dev);
++}
++
+ static void
+ elanpress_send_cmd (FpiSsm *ssm, FpDevice *dev, const guint8 *cmd)
+ {
+@@ -242,7 +250,7 @@ elanpress_send_cmd (FpiSsm *ssm, FpDevice *dev, const guint8 *cmd)
+   fpi_usb_transfer_fill_bulk_full (transfer, ELANPRESS_EP_CMD_OUT,
+                                    (guint8 *) cmd, ELANPRESS_CMD_LEN, NULL);
+   fpi_usb_transfer_submit (transfer, ELANPRESS_CMD_TIMEOUT,
+-                           fpi_device_get_cancellable (dev),
++                           elanpress_transfer_cancellable (dev),
+                            fpi_ssm_usb_transfer_cb, NULL);
+ }
+ 
+@@ -256,7 +264,7 @@ elanpress_read (FpiSsm *ssm, FpDevice *dev, guint8 ep, gsize len,
+   transfer->short_is_error = TRUE;
+   fpi_usb_transfer_fill_bulk (transfer, ep, len);
+   fpi_usb_transfer_submit (transfer, timeout,
+-                           fpi_device_get_cancellable (dev),
++                           elanpress_transfer_cancellable (dev),
+                            callback, NULL);
+ }
+ 
+@@ -341,8 +349,11 @@ capture_run_state (FpiSsm *ssm, FpDevice *dev)
+   gsize frame_bytes = elanpress_frame_size (self) * 2;
+   ElanpressTouchStats stats = { 0, 0 };
+   gboolean has_touch;
++  gboolean frame_pending = elanpress_is_acer_0c72 (dev) &&
++                           (fpi_ssm_get_cur_state (ssm) == CAPTURE_BG_READ ||
++                            fpi_ssm_get_cur_state (ssm) == CAPTURE_POLL_READ);
+ 
+-  if (g_cancellable_is_cancelled (fpi_device_get_cancellable (dev)))
++  if (!frame_pending && g_cancellable_is_cancelled (fpi_device_get_cancellable (dev)))
+     {
+       fpi_ssm_mark_failed (ssm, g_error_new_literal (G_IO_ERROR,
+                                                      G_IO_ERROR_CANCELLED,

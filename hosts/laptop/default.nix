@@ -14,6 +14,7 @@ in
   ./../../services/interception_tool.nix
 
   ./hardware-configuration
+  ./fingerprint.nix
   ];
   # Define a user account. Don't forget to set a password with ‘passwd’.
   users.users.nixos = {
