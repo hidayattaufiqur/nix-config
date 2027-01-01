@@ -27,6 +27,9 @@ let
     nvtopPackages.amd
 
     # media 
+    blender
+    gimp
+    kdePackages.kdenlive
     # davinci-resolve
     droidcam
     (wrapOBS {

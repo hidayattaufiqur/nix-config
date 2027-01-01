@@ -41,21 +41,15 @@
     # zotero # built on an insecure Firefox ESR 140 for now
     vlc
     rofi
-    microsoft-edge
     spotify
     telegram-desktop
     qbittorrent
-    kdePackages.kdenlive
 
     # Dev apps 
-    bruno
     go
-    semgrep # a CLI tool for finding vulnerabalities in code
     neovim
     vimPlugins.nvim-treesitter
-    imhex 
     vim
-    zed-editor
     atac # a TUI API client
     # gobang # removed in nixpkgs 25.11 (unmaintained upstream), kept for history — use lazysql or rainfrog instead
     # a TUI database manager
@@ -81,13 +75,11 @@
     gnome-session
 
     # Games
-    moonlight-qt
   ];
 
   packages = with pkgs; [
     # Basic Apps
     # (callPackage ./hanabi/default.nix{}).hanabi
-    gimp
     # spotify-tui # unmaintained as per nixpkgs version 24.05
     discord
     nemo-with-extensions
@@ -97,17 +89,13 @@
     gparted
     obs-studio
     calibre
-    blender
     thunderbird
     blanket
     libreoffice    
-    mendeley
-    zathura
 
     # Dev apps 
     sops
     gofumpt
-    blackfire
     lazygit
     rustup
     redis
@@ -117,8 +105,6 @@
     docker-compose
     jdk    
     nodejs_24
-    jetbrains.datagrip
-    google-cloud-sdk
     python3
     commitizen
     cz-cli

@@ -48,7 +48,6 @@
     # # adds the "hello" command to your environment. it prints a friendly
     # # "hello, world!" when run.
     # pkgs.hello
-    pkgs.google-cloud-sdk
     pkgs.nix-index
     pkgs.xclip
     pkgs.golangci-lint
