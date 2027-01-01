@@ -150,6 +150,14 @@ in
     settings.env.WAYLAND_DISPLAY = "wayland-0";
   };
 
+  # Nemo is also called "Files", so the launcher showed two identical entries.
+  xdg.desktopEntries."org.gnome.Nautilus" = {
+    name = "Files";
+    exec = "nautilus --new-window %U";
+    icon = "org.gnome.Nautilus";
+    noDisplay = true;
+  };
+
   xdg.dataFile."dbus-1/services/org.freedesktop.FileManager1.service".text = ''
     [D-BUS Service]
     Name=org.freedesktop.FileManager1
