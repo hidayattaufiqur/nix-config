@@ -1,0 +1,8 @@
+{
+  "uuid": "instant-unlock@hidayattaufiqur",
+  "name": "Instant Unlock",
+  "description": "Locks and unlocks at once, without animations or waiting for other extensions.",
+  "shell-version": ["51"],
+  "session-modes": ["user", "unlock-dialog"],
+  "url": "https://github.com/hidayattaufiqur/nix-config"
+}

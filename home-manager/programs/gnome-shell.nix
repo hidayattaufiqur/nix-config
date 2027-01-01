@@ -26,11 +26,17 @@ let
   rofi = mode: "${rofiInFront} ${mode}";
 in
 {
+  xdg.dataFile."gnome-shell/extensions/instant-unlock@hidayattaufiqur" = {
+    source = ./instant-unlock;
+    recursive = true;
+  };
+
   dconf.settings = {
     "org/gnome/shell" = {
       disable-user-extensions = false;
       disabled-extensions = mkEmptyArray type.string;
       enabled-extensions = [
+        "instant-unlock@hidayattaufiqur"
         "app-hider@lynith.dev"
         "appindicatorsupport@rgcjonas.gmail.com"
         "blur-my-shell@aunetx"
