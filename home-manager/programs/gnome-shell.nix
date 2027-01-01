@@ -14,7 +14,7 @@ let
     }
   '';
   customKeys = "org/gnome/settings-daemon/plugins/media-keys/custom-keybindings";
-  rofi = mode: "rofi -show ${mode} -transient-window -no-lazy-grab -normal-window -steal-focus";
+  rofi = mode: "rofi -x11 -show ${mode} -transient-window -no-lazy-grab -normal-window -steal-focus";
 in
 {
   dconf.settings = {
