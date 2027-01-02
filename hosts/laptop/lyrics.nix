@@ -15,10 +15,12 @@
 
       use-custom-colors = true;
       custom-bg-color = "0,0,0";
-      popup-follow-custom-bg = true;
-      popup-follow-transparency = true;
-      enable-blur-pill = false;
-      enable-blur-popup = false;
+
+      # Copies the blur of the bar and the menus. The extension turns it off when enable-transparency is on.
+      enable-blur-pill = true;
+      enable-blur-popup = true;
+      blur-blend-color = false;
+      enable-transparency = false;
       show-pill-border = false;
 
       action-left-click = "toggle_menu";

@@ -1,6 +1,40 @@
 { lib, pkgs, ... }:
 let
+  inherit (lib.hm) gvariant;
   inherit (lib.hm.gvariant) mkEmptyArray type;
+  variantDict = lib.mapAttrsToList (name: value: gvariant.mkDictionaryEntry [ name (gvariant.mkVariant value) ]);
+  blurPipelines = lib.mapAttrsToList (
+    id: effects:
+    gvariant.mkDictionaryEntry [
+      id
+      (variantDict {
+        name = id;
+        effects = lib.imap0 (
+          i: effect:
+          gvariant.mkVariant (variantDict {
+            inherit (effect) type;
+            id = "${id}_${toString i}";
+            params = variantDict effect.params;
+          })
+        ) effects;
+      })
+    ]
+  );
+  blur = radius: {
+    type = "dual_kawase_blur";
+    params = {
+      unscaled_radius = radius;
+      brightness = 0.6;
+    };
+  };
+  menuOpacity = 0.5;
+  menuTint = {
+    type = "color";
+    params = {
+      color = gvariant.mkTuple [ 0.118 0.118 0.129 menuOpacity ];
+      blend_mode = 0;
+    };
+  };
   workspaceLabel = state: background: color: ''
     .space-bar-workspace-label.${state} {
       margin: 0 2px;
@@ -66,6 +100,15 @@ in
       icon-saturation = 1.0;
     };
 
+    "org/gnome/shell/extensions/blur-my-shell".pipelines = blurPipelines {
+      pipeline_default = [ (blur 30) ];
+      pipeline_migrated_dynamic_blur = [ (blur 60) ];
+      pipeline_menus = [
+        (blur 80)
+        menuTint
+      ];
+    };
+    "org/gnome/shell/extensions/blur-my-shell/popup".pipeline = "pipeline_menus";
     "org/gnome/shell/extensions/blur-my-shell/panel" = {
       override-background = true;
       override-background-dynamically = false;
