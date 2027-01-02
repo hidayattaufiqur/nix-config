@@ -1,0 +1,445 @@
+diff -ruN a/src/controller.js b/src/controller.js
+--- a/src/controller.js	2027-01-02 21:07:11.944318330 +0700
++++ b/src/controller.js	2027-01-02 21:07:11.990953708 +0700
+@@ -1827,9 +1827,9 @@
+ 
+             let lrc = {
+                 sender: this._fetchedLyricsProvider || "lrclib",
+-                content: currentLine.text,
++                content: currentLine.roman || currentLine.text,
+                 time: currentLine.duration,
+-                words: enablePillWordLevel ? (currentLine.words || null) : null,
++                words: enablePillWordLevel && !currentLine.roman ? (currentLine.words || null) : null,
+                 positionMs: positionMs,
+             };
+             this._pills().forEach(p => p.setLyric(lrc));
+diff -ruN a/src/LyricsClient.js b/src/LyricsClient.js
+--- a/src/LyricsClient.js	2027-01-02 21:07:11.944235120 +0700
++++ b/src/LyricsClient.js	2027-01-02 21:07:11.989600836 +0700
+@@ -1,6 +1,7 @@
+ import Soup from "gi://Soup";
+ import GLib from "gi://GLib";
+ import Gio from "gi://Gio";
++import { addRoman } from "./romanize.js";
+ 
+ const decode = (data) => new TextDecoder().decode(data);
+ const CJK_RE = /[\u3040-\u9FFF\uAC00-\uD7AF]/;
+@@ -1322,7 +1323,11 @@
+     return null;
+   }
+ 
+-  async getLyrics(title, artist, album, duration, settings, mprisLyrics = null, trackUrl = null) {
++  async getLyrics(...args) {
++    return addRoman(await this._findLyrics(...args));
++  }
++
++  async _findLyrics(title, artist, album, duration, settings, mprisLyrics = null, trackUrl = null) {
+     const localResult = await this._getLocalLyrics(title, artist, trackUrl, settings);
+     if (localResult) return localResult;
+ 
+diff -ruN a/src/romanize.js b/src/romanize.js
+--- a/src/romanize.js	1970-01-01 07:00:00.000000000 +0700
++++ b/src/romanize.js	2027-01-02 21:07:11.953773975 +0700
+@@ -0,0 +1,33 @@
++import Gio from 'gi://Gio';
++
++const SCRIPT_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7a3]/;
++
++async function spell(texts) {
++    const proc = Gio.Subprocess.new(
++        ['@python@', '@script@'],
++        Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE
++    );
++    const stdout = await new Promise((resolve, reject) => {
++        proc.communicate_utf8_async(JSON.stringify(texts), null, (_proc, res) => {
++            try {
++                resolve(proc.communicate_utf8_finish(res)[1]);
++            } catch (e) {
++                reject(e);
++            }
++        });
++    });
++    if (!proc.get_successful()) throw new Error(`the helper exited with ${proc.get_exit_status()}`);
++    return JSON.parse(stdout);
++}
++
++export async function addRoman(result) {
++    const lines = result?.lines;
++    if (!lines?.some(line => SCRIPT_RE.test(line.text))) return result;
++    try {
++        const roman = await spell(lines.map(line => line.text));
++        lines.forEach((line, i) => { line.roman = roman[i]; });
++    } catch (e) {
++        console.warn(`[Dynamic Music Pill] No Latin spelling for these lyrics: ${e.message}`);
++    }
++    return result;
++}
+diff -ruN a/src/uiExpandedPlayer.js b/src/uiExpandedPlayer.js
+--- a/src/uiExpandedPlayer.js	2027-01-02 21:07:11.944436538 +0700
++++ b/src/uiExpandedPlayer.js	2027-01-02 21:37:06.622942624 +0700
+@@ -3,6 +3,7 @@
+ import GLib from 'gi://GLib';
+ import Gio from 'gi://Gio';
+ import GdkPixbuf from 'gi://GdkPixbuf';
++import Pango from 'gi://Pango';
+ import St from 'gi://St';
+ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+ import { formatTime, smartUnpack, disableDockAutohide, restoreDockAutohide, disableDashToDockAutohide, restoreDashToDockAutohide, getPlayerIcon } from './utils.js';
+@@ -18,6 +19,8 @@
+ import { LyricsWidget } from './uiLyricsWidget.js';
+ import { ActorBlurController, checkBlurRequirements } from './blurHelper.js';
+ 
++const SIDE_LYRICS_WIDTH = 320;
++
+ export const ExpandedPlayer = GObject.registerClass(
+     class ExpandedPlayer extends St.Widget {
+         _init(controller, pill = null) {
+@@ -293,6 +296,11 @@
+             this._centerContent = new St.BoxLayout({ orientation: Clutter.Orientation.VERTICAL, x_expand: true });
+             this._middleRow = new St.BoxLayout({ orientation: Clutter.Orientation.HORIZONTAL, x_expand: true });
+             this._middleRow.add_child(this._centerContent);
++            this._sideLyrics = new LyricsWidget(timeMs => this._seekTo(timeMs), Pango.Alignment.LEFT);
++            this._sideLyrics.x_expand = false;
++            this._sideLyrics.visible = false;
++            this._sideLyrics.set_width(SIDE_LYRICS_WIDTH);
++            this._middleRow.add_child(this._sideLyrics);
+             this._mainPage.add_child(this._middleRow);
+ 
+             this._settings.connectObject('changed::popup-show-player-selector', () => {
+@@ -1100,7 +1108,7 @@
+             let borderStyle = `border-width: 1px; border-style: solid; border-color: rgba(${borderRgb},${borderOp});`;
+ 
+             let minWLimit = this._computeMinControlsWidth();
+-            let css = `${bgStyle} ${borderStyle} border-radius: ${radius}px; padding: 20px; ${shadowStyle} min-width: ${minWLimit}px; max-width: 600px;`;
++            let css = `${bgStyle} ${borderStyle} border-radius: ${radius}px; padding: 20px; ${shadowStyle} min-width: ${minWLimit}px; max-width: ${600 + SIDE_LYRICS_WIDTH}px;`;
+ 
+             if (this._lastPopupCss !== css) {
+                 this._lastPopupCss = css;
+@@ -1173,6 +1181,7 @@
+                 fgR = 28; fgG = 28; fgB = 30;
+             }
+ 
++            this._sideLyrics.setTextColor(fgR, fgG, fgB);
+             let textColor = `rgb(${fgR}, ${fgG}, ${fgB})`;
+             let textAlpha = `rgba(${fgR}, ${fgG}, ${fgB}, 0.7)`;
+             let iconCss = `color: ${textColor};`;
+@@ -1583,6 +1592,64 @@
+             });
+         }
+ 
++        _seekTo(timeMs) {
++            if (!this._player) return;
++            let m = this._player.Metadata;
++            if (!m) return;
++            let trackId = '/org/mpris/MediaPlayer2/TrackList/NoTrack';
++            let tid = smartUnpack(m['mpris:trackid']);
++            if (tid) trackId = tid;
++            let positionMicro = Math.round(timeMs * 1000);
++            this._player._lastPosition = positionMicro;
++            this._player._lastPositionTime = Date.now();
++            if (this._controller && this._controller._connection) {
++                this._controller._connection.call(
++                    this._player._busName,
++                    '/org/mpris/MediaPlayer2',
++                    'org.mpris.MediaPlayer2.Player',
++                    'SetPosition',
++                    new GLib.Variant('(ox)', [trackId, positionMicro]),
++                    null, Gio.DBusCallFlags.NONE, -1, null,
++                    (conn, res) => {
++                        try {
++                            conn.call_finish(res);
++                        } catch (e) {
++                            console.debug(`[Dynamic Music Pill] SetPosition error: ${e.message}`);
++                        }
++                    }
++                );
++            }
++        }
++
++        _syncSideLyrics() {
++            const ctrl = this._controller;
++            const meta = this._player.Metadata;
++            const title = meta ? smartUnpack(meta['xesam:title']) : null;
++            let artist = (meta && smartUnpack(meta['xesam:artist'])) || '';
++            if (Array.isArray(artist)) artist = artist.join(', ');
++            const isCurrent = ctrl._fetchedTrackKey === `${title}||${artist.trim()}`;
++            const lines = isCurrent && ctrl._fetchedLyricsSynced ? ctrl._fetchedLyricsData : null;
++            const wasVisible = this._sideLyrics.visible;
++
++            if (lines !== this._sideLines) {
++                this._sideLines = lines;
++                this._sideChangedAt = Date.now();
++                if (lines) this._sideLyrics.setLyrics(lines);
++                else this._sideLyrics.showLoading();
++            }
++            // Keeps the panel open between two songs, until the next lyrics arrive or turn out to be missing
++            const isWaiting = isCurrent ? ctrl._fetchingLyrics : Date.now() - this._sideChangedAt < 1000;
++            this._sideLyrics.visible = Boolean(lines?.length) || (wasVisible && isWaiting);
++            this._sideLyrics.updatePosition(this._getCurrentPositionMs());
++            if (this._sideLyrics.visible === wasVisible || this._isOpening) return;
++
++            if (!wasVisible) {
++                this._sideLyrics.opacity = 0;
++                this._sideLyrics.ease({ opacity: 255, delay: 180, duration: 150, mode: Clutter.AnimationMode.EASE_OUT_QUAD });
++            }
++            this.animateResize();
++        }
++
+         _showLyricsPage() {
+             if (this._currentSubPage) return;
+ 
+@@ -1614,36 +1681,7 @@
+             page.opacity = 255;
+             page.translation_x = 16;
+ 
+-            const seekCb = (timeMs) => {
+-                if (!this._player) return;
+-                let m = this._player.Metadata;
+-                if (!m) return;
+-                let trackId = '/org/mpris/MediaPlayer2/TrackList/NoTrack';
+-                let tid = smartUnpack(m['mpris:trackid']);
+-                if (tid) trackId = tid;
+-                let positionMicro = Math.round(timeMs * 1000);
+-                this._player._lastPosition = positionMicro;
+-                this._player._lastPositionTime = Date.now();
+-                if (this._controller && this._controller._connection) {
+-                    this._controller._connection.call(
+-                        this._player._busName,
+-                        '/org/mpris/MediaPlayer2',
+-                        'org.mpris.MediaPlayer2.Player',
+-                        'SetPosition',
+-                        new GLib.Variant('(ox)', [trackId, positionMicro]),
+-                        null, Gio.DBusCallFlags.NONE, -1, null,
+-                        (conn, res) => {
+-                            try {
+-                                conn.call_finish(res);
+-                            } catch (e) {
+-                                console.debug(`[Dynamic Music Pill] SetPosition error: ${e.message}`);
+-                            }
+-                        }
+-                    );
+-                }
+-            };
+-
+-            let lyricsWidget = new LyricsWidget(seekCb);
++            let lyricsWidget = new LyricsWidget(timeMs => this._seekTo(timeMs));
+             lyricsWidget.showLoading();
+ 
+             lyricsWidget.x_expand = true;
+@@ -2806,9 +2844,11 @@
+             this._lastTickLength = 0;
+             this._updateTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+                 this._tick();
++                this._syncSideLyrics();
+                 return GLib.SOURCE_CONTINUE;
+             });
+             this._tick();
++            this._syncSideLyrics();
+         }
+ 
+         _stopTimer() {
+@@ -3251,6 +3291,7 @@
+                     menuW = Math.min(Math.max(desiredW, minWLimit), maxWLimit);
+                 }
+ 
++                if (this._sideLyrics.visible) menuW += SIDE_LYRICS_WIDTH;
+                 menuW = Math.round(menuW);
+ 
+                 if (!this._initialWidthSet) {
+diff -ruN a/src/uiLyricsWidget.js b/src/uiLyricsWidget.js
+--- a/src/uiLyricsWidget.js	2027-01-02 21:07:11.944502751 +0700
++++ b/src/uiLyricsWidget.js	2027-01-02 21:37:06.621245564 +0700
+@@ -7,10 +7,12 @@
+ import St from 'gi://St';
+ 
+ 
++const ACTIVE_LINE_SCALE = 1.085;
++
+ export const LyricsWidget = GObject.registerClass(
+     class LyricsWidget extends St.DrawingArea {
+ 
+-        _init(seekCallback = null) {
++        _init(seekCallback = null, alignment = Pango.Alignment.CENTER) {
+             super._init({
+                 reactive: true,
+                 can_focus: false,
+@@ -20,6 +22,7 @@
+             });
+ 
+             this._seekCallback = seekCallback;
++            this._alignment = alignment;
+             this._state = 'loading';
+             this._lyrics = [];
+             this._activeIndex = -1;
+@@ -147,11 +150,11 @@
+             if (this._geomBuilt || this._lyrics.length === 0) return;
+             this._geomBuilt = true;
+ 
+-            const textW = width - this._PAD_X * 2;
++            const textW = this._textWidth(width);
+             const layout = PangoCairo.create_layout(cr);
+             layout.set_width(textW * Pango.SCALE);
+             layout.set_wrap(Pango.WrapMode.WORD_CHAR);
+-            layout.set_alignment(Pango.Alignment.CENTER);
++            layout.set_alignment(this._alignment);
+             layout.set_font_description(
+                 Pango.FontDescription.from_string(`Sans Bold ${this._SZ}`)
+             );
+@@ -159,10 +162,10 @@
+             this._geoms = [];
+             let curY = 40;
+             for (let i = 0; i < this._lyrics.length; i++) {
+-                layout.set_text(this._lyrics[i].text, -1);
++                layout.set_markup(this._withRoman(GLib.markup_escape_text(this._lyrics[i].text, -1), this._lyrics[i]), -1);
+                 let [, log] = layout.get_extents();
+                 let slotH = log.height / Pango.SCALE;
+-                this._geoms.push({ y: curY, slotH, text: this._lyrics[i].text });
++                this._geoms.push({ y: curY, slotH });
+                 curY += slotH + this._GAP;
+             }
+             this._totalH = Math.max(0, curY - this._GAP);
+@@ -175,10 +178,18 @@
+             if (this._activeIndex >= 0)
+                 this._startAlphaAnim();
+ 
+-            this._scrollOffset = 0;
+-            this._targetScrollOffset = 0;
++            this._updateScrollTarget();
++            this._scrollOffset = this._targetScrollOffset;
+         }
+ 
++        _textWidth(width) {
++            return Math.floor((width - this._PAD_X * 2) / ACTIVE_LINE_SCALE);
++        }
++
++        _withRoman(markup, line) {
++            if (!line.roman) return markup;
++            return `${markup}\n<span size="82%" weight="normal">${GLib.markup_escape_text(line.roman, -1)}</span>`;
++        }
+ 
+         _targetAlpha(i) {
+             if (this._activeIndex < 0) return 0.28;
+@@ -193,7 +204,7 @@
+         _targetScale(i) {
+             if (this._activeIndex < 0) return 1.0;
+             let d = Math.abs(i - this._activeIndex);
+-            if (d === 0) return 1.085;
++            if (d === 0) return ACTIVE_LINE_SCALE;
+             if (d === 1) return 1.02;
+             return 1.0;
+         }
+@@ -242,6 +253,7 @@
+ 
+ 
+         _updateScrollTarget() {
++            if (this._activeIndex < 0) this._targetScrollOffset = 0;
+             if (this._activeIndex < 0 || this._activeIndex >= this._geoms.length) return;
+             let height = this.get_height();
+             if (height <= 0) return;
+@@ -254,7 +266,8 @@
+             const MARGIN = 30;
+             if (rowTop >= MARGIN && rowBottom <= height - MARGIN) return;
+ 
+-            let ideal = geo.y - height * 0.35;
++            let room = (height - geo.slotH * ACTIVE_LINE_SCALE) / 2;
++            let ideal = geo.y - Math.max(0, Math.min(height * 0.35, room));
+             this._targetScrollOffset = Math.min(Math.max(ideal, 0), maxScroll);
+         }
+ 
+@@ -524,9 +537,9 @@
+             }
+ 
+             const layout = PangoCairo.create_layout(cr);
+-            layout.set_width((width - this._PAD_X * 2) * Pango.SCALE);
++            layout.set_width(this._textWidth(width) * Pango.SCALE);
+             layout.set_wrap(Pango.WrapMode.WORD_CHAR);
+-            layout.set_alignment(Pango.Alignment.CENTER);
++            layout.set_alignment(this._alignment);
+             layout.set_font_description(
+                 Pango.FontDescription.from_string(`Sans Bold ${this._SZ}`)
+             );
+@@ -578,16 +591,15 @@
+                             markup += `<span alpha="40%">${escapedText}</span>${space}`;
+                         }
+                     }
+-                    layout.set_markup(markup.trim(), -1);
++                    layout.set_markup(this._withRoman(markup.trim(), lineObj), -1);
+                 } else {
+-                    layout.set_attributes(null);
+-                    layout.set_text(geo.text, -1);
++                    layout.set_markup(this._withRoman(GLib.markup_escape_text(lineObj.text, -1), lineObj), -1);
+                 }
+ 
+                 cr.setSourceRGBA(R, G, B, alpha);
+                 let scale = this._lineScale[i] ?? 1.0;
+                 if (scale !== 1.0) {
+-                    let cx = width / 2;
++                    let cx = this._alignment === Pango.Alignment.LEFT ? this._PAD_X : width / 2;
+                     let cy = slotY + geo.slotH / 2;
+                     cr.save();
+                     cr.translate(cx, cy);
+diff -ruN a/src/uiMusicPill.js b/src/uiMusicPill.js
+--- a/src/uiMusicPill.js	2027-01-02 21:07:11.944531882 +0700
++++ b/src/uiMusicPill.js	2027-01-02 21:07:11.988774946 +0700
+@@ -1317,7 +1317,7 @@
+                     let isLyricActive = (this._lyricObj && this._lyricObj.content);
+ 
+                     if (isLyricActive && !hideText) {
+-                        targetWidth = Math.min(confWidth, maxAvailableW);
++                        targetWidth = Math.min(Math.max(elementsW, 120), confWidth, maxAvailableW);
+                     } else {
+                         targetWidth = hideText ? elementsW : Math.min(Math.max(elementsW, 120), confWidth);
+                         targetWidth = Math.min(targetWidth, maxAvailableW);
+@@ -1413,7 +1413,7 @@
+ 
+                     let newTarget;
+                     if (isLyric) {
+-                        newTarget = Math.min(confWidth, maxAvailableW);
++                        newTarget = Math.min(Math.max(elementsW, 120), confWidth, maxAvailableW);
+                     } else {
+                         newTarget = Math.min(Math.max(elementsW, 120), confWidth);
+                         newTarget = Math.min(newTarget, maxAvailableW);
+@@ -1537,7 +1537,7 @@
+                 }
+             }
+ 
+-            if (contentChanged && wasActive !== isActive) {
++            if (contentChanged) {
+                 this._updateDimensions();
+             }
+         }
+diff -ruN a/src/uiWidgets.js b/src/uiWidgets.js
+--- a/src/uiWidgets.js	2027-01-02 21:07:11.944640509 +0700
++++ b/src/uiWidgets.js	2027-01-02 21:07:11.987995665 +0700
+@@ -130,11 +130,11 @@
+             this._forceScroll = false;
+             this._pendingScrollStop = false;
+             this._lastAllocatedWidth = 0;
+-            this._container = new PixelSnappedBox({ x_expand: true, y_expand: true, x_align: Clutter.ActorAlign.CENTER, y_align: Clutter.ActorAlign.CENTER });
++            this._container = new PixelSnappedBox({ x_expand: true, y_expand: true, x_align: isPopup ? Clutter.ActorAlign.CENTER : Clutter.ActorAlign.START, y_align: Clutter.ActorAlign.CENTER });
+             this._container.layout_manager.orientation = Clutter.Orientation.HORIZONTAL;
+             this.add_child(this._container);
+ 
+-            this._label1 = new St.Label({ style_class: styleClass, y_align: Clutter.ActorAlign.CENTER, x_align: Clutter.ActorAlign.CENTER, x_expand: true });
++            this._label1 = new St.Label({ style_class: styleClass, y_align: Clutter.ActorAlign.CENTER, x_align: isPopup ? Clutter.ActorAlign.CENTER : Clutter.ActorAlign.START, x_expand: true });
+             this._label2 = new St.Label({ style_class: styleClass, y_align: Clutter.ActorAlign.CENTER });
+             this._label1.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+             this._label1.clutter_text.line_wrap = false;
+@@ -268,7 +268,7 @@
+                     let overflows = (boxWidth > 1) && (textWidth > boxWidth + 2);
+ 
+                     this._stopAnimation(true);
+-                    this._container.x_align = overflows ? Clutter.ActorAlign.START : Clutter.ActorAlign.CENTER;
++                    this._container.x_align = overflows || !this._isPopup ? Clutter.ActorAlign.START : Clutter.ActorAlign.CENTER;
+                     if (overflows) {
+                         this._setFadeOutEffect(false, true, true);
+                     }
+@@ -329,7 +329,7 @@
+         }
+ 
+         _applyStaticAlignment(overflows) {
+-            const align = overflows ? Clutter.ActorAlign.START : Clutter.ActorAlign.CENTER;
++            const align = overflows || !this._isPopup ? Clutter.ActorAlign.START : Clutter.ActorAlign.CENTER;
+             this._container.x_align = align;
+             this._label1.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+             this._label1.x_expand = true;
