@@ -1,8 +1,23 @@
 { pkgs, upkgs, ... }:
+let
+  # Warns instead of failing, so an upstream change brings the old layout back but never blocks an update.
+  musicPill = upkgs.gnomeExtensions.dynamic-music-pill.overrideAttrs {
+    postPatch = ''
+      substituteInPlace src/uiWidgets.js \
+        --replace-warn "y_expand: true, x_align: Clutter.ActorAlign.CENTER, y_align" "y_expand: true, x_align: isPopup ? Clutter.ActorAlign.CENTER : Clutter.ActorAlign.START, y_align" \
+        --replace-warn "y_align: Clutter.ActorAlign.CENTER, x_align: Clutter.ActorAlign.CENTER, x_expand" "y_align: Clutter.ActorAlign.CENTER, x_align: isPopup ? Clutter.ActorAlign.CENTER : Clutter.ActorAlign.START, x_expand" \
+        --replace-warn "overflows ? Clutter.ActorAlign.START" "overflows || !this._isPopup ? Clutter.ActorAlign.START"
+      substituteInPlace src/uiMusicPill.js \
+        --replace-warn "Math.min(confWidth, maxAvailableW)" "Math.min(Math.max(elementsW, 120), confWidth, maxAvailableW)" \
+        --replace-warn "contentChanged && wasActive !== isActive" "contentChanged"
+    '';
+  };
+in
 {
   # The Bitwarden app lets the browser extension unlock with a fingerprint, through polkit.
   environment.systemPackages = [
     upkgs.bitwarden-desktop
+    musicPill
     upkgs.gnomeExtensions.vicinae
     upkgs.stremio-linux-shell
 

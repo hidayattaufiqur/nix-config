@@ -20,6 +20,7 @@
     (import ../../home-manager/programs/gnome-shell.nix)
     ./vicinae.nix
     ./sound.nix
+    ./lyrics.nix
     (import ../../home-manager/programs/firefox.nix { pinnedPkgs = pinnedPkgs; })
   ];
 
