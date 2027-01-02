@@ -1,6 +1,6 @@
 diff -ruN a/src/controller.js b/src/controller.js
---- a/src/controller.js	2027-01-02 21:07:11.944318330 +0700
-+++ b/src/controller.js	2027-01-02 21:07:11.990953708 +0700
+--- a/src/controller.js	2027-01-02 21:43:44.660869224 +0700
++++ b/src/controller.js	2027-01-02 21:43:44.672816733 +0700
 @@ -1827,9 +1827,9 @@
  
              let lrc = {
@@ -14,8 +14,8 @@ diff -ruN a/src/controller.js b/src/controller.js
              };
              this._pills().forEach(p => p.setLyric(lrc));
 diff -ruN a/src/LyricsClient.js b/src/LyricsClient.js
---- a/src/LyricsClient.js	2027-01-02 21:07:11.944235120 +0700
-+++ b/src/LyricsClient.js	2027-01-02 21:07:11.989600836 +0700
+--- a/src/LyricsClient.js	2027-01-02 21:43:44.660784781 +0700
++++ b/src/LyricsClient.js	2027-01-02 21:43:44.673208117 +0700
 @@ -1,6 +1,7 @@
  import Soup from "gi://Soup";
  import GLib from "gi://GLib";
@@ -39,7 +39,7 @@ diff -ruN a/src/LyricsClient.js b/src/LyricsClient.js
  
 diff -ruN a/src/romanize.js b/src/romanize.js
 --- a/src/romanize.js	1970-01-01 07:00:00.000000000 +0700
-+++ b/src/romanize.js	2027-01-02 21:07:11.953773975 +0700
++++ b/src/romanize.js	2027-01-02 21:43:44.673388080 +0700
 @@ -0,0 +1,33 @@
 +import Gio from 'gi://Gio';
 +
@@ -75,8 +75,8 @@ diff -ruN a/src/romanize.js b/src/romanize.js
 +    return result;
 +}
 diff -ruN a/src/uiExpandedPlayer.js b/src/uiExpandedPlayer.js
---- a/src/uiExpandedPlayer.js	2027-01-02 21:07:11.944436538 +0700
-+++ b/src/uiExpandedPlayer.js	2027-01-02 21:37:06.622942624 +0700
+--- a/src/uiExpandedPlayer.js	2027-01-02 21:43:44.660972517 +0700
++++ b/src/uiExpandedPlayer.js	2027-01-02 21:43:44.708671604 +0700
 @@ -3,6 +3,7 @@
  import GLib from 'gi://GLib';
  import Gio from 'gi://Gio';
@@ -226,7 +226,23 @@ diff -ruN a/src/uiExpandedPlayer.js b/src/uiExpandedPlayer.js
              lyricsWidget.showLoading();
  
              lyricsWidget.x_expand = true;
-@@ -2806,9 +2844,11 @@
+@@ -2503,6 +2541,7 @@
+             }
+ 
+             this.visible = true;
++            this._pill?.updateHighlight();
+             this.opacity = 255;
+             if (this._box) this._box.opacity = 0;
+ 
+@@ -2622,6 +2661,7 @@
+         hide() {
+             if (this._isHiding) return;
+             this._isHiding = true;
++            this._pill?.updateHighlight();
+             this._isOpening = false;
+             this._initialWidthSet = false;
+ 
+@@ -2806,9 +2846,11 @@
              this._lastTickLength = 0;
              this._updateTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
                  this._tick();
@@ -238,7 +254,7 @@ diff -ruN a/src/uiExpandedPlayer.js b/src/uiExpandedPlayer.js
          }
  
          _stopTimer() {
-@@ -3251,6 +3291,7 @@
+@@ -3251,6 +3293,7 @@
                      menuW = Math.min(Math.max(desiredW, minWLimit), maxWLimit);
                  }
  
@@ -247,8 +263,8 @@ diff -ruN a/src/uiExpandedPlayer.js b/src/uiExpandedPlayer.js
  
                  if (!this._initialWidthSet) {
 diff -ruN a/src/uiLyricsWidget.js b/src/uiLyricsWidget.js
---- a/src/uiLyricsWidget.js	2027-01-02 21:07:11.944502751 +0700
-+++ b/src/uiLyricsWidget.js	2027-01-02 21:37:06.621245564 +0700
+--- a/src/uiLyricsWidget.js	2027-01-02 21:43:44.661034692 +0700
++++ b/src/uiLyricsWidget.js	2027-01-02 21:43:44.674204326 +0700
 @@ -7,10 +7,12 @@
  import St from 'gi://St';
  
@@ -379,9 +395,19 @@ diff -ruN a/src/uiLyricsWidget.js b/src/uiLyricsWidget.js
                      cr.save();
                      cr.translate(cx, cy);
 diff -ruN a/src/uiMusicPill.js b/src/uiMusicPill.js
---- a/src/uiMusicPill.js	2027-01-02 21:07:11.944531882 +0700
-+++ b/src/uiMusicPill.js	2027-01-02 21:07:11.988774946 +0700
-@@ -1317,7 +1317,7 @@
+--- a/src/uiMusicPill.js	2027-01-02 21:43:44.661058571 +0700
++++ b/src/uiMusicPill.js	2027-01-02 21:43:44.706388834 +0700
+@@ -316,6 +316,9 @@
+                 return Clutter.EVENT_STOP;
+             }, this);
+ 
++            this.track_hover = true;
++            this.connectObject('notify::hover', () => this.updateHighlight(), this);
++
+             this.connectObject('enter-event', () => {
+                 this._isHovered = true;
+                 this._controller._activePill = this;
+@@ -1317,7 +1320,7 @@
                      let isLyricActive = (this._lyricObj && this._lyricObj.content);
  
                      if (isLyricActive && !hideText) {
@@ -390,7 +416,7 @@ diff -ruN a/src/uiMusicPill.js b/src/uiMusicPill.js
                      } else {
                          targetWidth = hideText ? elementsW : Math.min(Math.max(elementsW, 120), confWidth);
                          targetWidth = Math.min(targetWidth, maxAvailableW);
-@@ -1413,7 +1413,7 @@
+@@ -1413,7 +1416,7 @@
  
                      let newTarget;
                      if (isLyric) {
@@ -399,7 +425,7 @@ diff -ruN a/src/uiMusicPill.js b/src/uiMusicPill.js
                      } else {
                          newTarget = Math.min(Math.max(elementsW, 120), confWidth);
                          newTarget = Math.min(newTarget, maxAvailableW);
-@@ -1537,7 +1537,7 @@
+@@ -1537,7 +1540,7 @@
                  }
              }
  
@@ -408,9 +434,37 @@ diff -ruN a/src/uiMusicPill.js b/src/uiMusicPill.js
                  this._updateDimensions();
              }
          }
+@@ -2139,6 +2142,18 @@
+             });
+         }
+ 
++        // The same steps as the clock and the other buttons in GNOME's bar
++        _highlightAlpha() {
++            const popup = this._controller._expandedPlayer;
++            const isOpen = popup?.visible && !popup._isHiding && popup._pill === this;
++            if (isOpen) return this.hover ? 0.32 : 0.28;
++            return this.hover ? 0.17 : 0;
++        }
++
++        updateHighlight() {
++            this._applyStyle(this._displayedColor.r, this._displayedColor.g, this._displayedColor.b);
++        }
++
+         _applyStyle(r, g, b) {
+             let dynR = r, dynG = g, dynB = b;
+             let isLightMode = this._settings.get_boolean('light-mode');
+@@ -2181,7 +2196,7 @@
+                         : `background-color: rgba(25, 25, 25, 0.45);`;
+                 }
+             } else {
+-                bgStyle = `background-color: rgba(${safeR}, ${safeG}, ${safeB}, ${alpha});`;
++                bgStyle = `background-color: rgba(255, 255, 255, ${this._highlightAlpha()}); transition-duration: 150ms;`;
+             }
+ 
+             let borderStyle = '';
 diff -ruN a/src/uiWidgets.js b/src/uiWidgets.js
---- a/src/uiWidgets.js	2027-01-02 21:07:11.944640509 +0700
-+++ b/src/uiWidgets.js	2027-01-02 21:07:11.987995665 +0700
+--- a/src/uiWidgets.js	2027-01-02 21:43:44.661219340 +0700
++++ b/src/uiWidgets.js	2027-01-02 21:43:44.674782035 +0700
 @@ -130,11 +130,11 @@
              this._forceScroll = false;
              this._pendingScrollStop = false;

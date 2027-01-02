@@ -10,14 +10,20 @@
       position-mode = 3;
       pill-dynamic-width = true;
       panel-pill-width = 600;
-      panel-pill-height = 22;
+      panel-pill-height = 24;
+      vertical-offset = 0;
       panel-art-size = 18;
+
+      # Looks like the bar's own buttons: a highlight on hover, with the same corners.
+      border-radius = 4;
+      enable-shadow = false;
+      enable-blur-pill = false;
+      popup-follow-radius = false;
 
       use-custom-colors = true;
       custom-bg-color = "0,0,0";
 
-      # Copies the blur of the bar and the menus. The extension turns it off when enable-transparency is on.
-      enable-blur-pill = true;
+      # Copies the blur of the menus. The extension turns it off when enable-transparency is on.
       enable-blur-popup = true;
       blur-blend-color = false;
       enable-transparency = false;

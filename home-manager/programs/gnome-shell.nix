@@ -47,6 +47,35 @@ let
       padding: 3px 5px;
     }
   '';
+  # Gives every button in the bar the shape of the workspace labels. Space Bar loads this for the whole shell.
+  # GNOME draws the highlight as a shadow inside a clear border, which makes it shorter than the labels.
+  panelHighlight = state: opacity: ''
+    #panel .panel-button${state},
+    #panel .panel-button.clock-display${state} .clock {
+      background-color: rgba(255,255,255,${opacity});
+      box-shadow: none;
+    }
+    #panel .panel-button.clock-display${state} {
+      background-color: transparent;
+    }
+  '';
+  panelButtons =
+    ''
+      #panel .panel-button,
+      #panel .panel-button.clock-display .clock {
+        border-width: 0px;
+        border-radius: 4px;
+      }
+      #panel .panel-button.screen-recording-indicator,
+      #panel .panel-button.screen-sharing-indicator {
+        border-radius: 7px;
+      }
+    ''
+    + panelHighlight ":focus" "0.17"
+    + panelHighlight ":hover" "0.17"
+    + panelHighlight ":active" "0.28"
+    + panelHighlight ":checked" "0.28"
+    + panelHighlight ":checked:hover" "0.32";
   customKeys = "org/gnome/settings-daemon/plugins/media-keys/custom-keybindings";
   # GNOME opens Rofi's transient window behind the focused one, so activate it.
   # xdotool's own --sync only looks twice a second, which made Rofi feel slow.
@@ -167,6 +196,8 @@ in
       inactive-workspace-padding-h = 5;
       workspace-margin = 2;
       workspaces-bar-padding = 0;
+      custom-styles-enabled = true;
+      custom-styles = panelButtons;
       application-styles =
         ".space-bar { -natural-hpadding: 0px; }\n"
         + workspaceLabel "active" "rgba(255,255,255,0.3)" "rgba(255,255,255,1)"
