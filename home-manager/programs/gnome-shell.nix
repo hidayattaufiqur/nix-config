@@ -111,15 +111,6 @@ in
         "space-bar@luchrioh"
         "tiling-assistant@leleat-on-github"
       ];
-      favorite-apps = [
-        "thunderbird.desktop"
-        "nemo.desktop"
-        "brave-browser.desktop"
-        "org.telegram.desktop.desktop"
-        "discord.desktop"
-        "spotify.desktop"
-        "code.desktop"
-      ];
     };
     "org/gnome/shell/app-switcher".current-workspace-only = true;
     "org/gnome/shell/keybindings".show-screenshot-ui = [ "<Shift><Super>s" ];

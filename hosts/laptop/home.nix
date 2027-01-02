@@ -1,4 +1,4 @@
-{ config, lib, pkgs, upkgs, pinnedPkgs, ... }:
+{ config, pkgs, upkgs, pinnedPkgs, ... }:
 {
   home.username = "nixos";
   home.homeDirectory = "/home/nixos";
@@ -18,19 +18,11 @@
     (import ../../home-manager/programs/dconf-laptop.nix)
     (import ../../home-manager/programs/look.nix)
     (import ../../home-manager/programs/gnome-shell.nix)
+    (import ../../home-manager/programs/dock.nix)
     ./vicinae.nix
     ./sound.nix
     ./lyrics.nix
     (import ../../home-manager/programs/firefox.nix { pinnedPkgs = pinnedPkgs; })
-  ];
-
-  dconf.settings."org/gnome/shell".favorite-apps = lib.mkAfter [
-    "Alacritty.desktop"
-    "com.notion.app.desktop.notion.desktop"
-    "com.stremio.Stremio.desktop"
-    "t3code.desktop"
-    "org.gnome.Snapshot.desktop"
-    "org.gnome.Settings.desktop"
   ];
 
   programs = { 

@@ -21,6 +21,7 @@ in
     (import ../../home-manager/programs/dconf-box.nix)
     (import ../../home-manager/programs/look.nix)
     (import ../../home-manager/programs/gnome-shell.nix)
+    (import ../../home-manager/programs/dock.nix)
     (import ../../home-manager/programs/firefox.nix { pinnedPkgs = pinnedPkgs; })
   ];
 
