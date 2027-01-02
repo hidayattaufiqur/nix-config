@@ -56,7 +56,7 @@ in
         "equalizer#0" = {
           bypass = false;
           input-gain = 0.0;
-          output-gain = 1.7;
+          output-gain = 5.7;
           num-bands = lib.length bands;
           split-channels = false;
           mode = "IIR";
