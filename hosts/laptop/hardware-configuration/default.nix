@@ -61,9 +61,8 @@
   networking.useDHCP = lib.mkDefault true;
   # networking.interfaces.wlp0s20f3.useDHCP = lib.mkDefault true;
 	
-  hardware.opengl.extraPackages = with pkgs; [ intel-compute-runtime ];
+  hardware.opengl.extraPackages = with pkgs; [ intel-compute-runtime intel-media-driver ];
 
   nixpkgs.hostPlatform = lib.mkDefault "x86_64-linux";
-  powerManagement.cpuFreqGovernor = lib.mkDefault "balanced";
   hardware.cpu.intel.updateMicrocode = lib.mkDefault config.hardware.enableRedistributableFirmware;
 }
